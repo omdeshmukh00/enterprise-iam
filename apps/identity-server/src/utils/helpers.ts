@@ -22,6 +22,8 @@ export interface SafeUser {
   status: string;
   emailVerified: boolean;
   emailVerifiedAt: Date | null;
+  totpEnabled: boolean;
+  totpVerifiedAt: Date | null;
   lastLoginAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
@@ -37,6 +39,8 @@ export function toSafeUser(user: User): SafeUser {
     status: user.status,
     emailVerified: user.emailVerified,
     emailVerifiedAt: user.emailVerifiedAt,
+    totpEnabled: user.totpEnabled,
+    totpVerifiedAt: user.totpVerifiedAt,
     lastLoginAt: user.lastLoginAt,
     createdAt: user.createdAt,
     updatedAt: user.updatedAt,

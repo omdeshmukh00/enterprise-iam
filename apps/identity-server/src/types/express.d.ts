@@ -1,4 +1,4 @@
-import { User, Session } from '@prisma/client';
+import { User, Session, Organization, Membership } from '@prisma/client';
 
 declare global {
   namespace Express {
@@ -6,6 +6,9 @@ declare global {
       user?: User;
       session?: Session;
       rawSessionToken?: string;
+      organization?: Organization;
+      membership?: Membership;
+      tenantPermissions?: string[];
     }
   }
 }

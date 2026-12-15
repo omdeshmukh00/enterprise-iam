@@ -60,6 +60,12 @@ const envSchema = z.object({
 
   LOG_LEVEL: z.enum(['error', 'warn', 'info', 'debug']).default('debug'),
 
+  APP_ENCRYPTION_KEY: z.string().optional().default(''),
+  SECURITY_SECRET: z.string().optional().default(''),
+  MFA_ISSUER: z.string().default('IdentityHub'),
+  MFA_DIGITS: z.string().transform((val) => parseInt(val, 10)).default('6'),
+  MFA_PERIOD: z.string().transform((val) => parseInt(val, 10)).default('30'),
+
   // Development OTP logging flag - strictly forbidden in production
   DEV_LOG_AUTH_OTP: z
     .string()
