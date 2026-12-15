@@ -28,7 +28,7 @@ export default function AdminUserDetailsPage() {
   const [activity, setActivity] = useState<AuditLogItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
 
-  const [modalAction, setModalAction] = useState<'SUSPEND' | 'ACTIVATE' | 'REVOKE_ALL' | null>(null);
+  const [modalAction, setModalAction] = useState<'SUSPEND' | 'ACTIVATE' | 'REVOKE_ALL' | 'TOGGLE_ROLE' | null>(null);
   const [isModalLoading, setIsModalLoading] = useState(false);
   const [feedbackMessage, setFeedbackMessage] = useState<string | null>(null);
 
@@ -61,6 +61,10 @@ export default function AdminUserDetailsPage() {
         setFeedbackMessage(`User status successfully updated to ${newStatus}.`);
       } else if (modalAction === 'REVOKE_ALL') {
         const res = await api.admin.revokeUserSessions(user.id);
+        setFeedbackMessage(res.message);
+      } else if (modalAction === 'TOGGLE_ROLE') {
+        const newRole = user.role === 'ADMIN' ? 'USER' : 'ADMIN';
+        const res = await api.admin.updateUserRole(user.id, newRole);
         setFeedbackMessage(res.message);
       }
       setModalAction(null);
@@ -111,6 +115,13 @@ export default function AdminUserDetailsPage() {
 
         {/* Action Buttons */}
         <div className="flex items-center space-x-2">
+          <button
+            onClick={() => setModalAction('TOGGLE_ROLE')}
+            className="px-3 py-1.5 bg-white border border-indigo-200 text-indigo-700 hover:bg-indigo-50 rounded-md text-xs font-semibold shadow-sm transition-colors"
+          >
+            {user.role === 'ADMIN' ? 'Set Role: USER' : 'Promote to ADMIN'}
+          </button>
+
           {sessions.length > 0 && (
             <button
               onClick={() => setModalAction('REVOKE_ALL')}
@@ -274,6 +285,8 @@ export default function AdminUserDetailsPage() {
             ? 'Suspend User Account'
             : modalAction === 'ACTIVATE'
             ? 'Activate User Account'
+            : modalAction === 'TOGGLE_ROLE'
+            ? `Change Role to ${user.role === 'ADMIN' ? 'USER' : 'ADMIN'}`
             : 'Revoke All Sessions'
         }
         description={
@@ -281,10 +294,20 @@ export default function AdminUserDetailsPage() {
             ? `Suspend ${user.email}? The user will immediately be locked out and active sessions terminated.`
             : modalAction === 'ACTIVATE'
             ? `Reactivate ${user.email}? The user will be permitted to authenticate again.`
+            : modalAction === 'TOGGLE_ROLE'
+            ? `Update ${user.email}'s platform RBAC role from ${user.role} to ${
+                user.role === 'ADMIN' ? 'USER' : 'ADMIN'
+              }?`
             : `Revoke all ${sessions.length} active session(s) for ${user.email}?`
         }
         confirmText={
-          modalAction === 'SUSPEND' ? 'Suspend' : modalAction === 'ACTIVATE' ? 'Activate' : 'Revoke All'
+          modalAction === 'SUSPEND'
+            ? 'Suspend'
+            : modalAction === 'ACTIVATE'
+            ? 'Activate'
+            : modalAction === 'TOGGLE_ROLE'
+            ? 'Update Role'
+            : 'Revoke All'
         }
         isDestructive={modalAction === 'SUSPEND' || modalAction === 'REVOKE_ALL'}
         isLoading={isModalLoading}

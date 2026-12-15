@@ -8,8 +8,10 @@ interface AuthContextType {
   user: User | null;
   isLoading: boolean;
   isAdmin: boolean;
-  login: (credentials: { email: string; password: string }) => Promise<void>;
-  loginWithOtp: (payload: { email: string; code: string }) => Promise<void>;
+  login: (credentials: { email: string; password: string }) => Promise<{ requiresTotp?: boolean; mfaToken?: string }>;
+  loginWithOtp: (payload: { email: string; code: string }) => Promise<{ requiresTotp?: boolean; mfaToken?: string }>;
+  loginWithTotp: (payload: { email: string; code: string }) => Promise<void>;
+  completeTotpChallenge: (payload: { mfaToken: string; code: string }) => Promise<void>;
   logout: () => Promise<void>;
   refreshUser: () => Promise<void>;
 }
@@ -53,24 +55,59 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, [user, isLoading, pathname, router]);
 
-  const login = async (credentials: { email: string; password: string }) => {
-    const res = await api.auth.login(credentials);
-    setUser(res.user);
-    if (res.user.role === 'ADMIN') {
+  const redirectAuthenticatedUser = (authenticatedUser: User) => {
+    setUser(authenticatedUser);
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      const redirect = params.get('redirect');
+      // Only allow safe internal paths (and never send non-admins into /admin)
+      if (
+        redirect &&
+        redirect.startsWith('/') &&
+        !redirect.startsWith('//') &&
+        (!redirect.startsWith('/admin') || authenticatedUser.role === 'ADMIN')
+      ) {
+        router.push(redirect);
+        return;
+      }
+    }
+    if (authenticatedUser.role === 'ADMIN') {
       router.push('/admin');
     } else {
       router.push('/dashboard');
     }
   };
 
+  const login = async (credentials: { email: string; password: string }) => {
+    const res = await api.auth.login(credentials);
+    if (res.requiresTotp && res.mfaToken) {
+      return { requiresTotp: true, mfaToken: res.mfaToken };
+    }
+    if (res.user) {
+      redirectAuthenticatedUser(res.user);
+    }
+    return { requiresTotp: false };
+  };
+
   const loginWithOtp = async (payload: { email: string; code: string }) => {
     const res = await api.auth.verifyOtp(payload);
-    setUser(res.user);
-    if (res.user.role === 'ADMIN') {
-      router.push('/admin');
-    } else {
-      router.push('/dashboard');
+    if (res.requiresTotp && res.mfaToken) {
+      return { requiresTotp: true, mfaToken: res.mfaToken };
     }
+    if (res.user) {
+      redirectAuthenticatedUser(res.user);
+    }
+    return { requiresTotp: false };
+  };
+
+  const loginWithTotp = async (payload: { email: string; code: string }) => {
+    const res = await api.auth.verifyTotp(payload);
+    redirectAuthenticatedUser(res.user);
+  };
+
+  const completeTotpChallenge = async (payload: { mfaToken: string; code: string }) => {
+    const res = await api.auth.verifyTotpChallenge(payload);
+    redirectAuthenticatedUser(res.user);
   };
 
   const logout = async () => {
@@ -92,6 +129,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         isAdmin: user?.role === 'ADMIN',
         login,
         loginWithOtp,
+        loginWithTotp,
+        completeTotpChallenge,
         logout,
         refreshUser,
       }}

@@ -11,6 +11,8 @@ export interface AppUser {
   status: 'ACTIVE' | 'SUSPENDED';
   emailVerified: boolean;
   emailVerifiedAt?: string | null;
+  totpEnabled?: boolean;
+  totpVerifiedAt?: string | null;
   lastLoginAt?: string | null;
   createdAt?: string;
   updatedAt?: string;
@@ -120,6 +122,22 @@ export const AdminSessionStore = {
 
     session.lastActiveAt = Date.now();
     return session;
+  },
+
+  /**
+   * Updates the cached user snapshot inside an active local session.
+   */
+  updateSessionUser(rawToken: string, user: AppUser): boolean {
+    if (!rawToken || typeof rawToken !== 'string') return false;
+
+    const tokenHash = crypto.createHash('sha256').update(rawToken.trim()).digest('hex');
+    const session = sessions.get(tokenHash);
+    if (!session || session.revokedAt !== null) return false;
+
+    session.user = user;
+    session.lastActiveAt = Date.now();
+    persistSessions();
+    return true;
   },
 
   /**

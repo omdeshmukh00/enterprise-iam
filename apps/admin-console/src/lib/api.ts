@@ -19,9 +19,67 @@ export interface User {
   status: 'ACTIVE' | 'SUSPENDED';
   emailVerified: boolean;
   emailVerifiedAt: string | null;
+  totpEnabled?: boolean;
+  totpVerifiedAt?: string | null;
   lastLoginAt: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface TotpSetupData {
+  secret: string;
+  otpauthUrl: string;
+  qrCodeDataUrl: string;
+  issuer: string;
+  digits: number;
+  period: number;
+  setupToken?: string;
+}
+
+export interface ConsentItem {
+  id: string;
+  clientId: string;
+  clientName: string;
+  clientType?: string;
+  launchUrl?: string | null;
+  scopes: string[];
+  grantedAt: string;
+  updatedAt: string;
+}
+
+export type TenantRole = 'OWNER' | 'ADMIN' | 'MEMBER' | 'VIEWER';
+
+export interface OrganizationItem {
+  id: string;
+  name: string;
+  slug: string;
+  isActive: boolean;
+  createdAt: string;
+  memberCount?: number;
+  role: TenantRole;
+  permissions: string[];
+}
+
+export interface OrganizationMemberItem {
+  id: string;
+  userId: string;
+  email: string;
+  firstName: string;
+  lastName: string;
+  userStatus: 'ACTIVE' | 'SUSPENDED';
+  systemRole: 'USER' | 'ADMIN';
+  role: TenantRole;
+  permissions: string[];
+  joinedAt: string;
+}
+
+export interface OrganizationDetails {
+  id: string;
+  name: string;
+  slug: string;
+  isActive: boolean;
+  createdAt: string;
+  members: OrganizationMemberItem[];
 }
 
 export interface SessionItem {
@@ -59,7 +117,9 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
     endpoint === '/auth/me' ||
     endpoint === '/auth/login' ||
     endpoint === '/auth/logout' ||
-    endpoint === '/auth/otp/verify';
+    endpoint === '/auth/otp/verify' ||
+    endpoint === '/auth/totp/verify' ||
+    endpoint === '/auth/totp/challenge';
   const url = isLocalAuthRoute ? `/api${endpoint}` : `${BASE_URL}${endpoint}`;
   const headers = new Headers(options.headers || {});
 
@@ -98,8 +158,8 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
 export const api = {
   auth: {
     getMe: () => request<{ user: User }>('/auth/me'),
-    login: (credentials: { email: string; password: string }) =>
-      request<{ user: User; message: string }>('/auth/login', {
+    login: (credentials: { email: string; password: string; totpCode?: string }) =>
+      request<{ user?: User; requiresTotp?: boolean; mfaToken?: string; message: string }>('/auth/login', {
         method: 'POST',
         body: JSON.stringify(credentials),
       }),
@@ -109,8 +169,9 @@ export const api = {
       email: string;
       password: string;
       confirmPassword: string;
+      setupTotp?: boolean;
     }) =>
-      request<{ user: User; message: string }>('/auth/register', {
+      request<{ user: User; totpSetup?: TotpSetupData; message: string }>('/auth/register', {
         method: 'POST',
         body: JSON.stringify(payload),
       }),
@@ -148,7 +209,36 @@ export const api = {
         body: JSON.stringify({ email }),
       }),
     verifyOtp: (payload: { email: string; code: string }) =>
-      request<{ user: User; message: string }>('/auth/otp/verify', {
+      request<{ user?: User; requiresTotp?: boolean; mfaToken?: string; message: string }>('/auth/otp/verify', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    verifyTotp: (payload: { email: string; code: string }) =>
+      request<{ user: User; message: string }>('/auth/totp/verify', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    verifyTotpChallenge: (payload: { mfaToken: string; code: string }) =>
+      request<{ user: User; message: string }>('/auth/totp/challenge', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    confirmSignupTotp: (payload: { setupToken: string; code: string }) =>
+      request<{ user: User; message: string }>('/auth/totp/confirm-signup', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    beginTotpSetup: () =>
+      request<TotpSetupData>('/auth/totp/setup', {
+        method: 'POST',
+      }),
+    confirmTotpSetup: (code: string) =>
+      request<{ user: User; message: string }>('/auth/totp/confirm', {
+        method: 'POST',
+        body: JSON.stringify({ code }),
+      }),
+    disableTotp: (payload: { password: string; code?: string }) =>
+      request<{ user: User; message: string }>('/auth/totp/disable', {
         method: 'POST',
         body: JSON.stringify(payload),
       }),
@@ -174,6 +264,45 @@ export const api = {
     getSessions: () => request<{ sessions: SessionItem[] }>('/users/me/sessions'),
     revokeSession: (sessionId: string) =>
       request<{ message: string }>(`/users/me/sessions/${sessionId}`, {
+        method: 'DELETE',
+      }),
+    getConsents: () => request<{ consents: ConsentItem[] }>('/users/consents'),
+    revokeConsent: (clientId: string) =>
+      request<{ message: string }>(`/users/consents/${encodeURIComponent(clientId)}`, {
+        method: 'DELETE',
+      }),
+  },
+  organizations: {
+    list: () => request<{ organizations: OrganizationItem[] }>('/organizations'),
+    create: (payload: { name: string; slug?: string }) =>
+      request<{ organization: OrganizationItem }>('/organizations', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    getDetails: (organizationId: string) =>
+      request<{
+        organization: OrganizationDetails;
+        myRole: TenantRole;
+        myPermissions: string[];
+      }>(`/organizations/${organizationId}`),
+    addMember: (organizationId: string, payload: { email: string; role: TenantRole }) =>
+      request<{ member: OrganizationMemberItem; message: string }>(
+        `/organizations/${organizationId}/members`,
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }
+      ),
+    updateMemberRole: (organizationId: string, memberUserId: string, role: TenantRole) =>
+      request<{ membership: any; message: string }>(
+        `/organizations/${organizationId}/members/${memberUserId}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ role }),
+        }
+      ),
+    removeMember: (organizationId: string, memberUserId: string) =>
+      request<{ message: string }>(`/organizations/${organizationId}/members/${memberUserId}`, {
         method: 'DELETE',
       }),
   },
@@ -203,6 +332,11 @@ export const api = {
       request<{ user: User; message: string }>(`/admin/users/${userId}/status`, {
         method: 'PATCH',
         body: JSON.stringify({ status }),
+      }),
+    updateUserRole: (userId: string, role: 'USER' | 'ADMIN') =>
+      request<{ user: User; message: string }>(`/admin/users/${userId}/role`, {
+        method: 'PATCH',
+        body: JSON.stringify({ role }),
       }),
     revokeUserSessions: (userId: string) =>
       request<{ revokedCount: number; message: string }>(

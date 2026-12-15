@@ -15,7 +15,7 @@ import {
   FileText,
   Settings,
   LogOut,
-  ShieldAlert,
+  Building2,
 } from 'lucide-react';
 
 export function Sidebar() {
@@ -27,6 +27,7 @@ export function Sidebar() {
   const userNav = [
     { name: 'Overview', href: '/dashboard', icon: LayoutDashboard },
     { name: 'Profile', href: '/profile', icon: User },
+    { name: 'Organizations & RBAC', href: '/organizations', icon: Building2 },
     { name: 'Security & Password', href: '/security', icon: KeyRound },
     { name: 'Active Sessions', href: '/sessions', icon: Laptop },
     { name: 'Security Activity', href: '/activity', icon: History },

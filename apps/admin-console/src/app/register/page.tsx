@@ -2,8 +2,9 @@
 
 import React, { useState } from 'react';
 import Link from 'next/link';
-import { api } from '../../lib/api';
-import { Shield, AlertCircle, CheckCircle2, Loader2, ArrowRight, Mail, Eye, EyeOff } from 'lucide-react';
+import { api, TotpSetupData } from '../../lib/api';
+import { TotpEnrollment } from '../../components/TotpEnrollment';
+import { Shield, AlertCircle, CheckCircle2, Loader2, ArrowRight, Mail, Eye, EyeOff, Smartphone } from 'lucide-react';
 
 export default function RegisterPage() {
   const [firstName, setFirstName] = useState('');
@@ -13,11 +14,14 @@ export default function RegisterPage() {
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+  const [setupTotp, setSetupTotp] = useState(false);
 
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isSuccess, setIsSuccess] = useState(false);
   const [registeredEmail, setRegisteredEmail] = useState('');
+  const [totpSetupData, setTotpSetupData] = useState<TotpSetupData | null>(null);
+  const [totpVerified, setTotpVerified] = useState(false);
 
   const passwordChecks = [
     { label: 'At least 8 characters', valid: password.length >= 8 },
@@ -46,14 +50,17 @@ export default function RegisterPage() {
     setIsLoading(true);
 
     try {
-      await api.auth.register({
+      const res = await api.auth.register({
         firstName,
         lastName,
         email,
         password,
         confirmPassword,
+        setupTotp,
       });
       setRegisteredEmail(email);
+      setTotpSetupData(res.totpSetup ?? null);
+      setTotpVerified(false);
       setIsSuccess(true);
     } catch (err: any) {
       setErrorMessage(err.message || 'Registration failed. Please try again.');
@@ -62,26 +69,66 @@ export default function RegisterPage() {
     }
   };
 
+  const handleConfirmSignupTotp = async (code: string) => {
+    if (!totpSetupData?.setupToken) {
+      throw new Error('Missing authenticator setup token. Please sign in and set up TOTP in Security settings.');
+    }
+    await api.auth.confirmSignupTotp({
+      setupToken: totpSetupData.setupToken,
+      code,
+    });
+    setTotpVerified(true);
+  };
+
   if (isSuccess) {
     return (
       <div className="min-h-screen flex flex-col justify-center py-12 sm:px-6 lg:px-8 bg-slate-50">
         <div className="sm:mx-auto sm:w-full sm:max-w-md">
-          <div className="bg-white py-10 px-6 shadow-sm border border-slate-200 rounded-xl sm:px-10 text-center space-y-4">
-            <div className="w-12 h-12 rounded-full bg-emerald-100 text-emerald-600 mx-auto flex items-center justify-center">
-              <Mail className="w-6 h-6" />
-            </div>
-            <h2 className="text-xl font-bold text-slate-900">Check your inbox</h2>
-            <p className="text-xs text-slate-600 leading-relaxed">
-              We have dispatched a verification email to <strong>{registeredEmail}</strong>. Please click the link inside the email to activate your account.
-            </p>
-            <div className="pt-4 border-t border-slate-100">
-              <Link
-                href="/login"
-                className="w-full inline-flex justify-center items-center py-2.5 px-4 border border-transparent rounded-md shadow-sm text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 transition-colors"
-              >
-                Proceed to Sign in
-              </Link>
-            </div>
+          <div className="bg-white py-10 px-6 shadow-sm border border-slate-200 rounded-xl sm:px-10 text-center space-y-5">
+            {totpSetupData && !totpVerified ? (
+              <>
+                <div className="w-12 h-12 rounded-full bg-indigo-100 text-indigo-600 mx-auto flex items-center justify-center">
+                  <Smartphone className="w-6 h-6" />
+                </div>
+                <div className="space-y-1">
+                  <h2 className="text-xl font-bold text-slate-900">Set up Authenticator App</h2>
+                  <p className="text-xs text-slate-600 leading-relaxed">
+                    Account created for <strong>{registeredEmail}</strong>. We also sent an email verification link to your inbox.
+                  </p>
+                </div>
+                <TotpEnrollment
+                  setupData={totpSetupData}
+                  onVerifyCode={handleConfirmSignupTotp}
+                  onCancel={() => setTotpSetupData(null)}
+                  cancelLabel="Skip for now — proceed to email check"
+                  submitLabel="Activate Authenticator (TOTP)"
+                />
+              </>
+            ) : (
+              <>
+                <div className="w-12 h-12 rounded-full bg-emerald-100 text-emerald-600 mx-auto flex items-center justify-center">
+                  <Mail className="w-6 h-6" />
+                </div>
+                <h2 className="text-xl font-bold text-slate-900">Check your inbox</h2>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  We have dispatched a verification email to <strong>{registeredEmail}</strong>. Please click the link inside the email to activate your account.
+                </p>
+                {totpVerified && (
+                  <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg flex items-center justify-center space-x-2 text-emerald-800 text-xs font-medium">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 flex-shrink-0" />
+                    <span>Authenticator App (TOTP) is active for your account.</span>
+                  </div>
+                )}
+                <div className="pt-4 border-t border-slate-100">
+                  <Link
+                    href="/login"
+                    className="w-full inline-flex justify-center items-center py-2.5 px-4 border border-transparent rounded-md shadow-sm text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 transition-colors"
+                  >
+                    Proceed to Sign in
+                  </Link>
+                </div>
+              </>
+            )}
           </div>
         </div>
       </div>
@@ -126,7 +173,7 @@ export default function RegisterPage() {
                     required
                     value={firstName}
                     onChange={(e) => setFirstName(e.target.value)}
-                    placeholder="Jane"
+                    placeholder="Om"
                     className="appearance-none block w-full px-3 py-2 border border-slate-300 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 transition-colors"
                   />
                 </div>
@@ -142,7 +189,7 @@ export default function RegisterPage() {
                     required
                     value={lastName}
                     onChange={(e) => setLastName(e.target.value)}
-                    placeholder="Doe"
+                    placeholder="Deshmukh"
                     className="appearance-none block w-full px-3 py-2 border border-slate-300 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 transition-colors"
                   />
                 </div>
@@ -160,7 +207,7 @@ export default function RegisterPage() {
                   required
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  placeholder="jane.doe@company.com"
+                  placeholder="yourmail@company.com"
                   className="appearance-none block w-full px-3 py-2 border border-slate-300 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 transition-colors"
                 />
               </div>
@@ -235,6 +282,30 @@ export default function RegisterPage() {
                   {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                 </button>
               </div>
+            </div>
+
+            <div className="pt-1">
+              <label
+                htmlFor="setupTotp"
+                className="flex items-start space-x-3 p-3 rounded-lg border border-slate-200 bg-slate-50/70 hover:bg-slate-50 cursor-pointer transition-colors"
+              >
+                <input
+                  id="setupTotp"
+                  type="checkbox"
+                  checked={setupTotp}
+                  onChange={(e) => setSetupTotp(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                />
+                <div className="text-xs">
+                  <span className="font-semibold text-slate-800 flex items-center space-x-1.5">
+                    <Smartphone className="w-3.5 h-3.5 text-indigo-600" />
+                    <span>Set up Authenticator App (TOTP)</span>
+                  </span>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Generate a QR code after signup to sign in with 6-digit time-based one-time passwords.
+                  </p>
+                </div>
+              </label>
             </div>
 
             <div className="pt-2">

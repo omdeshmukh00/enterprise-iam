@@ -1,25 +1,77 @@
 'use client';
 
-import React from 'react';
+import React, { useEffect, useState, useCallback } from 'react';
 import Link from 'next/link';
 import { useAuth } from '../../context/AuthContext';
+import { api, ConsentItem } from '../../lib/api';
 import {
-  ShieldCheck,
   User,
   KeyRound,
   Laptop,
   History,
-  ShieldAlert,
   CheckCircle2,
   AlertTriangle,
   ArrowRight,
   ExternalLink,
+  Link2Off,
+  Loader2,
+  AppWindow,
 } from 'lucide-react';
+
+const WORKSPACE_APPS = [
+  {
+    clientId: 'identityhub-crm',
+    shortLabel: 'CRM',
+    name: 'IdentityHub Enterprise CRM',
+    subtitle: 'Port 3001 • Customer & Pipeline Management',
+    url: 'http://localhost:3001',
+  },
+  {
+    clientId: 'identityhub-analytics',
+    shortLabel: 'DATA',
+    name: 'IdentityHub Analytics',
+    subtitle: 'Port 3002 • Security Telemetry & Metrics',
+    url: 'http://localhost:3002',
+  },
+];
 
 export default function DashboardPage() {
   const { user, isAdmin } = useAuth();
+  const [consents, setConsents] = useState<ConsentItem[]>([]);
+  const [isLoadingConsents, setIsLoadingConsents] = useState(true);
+  const [revokingClientId, setRevokingClientId] = useState<string | null>(null);
+
+  const loadConsents = useCallback(async () => {
+    setIsLoadingConsents(true);
+    try {
+      const res = await api.user.getConsents();
+      setConsents(res.consents || []);
+    } catch {
+      setConsents([]);
+    } finally {
+      setIsLoadingConsents(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (user) {
+      loadConsents();
+    }
+  }, [user, loadConsents]);
+
+  const handleRevokeConsent = async (clientId: string) => {
+    setRevokingClientId(clientId);
+    try {
+      await api.user.revokeConsent(clientId);
+      setConsents((prev) => prev.filter((c) => c.clientId !== clientId));
+    } finally {
+      setRevokingClientId(null);
+    }
+  };
 
   if (!user) return null;
+
+  const connectedClientIds = new Set(consents.map((c) => c.clientId));
 
   return (
     <div className="space-y-8">
@@ -173,59 +225,142 @@ export default function DashboardPage() {
         </div>
       </div>
 
-      {/* Connected Applications (First-party CRM & Analytics) */}
+      {/* Connected Applications (Real OAuth Consents Granted by This Account) */}
       <div className="p-6 bg-white rounded-xl border border-slate-200 shadow-sm space-y-4">
         <div className="flex items-center justify-between">
           <div>
             <h2 className="text-sm font-bold text-slate-900">Connected Applications</h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              First-party applications authenticated through IdentityHub.
+              Applications you have explicitly authorized with your IdentityHub account.
             </p>
           </div>
+          <span className="text-xs font-semibold text-slate-500">
+            {isLoadingConsents ? 'Loading...' : `${consents.length} Connected`}
+          </span>
+        </div>
+
+        {isLoadingConsents ? (
+          <div className="py-8 flex justify-center">
+            <Loader2 className="w-6 h-6 text-indigo-600 animate-spin" />
+          </div>
+        ) : consents.length === 0 ? (
+          <div className="p-6 bg-slate-50 border border-dashed border-slate-200 rounded-lg text-center space-y-1.5">
+            <AppWindow className="w-6 h-6 text-slate-400 mx-auto" />
+            <p className="text-xs font-semibold text-slate-700">No applications connected yet</p>
+            <p className="text-[11px] text-slate-500 max-w-md mx-auto">
+              Applications will appear here only after you sign in to them via IdentityHub SSO and grant access on the consent screen.
+            </p>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {consents.map((consent) => (
+              <div
+                key={consent.id}
+                className="border border-slate-200 rounded-lg p-4 flex flex-col justify-between gap-3 hover:bg-slate-50/50 transition-colors"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <div className="flex items-center space-x-2">
+                      <h3 className="text-sm font-semibold text-slate-900">{consent.clientName}</h3>
+                      <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                        Connected
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-500 font-mono mt-0.5">{consent.clientId}</p>
+                  </div>
+                  <span className="text-[10px] text-slate-400 whitespace-nowrap">
+                    {new Date(consent.grantedAt).toLocaleDateString()}
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap gap-1.5">
+                  {consent.scopes.map((scope) => (
+                    <span
+                      key={scope}
+                      className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 text-[10px] font-semibold"
+                    >
+                      {scope}
+                    </span>
+                  ))}
+                </div>
+
+                <div className="flex items-center justify-end space-x-2 pt-2 border-t border-slate-100">
+                  {consent.launchUrl && (
+                    <a
+                      href={consent.launchUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center space-x-1 px-2.5 py-1 border border-slate-300 rounded-md text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 transition-colors"
+                    >
+                      <span>Open</span>
+                      <ExternalLink className="w-3 h-3 text-slate-400" />
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    disabled={revokingClientId === consent.clientId}
+                    onClick={() => handleRevokeConsent(consent.clientId)}
+                    className="inline-flex items-center space-x-1 px-2.5 py-1 border border-red-200 text-red-700 hover:bg-red-50 rounded-md text-xs font-semibold transition-colors disabled:opacity-50"
+                  >
+                    <Link2Off className="w-3 h-3" />
+                    <span>{revokingClientId === consent.clientId ? 'Revoking...' : 'Revoke'}</span>
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Available Workspace Applications (Launcher, not yet connected until consented) */}
+      <div className="p-6 bg-white rounded-xl border border-slate-200 shadow-sm space-y-4">
+        <div>
+          <h2 className="text-sm font-bold text-slate-900">Workspace Applications</h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            First-party enterprise applications available for Single Sign-On. Launching an unlinked app will prompt for your consent.
+          </p>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div className="border border-slate-200 rounded-lg p-4 flex items-center justify-between hover:bg-slate-50/50 transition-colors">
-            <div className="flex items-center space-x-3">
-              <div className="w-10 h-10 rounded-lg bg-indigo-600 flex items-center justify-center text-white font-bold text-sm">
-                CRM
+          {WORKSPACE_APPS.map((appItem) => {
+            const isConnected = connectedClientIds.has(appItem.clientId);
+            return (
+              <div
+                key={appItem.clientId}
+                className="border border-slate-200 rounded-lg p-4 flex items-center justify-between hover:bg-slate-50/50 transition-colors"
+              >
+                <div className="flex items-center space-x-3">
+                  <div className="w-10 h-10 rounded-lg bg-indigo-600 flex items-center justify-center text-white font-bold text-sm">
+                    {appItem.shortLabel}
+                  </div>
+                  <div>
+                    <div className="flex items-center space-x-2">
+                      <h3 className="text-sm font-semibold text-slate-900">{appItem.name}</h3>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                          isConnected
+                            ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                            : 'bg-slate-100 text-slate-600'
+                        }`}
+                      >
+                        {isConnected ? 'Connected' : 'Not Connected'}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-500">{appItem.subtitle}</p>
+                  </div>
+                </div>
+                <a
+                  href={appItem.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center space-x-1.5 px-3 py-1.5 border border-slate-300 rounded-md text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 transition-colors"
+                >
+                  <span>{isConnected ? 'Launch' : 'Connect'}</span>
+                  <ExternalLink className="w-3.5 h-3.5 text-slate-400" />
+                </a>
               </div>
-              <div>
-                <h3 className="text-sm font-semibold text-slate-900">IdentityHub Enterprise CRM</h3>
-                <p className="text-xs text-slate-500">Port 3001 • Customer & Pipeline Management</p>
-              </div>
-            </div>
-            <a
-              href="http://localhost:3001"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center space-x-1.5 px-3 py-1.5 border border-slate-300 rounded-md text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 transition-colors"
-            >
-              <span>Launch CRM</span>
-              <ExternalLink className="w-3.5 h-3.5 text-slate-400" />
-            </a>
-          </div>
-
-          <div className="border border-slate-200 rounded-lg p-4 flex items-center justify-between hover:bg-slate-50/50 transition-colors">
-            <div className="flex items-center space-x-3">
-              <div className="w-10 h-10 rounded-lg bg-indigo-600 flex items-center justify-center text-white font-bold text-sm">
-                DATA
-              </div>
-              <div>
-                <h3 className="text-sm font-semibold text-slate-900">IdentityHub Analytics</h3>
-                <p className="text-xs text-slate-500">Port 3002 • Security Telemetry & Metrics</p>
-              </div>
-            </div>
-            <a
-              href="http://localhost:3002"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center space-x-1.5 px-3 py-1.5 border border-slate-300 rounded-md text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 transition-colors"
-            >
-              <span>Launch Analytics</span>
-              <ExternalLink className="w-3.5 h-3.5 text-slate-400" />
-            </a>
-          </div>
+            );
+          })}
         </div>
       </div>
     </div>
