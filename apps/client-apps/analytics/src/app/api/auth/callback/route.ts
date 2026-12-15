@@ -4,7 +4,8 @@ import { AnalyticsSessionStore, ANALYTICS_SESSION_COOKIE_NAME, AppUser } from '.
 export async function GET(request: NextRequest) {
   const IDENTITY_SERVER_URL = process.env.NEXT_PUBLIC_IDENTITY_SERVER_URL || 'http://localhost:5000';
   const CLIENT_ID = process.env.NEXT_PUBLIC_CLIENT_ID || 'identityhub-analytics';
-  const REDIRECT_URI = 'http://localhost:3002/api/auth/callback';
+  const APP_URL = process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3002';
+  const REDIRECT_URI = `${APP_URL}/api/auth/callback`;
 
   const searchParams = request.nextUrl.searchParams;
   const code = searchParams.get('code');

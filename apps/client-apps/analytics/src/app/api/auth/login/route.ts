@@ -4,7 +4,8 @@ import crypto from 'crypto';
 export async function GET() {
   const IDENTITY_SERVER_URL = process.env.NEXT_PUBLIC_IDENTITY_SERVER_URL || 'http://localhost:5000';
   const CLIENT_ID = process.env.NEXT_PUBLIC_CLIENT_ID || 'identityhub-analytics';
-  const REDIRECT_URI = 'http://localhost:3002/api/auth/callback';
+  const APP_URL = process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3002';
+  const REDIRECT_URI = `${APP_URL}/api/auth/callback`;
 
   // Generate PKCE code_verifier and code_challenge (S256)
   const codeVerifier = crypto.randomBytes(48).toString('base64url');

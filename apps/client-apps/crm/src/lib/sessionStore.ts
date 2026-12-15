@@ -105,7 +105,23 @@ export const CrmSessionStore = {
     if (!rawToken || typeof rawToken !== 'string') return null;
 
     const tokenHash = crypto.createHash('sha256').update(rawToken.trim()).digest('hex');
-    const session = sessions.get(tokenHash);
+    let session = sessions.get(tokenHash);
+
+    // If session missed memory in isolated Next.js worker threads, check persistent file cache
+    if (!session) {
+      try {
+        if (fs.existsSync(CACHE_FILE)) {
+          const raw = fs.readFileSync(CACHE_FILE, 'utf-8');
+          const parsed: Record<string, AppSession> = JSON.parse(raw);
+          if (parsed[tokenHash]) {
+            session = parsed[tokenHash];
+            sessions.set(tokenHash, session);
+          }
+        }
+      } catch {
+        // Ignore cache read error
+      }
+    }
 
     if (!session) return null;
     if (session.revokedAt !== null) return null;
