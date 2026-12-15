@@ -5,3 +5,9 @@ export const adminUpdateStatusSchema = z.object({
     errorMap: () => ({ message: "Status must be either 'ACTIVE' or 'SUSPENDED'" }),
   }),
 });
+
+export const adminUpdateRoleSchema = z.object({
+  role: z.enum(['USER', 'ADMIN'], {
+    errorMap: () => ({ message: "Role must be either 'USER' or 'ADMIN'" }),
+  }),
+});

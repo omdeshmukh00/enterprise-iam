@@ -11,6 +11,7 @@ import oauthRoutes from './routes/oauth.routes.js';
 import oidcRoutes from './routes/oidc.routes.js';
 import consentRoutes from './routes/consent.routes.js';
 import clientRoutes from './routes/client.routes.js';
+import organizationRoutes from './routes/organization.routes.js';
 import { errorHandler } from './middleware/errorHandler.js';
 import { NotFoundError } from './utils/errors.js';
 import { csrfProtection } from './middleware/csrf.js';
@@ -19,7 +20,7 @@ import { logger } from './utils/logger.js';
 
 const app: Express = express();
 
-// Security HTTP headers with Content Security Policy permitting self-contained styling
+// Security HTTP headers with Content Security Policy permitting self-contained styling & OAuth redirects
 app.use(
   helmet({
     contentSecurityPolicy: {
@@ -29,8 +30,11 @@ app.use(
         styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
         fontSrc: ["'self'", 'https://fonts.gstatic.com'],
         imgSrc: ["'self'", 'data:'],
+        formAction: null,
+        upgradeInsecureRequests: null,
       },
     },
+    crossOriginOpenerPolicy: false,
   })
 );
 
@@ -85,6 +89,7 @@ app.use('/oauth', oauthRoutes);
 app.use('/auth', authRoutes);
 app.use('/users/consents', consentRoutes);
 app.use('/users', userRoutes);
+app.use('/organizations', organizationRoutes);
 app.use('/admin/clients', clientRoutes);
 app.use('/admin', adminRoutes);
 

@@ -4,7 +4,9 @@ import { ClientService } from '../services/client.service.js';
 import { ConsentService } from '../services/consent.service.js';
 import { SessionService } from '../services/session.service.js';
 import { AuthService } from '../services/auth.service.js';
+import { AuthorizationService } from '../services/authorization.service.js';
 import { env } from '../config/env.js';
+import { ForbiddenError } from '../utils/errors.js';
 import { getClientIp, getUserAgent } from '../utils/helpers.js';
 
 const router: Router = Router();
@@ -59,9 +61,11 @@ router.get('/authorize', async (req: Request, res: Response, next: NextFunction)
 
       // Render clean SSO login screen that preserves OAuth parameters
       const errorMsg = req.query.login_error ? String(req.query.login_error) : '';
+      const mfaToken = req.query.mfa_token ? String(req.query.mfa_token) : '';
       const html = renderSsoLoginPage({
         clientName: client.name,
         error: errorMsg,
+        mfaToken,
         params: {
           client_id: clientId,
           redirect_uri: redirectUri,
@@ -77,6 +81,22 @@ router.get('/authorize', async (req: Request, res: Response, next: NextFunction)
     }
 
     const user = sessionContext.user;
+
+    // RBAC scope check: only ADMIN users may authorize the admin scope
+    if (scopes.includes('admin') && user.role !== 'ADMIN') {
+      throw new ForbiddenError(
+        'Administrator privileges are required to authorize the admin scope.',
+        'FORBIDDEN_INSUFFICIENT_PERMISSIONS'
+      );
+    }
+
+    // Tenant Guard: if client is scoped to an organization, require active membership
+    if (client.organizationId) {
+      await AuthorizationService.assertTenantAccess(user, client.organizationId, ['client:read'], {
+        ipAddress: getClientIp(req),
+        userAgent: getUserAgent(req),
+      });
+    }
 
     // Check if user has already granted consent for all requested scopes
     const alreadyConsented = await ConsentService.hasConsent(user.id, client.clientId, scopes);
@@ -130,14 +150,25 @@ router.get('/authorize', async (req: Request, res: Response, next: NextFunction)
  */
 router.post('/login', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const { email, password, client_id, redirect_uri, response_type, scope, state, code_challenge, code_challenge_method, nonce } = req.body;
+    const {
+      email,
+      password,
+      totp_code,
+      mfa_token,
+      auth_mode,
+      client_id,
+      redirect_uri,
+      response_type,
+      scope,
+      state,
+      code_challenge,
+      code_challenge_method,
+      nonce,
+    } = req.body;
     const ip = getClientIp(req);
     const ua = getUserAgent(req);
 
-    let authResult;
-    try {
-      authResult = await AuthService.login({ email, password }, ip, ua);
-    } catch (loginErr: any) {
+    const buildAuthorizeRedirect = (extra?: Record<string, string>) => {
       const queryParams = new URLSearchParams({
         client_id,
         redirect_uri,
@@ -147,27 +178,46 @@ router.post('/login', async (req: Request, res: Response, next: NextFunction) =>
         code_challenge,
         code_challenge_method: code_challenge_method || 'S256',
         nonce: nonce || '',
-        login_error: loginErr.message || 'Invalid email or password.',
+        ...(extra || {}),
       });
-      return res.redirect(`/oauth/authorize?${queryParams.toString()}`);
+      return `/oauth/authorize?${queryParams.toString()}`;
+    };
+
+    let rawToken: string;
+    try {
+      if (mfa_token) {
+        const challengeRes = await AuthService.completeTotpChallenge(mfa_token, totp_code || '', ip, ua);
+        rawToken = challengeRes.rawToken;
+      } else if (auth_mode === 'totp') {
+        const totpRes = await AuthService.verifyTotpLogin(email || '', totp_code || '', ip, ua);
+        rawToken = totpRes.rawToken;
+      } else {
+        const loginRes = await AuthService.login(
+          { email, password, ...(totp_code ? { totpCode: totp_code } : {}) },
+          ip,
+          ua
+        );
+
+        if (loginRes.requiresTotp) {
+          return res.redirect(buildAuthorizeRedirect({ mfa_token: loginRes.mfaToken }));
+        }
+
+        rawToken = loginRes.rawToken;
+      }
+    } catch (loginErr: any) {
+      return res.redirect(
+        buildAuthorizeRedirect({
+          ...(mfa_token ? { mfa_token } : {}),
+          login_error: loginErr.message || 'Invalid credentials.',
+        })
+      );
     }
 
     // Establish Central IdentityHub SSO Session
-    SessionService.setSessionCookie(res, authResult.rawToken);
+    SessionService.setSessionCookie(res, rawToken);
 
     // Re-route back to authorize with session established
-    const queryParams = new URLSearchParams({
-      client_id,
-      redirect_uri,
-      response_type: response_type || 'code',
-      scope: scope || 'openid profile email',
-      state: state || '',
-      code_challenge,
-      code_challenge_method: code_challenge_method || 'S256',
-      nonce: nonce || '',
-    });
-
-    return res.redirect(`/oauth/authorize?${queryParams.toString()}`);
+    return res.redirect(buildAuthorizeRedirect());
   } catch (err) {
     next(err);
   }
@@ -209,6 +259,21 @@ router.post('/consent', async (req: Request, res: Response, next: NextFunction) 
 
     // Handle Approval
     const scopes = scope ? scope.split(' ').filter(Boolean) : ['openid', 'profile', 'email'];
+
+    if (scopes.includes('admin') && sessionContext.user.role !== 'ADMIN') {
+      throw new ForbiddenError(
+        'Administrator privileges are required to authorize the admin scope.',
+        'FORBIDDEN_INSUFFICIENT_PERMISSIONS'
+      );
+    }
+
+    if (client.organizationId) {
+      await AuthorizationService.assertTenantAccess(sessionContext.user, client.organizationId, ['client:read'], {
+        ipAddress: ip,
+        userAgent: ua,
+      });
+    }
+
     await ConsentService.grantConsent(sessionContext.user.id, client_id, scopes, ip, ua);
 
     const code = await OAuthService.createAuthorizationCode({
@@ -307,7 +372,100 @@ router.post('/revoke', async (req: Request, res: Response, next: NextFunction) =
 
 // UI Rendering Helpers for Standalone Central Provider Screens
 
-function renderSsoLoginPage(props: { clientName: string; error?: string; params: Record<string, string> }): string {
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function renderSsoLoginPage(props: {
+  clientName: string;
+  error?: string;
+  mfaToken?: string;
+  params: Record<string, string>;
+}): string {
+  const hiddenParams = Object.entries(props.params)
+    .map(([k, v]) => `<input type="hidden" name="${escapeHtml(k)}" value="${escapeHtml(v)}">`)
+    .join('\n        ');
+
+  const cardBody = props.mfaToken
+    ? `
+      <form action="/oauth/login" method="POST">
+        ${hiddenParams}
+        <input type="hidden" name="mfa_token" value="${escapeHtml(props.mfaToken)}">
+        <div class="form-group">
+          <label class="form-label">Authenticator Code (TOTP)</label>
+          <input type="text" name="totp_code" inputmode="numeric" pattern="\\d{6}" maxlength="6" required autofocus class="form-input" placeholder="123456" style="text-align:center;letter-spacing:0.4em;font-family:monospace;font-size:18px;font-weight:700;">
+        </div>
+        <button type="submit" class="btn-primary">
+          Verify TOTP &amp; Authorize
+        </button>
+      </form>
+    `
+    : `
+      <div style="display:flex;background:#f1f5f9;padding:4px;border-radius:10px;margin-bottom:18px;gap:4px;">
+        <button type="button" id="tab-pw" onclick="setMode('password')" style="flex:1;padding:7px 10px;border:none;border-radius:7px;font-size:12px;font-weight:600;cursor:pointer;background:#fff;color:#4338ca;box-shadow:0 1px 2px rgba(0,0,0,0.06);">Password</button>
+        <button type="button" id="tab-totp" onclick="setMode('totp')" style="flex:1;padding:7px 10px;border:none;border-radius:7px;font-size:12px;font-weight:600;cursor:pointer;background:transparent;color:#475569;">Authenticator (TOTP)</button>
+      </div>
+      <form action="/oauth/login" method="POST">
+        ${hiddenParams}
+        <input type="hidden" name="auth_mode" id="auth_mode" value="password">
+        <div class="form-group">
+          <label class="form-label">Corporate Email</label>
+          <input type="email" name="email" required autofocus class="form-input" placeholder="user@company.com">
+        </div>
+        <div class="form-group" id="pw-group">
+          <label class="form-label">Password</label>
+          <input type="password" name="password" id="password-input" required class="form-input" placeholder="••••••••••••">
+        </div>
+        <div class="form-group" id="totp-group" style="display:none;">
+          <label class="form-label">6-Digit Authenticator Code</label>
+          <input type="text" name="totp_code" id="totp-input" inputmode="numeric" pattern="\\d{6}" maxlength="6" class="form-input" placeholder="123456" style="text-align:center;letter-spacing:0.4em;font-family:monospace;font-size:18px;font-weight:700;">
+        </div>
+        <button type="submit" class="btn-primary">
+          Sign In &amp; Authorize
+        </button>
+      </form>
+      <script>
+        function setMode(mode) {
+          var modeInput = document.getElementById('auth_mode');
+          var pwGroup = document.getElementById('pw-group');
+          var totpGroup = document.getElementById('totp-group');
+          var pwInput = document.getElementById('password-input');
+          var totpInput = document.getElementById('totp-input');
+          var tabPw = document.getElementById('tab-pw');
+          var tabTotp = document.getElementById('tab-totp');
+          modeInput.value = mode;
+          if (mode === 'totp') {
+            pwGroup.style.display = 'none';
+            totpGroup.style.display = 'block';
+            pwInput.required = false;
+            totpInput.required = true;
+            tabTotp.style.background = '#fff';
+            tabTotp.style.color = '#4338ca';
+            tabTotp.style.boxShadow = '0 1px 2px rgba(0,0,0,0.06)';
+            tabPw.style.background = 'transparent';
+            tabPw.style.color = '#475569';
+            tabPw.style.boxShadow = 'none';
+          } else {
+            pwGroup.style.display = 'block';
+            totpGroup.style.display = 'none';
+            pwInput.required = true;
+            totpInput.required = false;
+            tabPw.style.background = '#fff';
+            tabPw.style.color = '#4338ca';
+            tabPw.style.boxShadow = '0 1px 2px rgba(0,0,0,0.06)';
+            tabTotp.style.background = 'transparent';
+            tabTotp.style.color = '#475569';
+            tabTotp.style.boxShadow = 'none';
+          }
+        }
+      </script>
+    `;
+
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -453,25 +611,12 @@ function renderSsoLoginPage(props: { clientName: string; error?: string; params:
         </svg>
       </div>
       <h1 class="title">IdentityHub Enterprise SSO</h1>
-      <p class="subtitle">Authenticate to continue to <strong>${props.clientName}</strong></p>
+      <p class="subtitle">Authenticate to continue to <strong>${escapeHtml(props.clientName)}</strong></p>
     </div>
 
     <div class="card">
-      ${props.error ? `<div class="alert-error">${props.error}</div>` : ''}
-      <form action="/oauth/login" method="POST">
-        ${Object.entries(props.params).map(([k, v]) => `<input type="hidden" name="${k}" value="${v}">`).join('\n        ')}
-        <div class="form-group">
-          <label class="form-label">Corporate Email</label>
-          <input type="email" name="email" required autofocus class="form-input" placeholder="user@company.com">
-        </div>
-        <div class="form-group">
-          <label class="form-label">Password</label>
-          <input type="password" name="password" required class="form-input" placeholder="••••••••••••">
-        </div>
-        <button type="submit" class="btn-primary">
-          Sign In & Authorize
-        </button>
-      </form>
+      ${props.error ? `<div class="alert-error">${escapeHtml(props.error)}</div>` : ''}
+      ${cardBody}
     </div>
 
     <p class="footer-note">IdentityHub Enterprise Single Sign-On Platform</p>
@@ -814,18 +959,39 @@ function renderConsentPage(props: {
           .join('')}
       </ul>
 
-      <form action="/oauth/consent" method="POST" class="button-group">
+      <form action="/oauth/consent" method="POST" class="button-group" id="consent-form">
+        <input type="hidden" name="action" id="action-field" value="allow">
         ${Object.entries(props.params).map(([k, v]) => `<input type="hidden" name="${k}" value="${v}">`).join('\n        ')}
-        <button type="submit" name="action" value="allow" class="btn-allow">
-          <span>Allow Access</span>
-          <svg width="16" height="16" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5">
+        <button type="submit" id="btn-allow" class="btn-allow" onclick="document.getElementById('action-field').value='allow'">
+          <span id="btn-allow-text">Allow Access</span>
+          <svg id="btn-allow-icon" width="16" height="16" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5">
             <path stroke-linecap="round" stroke-linejoin="round" d="M14 5l7 7m0 0l-7 7m7-7H3"/>
           </svg>
         </button>
-        <button type="submit" name="action" value="deny" class="btn-deny">
+        <button type="submit" id="btn-deny" class="btn-deny" onclick="document.getElementById('action-field').value='deny'">
           Deny Access
         </button>
       </form>
+
+      <script>
+        const form = document.getElementById('consent-form');
+        const btnAllow = document.getElementById('btn-allow');
+        const btnAllowText = document.getElementById('btn-allow-text');
+        const btnAllowIcon = document.getElementById('btn-allow-icon');
+        const btnDeny = document.getElementById('btn-deny');
+        if (form && btnAllow) {
+          form.addEventListener('submit', function() {
+            const action = document.getElementById('action-field').value;
+            if (action === 'allow') {
+              btnAllow.style.opacity = '0.85';
+              btnAllow.style.pointerEvents = 'none';
+              btnAllowText.textContent = 'Redirecting to application...';
+              if (btnAllowIcon) btnAllowIcon.style.display = 'none';
+              if (btnDeny) btnDeny.style.display = 'none';
+            }
+          });
+        }
+      </script>
 
       <div class="security-notice">
         <svg fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">

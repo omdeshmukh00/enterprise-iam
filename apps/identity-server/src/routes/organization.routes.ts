@@ -1,0 +1,40 @@
+import { Router } from 'express';
+import { OrganizationController } from '../controllers/organization.controller.js';
+import { authenticate } from '../middleware/authenticate.js';
+import { tenantGuard } from '../middleware/authorize.js';
+import { validate } from '../middleware/validate.js';
+import {
+  createOrganizationSchema,
+  addOrganizationMemberSchema,
+  updateOrganizationMemberRoleSchema,
+} from '../validators/organization.schema.js';
+
+const router: Router = Router();
+
+router.use(authenticate);
+
+// Self-service tenant list & creation
+router.get('/', OrganizationController.listMine);
+router.post('/', validate(createOrganizationSchema), OrganizationController.create);
+
+// Tenant-isolated & RBAC-enforced routes
+router.get('/:organizationId', tenantGuard(['org:read']), OrganizationController.getDetails);
+router.post(
+  '/:organizationId/members',
+  tenantGuard(['member:invite']),
+  validate(addOrganizationMemberSchema),
+  OrganizationController.addMember
+);
+router.patch(
+  '/:organizationId/members/:memberUserId',
+  tenantGuard(['member:update_role']),
+  validate(updateOrganizationMemberRoleSchema),
+  OrganizationController.updateMemberRole
+);
+router.delete(
+  '/:organizationId/members/:memberUserId',
+  tenantGuard(['member:remove']),
+  OrganizationController.removeMember
+);
+
+export default router;

@@ -2,7 +2,7 @@ import { Request, Response, NextFunction } from 'express';
 import { UserService } from '../services/user.service.js';
 import { AuditService } from '../services/audit.service.js';
 import { getClientIp, getUserAgent } from '../utils/helpers.js';
-import { UserStatus } from '@prisma/client';
+import { UserStatus, Role } from '@prisma/client';
 
 export class AdminController {
   public static async listUsers(req: Request, res: Response, next: NextFunction) {
@@ -55,6 +55,32 @@ export class AdminController {
         data: {
           user,
           message: `User status successfully updated to ${status}.`,
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  public static async updateUserRole(req: Request, res: Response, next: NextFunction) {
+    try {
+      const ip = getClientIp(req);
+      const ua = getUserAgent(req);
+      const { role } = req.body as { role: Role };
+
+      const user = await UserService.updateUserRole(
+        req.params.id,
+        role,
+        req.user!.id,
+        ip,
+        ua
+      );
+
+      res.status(200).json({
+        success: true,
+        data: {
+          user,
+          message: `User role successfully updated to ${role}.`,
         },
       });
     } catch (err) {

@@ -5,7 +5,7 @@ import { AuditService } from './audit.service.js';
 import { EmailService } from './email.service.js';
 import { BadRequestError, NotFoundError } from '../utils/errors.js';
 import { toSafeUser, SafeUser } from '../utils/helpers.js';
-import { UserStatus } from '@prisma/client';
+import { UserStatus, Role } from '@prisma/client';
 
 export class UserService {
   /**
@@ -212,6 +212,47 @@ export class UserService {
       ipAddress,
       userAgent,
       metadata: { targetEmail: user.email, previousStatus: user.status, newStatus: status },
+    });
+
+    return toSafeUser(updated);
+  }
+
+  /**
+   * Admin: Update user system RBAC role (USER | ADMIN).
+   */
+  public static async updateUserRole(
+    userId: string,
+    role: Role,
+    adminUserId: string,
+    ipAddress?: string,
+    userAgent?: string
+  ): Promise<SafeUser> {
+    if (userId === adminUserId && role !== 'ADMIN') {
+      throw new BadRequestError(
+        'You cannot demote your own administrator account.',
+        'SELF_ROLE_DEMOTION_FORBIDDEN'
+      );
+    }
+
+    const user = await prisma.user.findUnique({ where: { id: userId } });
+    if (!user) {
+      throw new NotFoundError('User not found');
+    }
+
+    const updated = await prisma.user.update({
+      where: { id: userId },
+      data: { role },
+    });
+
+    await AuditService.logEvent({
+      actorUserId: adminUserId,
+      action: 'ADMIN_USER_ROLE_UPDATED',
+      resourceType: 'USER',
+      resourceId: userId,
+      status: 'SUCCESS',
+      ipAddress,
+      userAgent,
+      metadata: { targetEmail: user.email, previousRole: user.role, newRole: role },
     });
 
     return toSafeUser(updated);

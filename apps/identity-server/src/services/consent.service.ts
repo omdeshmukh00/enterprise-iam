@@ -167,6 +167,7 @@ export class ConsentService {
             clientId: true,
             name: true,
             clientType: true,
+            redirectUris: true,
             createdAt: true,
           },
         },
@@ -174,13 +175,26 @@ export class ConsentService {
       orderBy: { updatedAt: 'desc' },
     });
 
-    return consents.map((c) => ({
-      id: c.id,
-      clientId: c.clientId,
-      clientName: c.client.name,
-      scopes: c.scopes,
-      grantedAt: c.createdAt,
-      updatedAt: c.updatedAt,
-    }));
+    return consents.map((c) => {
+      let launchUrl: string | null = null;
+      if (c.client.redirectUris.length > 0) {
+        try {
+          launchUrl = new URL(c.client.redirectUris[0]).origin;
+        } catch {
+          launchUrl = null;
+        }
+      }
+
+      return {
+        id: c.id,
+        clientId: c.clientId,
+        clientName: c.client.name,
+        clientType: c.client.clientType,
+        launchUrl,
+        scopes: c.scopes,
+        grantedAt: c.createdAt,
+        updatedAt: c.updatedAt,
+      };
+    });
   }
 }
