@@ -12,11 +12,13 @@ export interface RegisterDTO {
   email: string;
   password: string;
   confirmPassword: string;
+  setupTotp?: boolean;
 }
 
 export interface LoginDTO {
   email: string;
   password: string;
+  totpCode?: string;
 }
 
 export interface ForgotPasswordDTO {

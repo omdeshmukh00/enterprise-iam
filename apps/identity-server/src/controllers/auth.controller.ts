@@ -3,6 +3,8 @@ import { AuthService } from '../services/auth.service.js';
 import { VerificationService } from '../services/verification.service.js';
 import { PasswordResetService } from '../services/passwordReset.service.js';
 import { SessionService } from '../services/session.service.js';
+import { TotpService } from '../services/totp.service.js';
+import { AuthorizationService } from '../services/authorization.service.js';
 import { getClientIp, getUserAgent, toSafeUser } from '../utils/helpers.js';
 import { env } from '../config/env.js';
 
@@ -11,12 +13,13 @@ export class AuthController {
     try {
       const ip = getClientIp(req);
       const ua = getUserAgent(req);
-      const { user } = await AuthService.register(req.body, ip, ua);
+      const { user, totpSetup } = await AuthService.register(req.body, ip, ua);
 
       res.status(201).json({
         success: true,
         data: {
           user,
+          ...(totpSetup ? { totpSetup } : {}),
           message: 'Account created successfully. Please check your email to verify your address.',
         },
       });
@@ -29,14 +32,25 @@ export class AuthController {
     try {
       const ip = getClientIp(req);
       const ua = getUserAgent(req);
-      const { user, rawToken } = await AuthService.login(req.body, ip, ua);
+      const result = await AuthService.login(req.body, ip, ua);
 
-      SessionService.setSessionCookie(res, rawToken);
+      if (result.requiresTotp) {
+        return res.status(200).json({
+          success: true,
+          data: {
+            requiresTotp: true,
+            mfaToken: result.mfaToken,
+            message: 'Enter the 6-digit code from your authenticator app to finish signing in.',
+          },
+        });
+      }
+
+      SessionService.setSessionCookie(res, result.rawToken);
 
       res.status(200).json({
         success: true,
         data: {
-          user,
+          user: result.user,
           message: 'Authenticated successfully.',
         },
       });
@@ -97,6 +111,7 @@ export class AuthController {
         success: true,
         data: {
           user: toSafeUser(req.user!),
+          permissions: AuthorizationService.getSystemPermissions(req.user!.role),
         },
       });
     } catch (err) {
@@ -188,7 +203,43 @@ export class AuthController {
     try {
       const ip = getClientIp(req);
       const ua = getUserAgent(req);
-      const { user, rawToken } = await AuthService.verifyLoginOtp(
+      const result = await AuthService.verifyLoginOtp(
+        req.body.email,
+        req.body.code,
+        ip,
+        ua
+      );
+
+      if (result.requiresTotp) {
+        return res.status(200).json({
+          success: true,
+          data: {
+            requiresTotp: true,
+            mfaToken: result.mfaToken,
+            message: 'Enter the 6-digit code from your authenticator app to finish signing in.',
+          },
+        });
+      }
+
+      SessionService.setSessionCookie(res, result.rawToken);
+
+      res.status(200).json({
+        success: true,
+        data: {
+          user: result.user,
+          message: 'Authenticated successfully via one-time passcode.',
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  public static async verifyTotp(req: Request, res: Response, next: NextFunction) {
+    try {
+      const ip = getClientIp(req);
+      const ua = getUserAgent(req);
+      const { user, rawToken } = await AuthService.verifyTotpLogin(
         req.body.email,
         req.body.code,
         ip,
@@ -201,8 +252,107 @@ export class AuthController {
         success: true,
         data: {
           user,
-          message: 'Authenticated successfully via one-time passcode.',
+          message: 'Authenticated successfully via authenticator TOTP.',
         },
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  public static async verifyTotpChallenge(req: Request, res: Response, next: NextFunction) {
+    try {
+      const ip = getClientIp(req);
+      const ua = getUserAgent(req);
+      const { user, rawToken } = await AuthService.completeTotpChallenge(
+        req.body.mfaToken,
+        req.body.code,
+        ip,
+        ua
+      );
+
+      SessionService.setSessionCookie(res, rawToken);
+
+      res.status(200).json({
+        success: true,
+        data: {
+          user,
+          message: 'Authenticated successfully via password and TOTP.',
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  public static async confirmSignupTotp(req: Request, res: Response, next: NextFunction) {
+    try {
+      const ip = getClientIp(req);
+      const ua = getUserAgent(req);
+      const result = await TotpService.confirmSignupEnrollment(
+        req.body.setupToken,
+        req.body.code,
+        ip,
+        ua
+      );
+
+      res.status(200).json({
+        success: true,
+        data: result,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  public static async beginTotpSetup(req: Request, res: Response, next: NextFunction) {
+    try {
+      const ip = getClientIp(req);
+      const ua = getUserAgent(req);
+      const result = await TotpService.beginEnrollment(req.user!.id, {
+        ipAddress: ip,
+        userAgent: ua,
+      });
+
+      res.status(200).json({
+        success: true,
+        data: result,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  public static async confirmTotpSetup(req: Request, res: Response, next: NextFunction) {
+    try {
+      const ip = getClientIp(req);
+      const ua = getUserAgent(req);
+      const result = await TotpService.confirmEnrollment(req.user!.id, req.body.code, ip, ua);
+
+      res.status(200).json({
+        success: true,
+        data: result,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  public static async disableTotp(req: Request, res: Response, next: NextFunction) {
+    try {
+      const ip = getClientIp(req);
+      const ua = getUserAgent(req);
+      const result = await TotpService.disableTotp(
+        req.user!.id,
+        req.body.password,
+        req.body.code,
+        ip,
+        ua
+      );
+
+      res.status(200).json({
+        success: true,
+        data: result,
       });
     } catch (err) {
       next(err);

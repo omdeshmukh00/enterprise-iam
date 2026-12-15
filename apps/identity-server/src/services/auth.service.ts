@@ -5,9 +5,11 @@ import { SessionService } from './session.service.js';
 import { VerificationService } from './verification.service.js';
 import { AuditService } from './audit.service.js';
 import { EmailService } from './email.service.js';
+import { TotpService, TotpSetupPayload } from './totp.service.js';
 import { BadRequestError, UnauthorizedError, ConflictError, ForbiddenError } from '../utils/errors.js';
 import { toSafeUser, SafeUser } from '../utils/helpers.js';
 import { hashToken, generateSecureToken } from '../utils/tokens.js';
+import { createSignedActionToken, verifySignedActionToken } from '../crypto/encryption.js';
 import { logDevAuthOtp } from '../utils/devOtpLogger.js';
 import { RegisterDTO, LoginDTO } from '../types/auth.types.js';
 
@@ -19,7 +21,7 @@ export class AuthService {
     data: RegisterDTO,
     ipAddress?: string,
     userAgent?: string
-  ): Promise<{ user: SafeUser; verificationToken: string }> {
+  ): Promise<{ user: SafeUser; verificationToken: string; totpSetup?: TotpSetupPayload }> {
     const existing = await prisma.user.findUnique({
       where: { email: data.email.toLowerCase() },
     });
@@ -62,6 +64,15 @@ export class AuthService {
       otpCode
     );
 
+    let totpSetup: TotpSetupPayload | undefined;
+    if (data.setupTotp) {
+      totpSetup = await TotpService.beginEnrollment(user.id, {
+        includeSetupToken: true,
+        ipAddress,
+        userAgent,
+      });
+    }
+
     // Audit log
     await AuditService.logEvent({
       actorUserId: user.id,
@@ -71,12 +82,13 @@ export class AuthService {
       status: 'SUCCESS',
       ipAddress,
       userAgent,
-      metadata: { email: user.email },
+      metadata: { email: user.email, setupTotp: Boolean(data.setupTotp) },
     });
 
     return {
       user: toSafeUser(user),
       verificationToken: rawToken,
+      ...(totpSetup ? { totpSetup } : {}),
     };
   }
 
@@ -87,7 +99,10 @@ export class AuthService {
     data: LoginDTO,
     ipAddress?: string,
     userAgent?: string
-  ): Promise<{ user: SafeUser; rawToken: string }> {
+  ): Promise<
+    | { requiresTotp: false; user: SafeUser; rawToken: string }
+    | { requiresTotp: true; mfaToken: string; user: SafeUser }
+  > {
     const email = data.email.toLowerCase();
     const user = await prisma.user.findUnique({
       where: { email },
@@ -137,28 +152,57 @@ export class AuthService {
       throw new UnauthorizedError('Unable to sign in with the provided credentials.', 'INVALID_CREDENTIALS');
     }
 
+    let authenticatedUser = user;
+    let authMethod = 'PASSWORD';
+
+    if (user.totpEnabled && user.totpSecretEncrypted) {
+      if (!data.totpCode) {
+        const mfaToken = createSignedActionToken(user.id, 'totp-login-mfa', 5 * 60);
+        await AuditService.logEvent({
+          actorUserId: user.id,
+          action: 'LOGIN_TOTP_CHALLENGE',
+          resourceType: 'AUTH',
+          resourceId: user.id,
+          status: 'SUCCESS',
+          ipAddress,
+          userAgent,
+          metadata: { email },
+        });
+
+        return {
+          requiresTotp: true,
+          mfaToken,
+          user: toSafeUser(user),
+        };
+      }
+
+      authenticatedUser = await TotpService.verifyUserTotp(user, data.totpCode, ipAddress, userAgent);
+      authMethod = 'PASSWORD_TOTP';
+    }
+
     // Create database session
-    const { rawToken, session } = await SessionService.createSession(user.id, ipAddress, userAgent);
+    const { rawToken, session } = await SessionService.createSession(authenticatedUser.id, ipAddress, userAgent);
 
     // Update lastLoginAt
     const updatedUser = await prisma.user.update({
-      where: { id: user.id },
+      where: { id: authenticatedUser.id },
       data: { lastLoginAt: new Date() },
     });
 
     // Audit log
     await AuditService.logEvent({
-      actorUserId: user.id,
+      actorUserId: authenticatedUser.id,
       action: 'LOGIN_SUCCESS',
       resourceType: 'AUTH',
       resourceId: session.id,
       status: 'SUCCESS',
       ipAddress,
       userAgent,
-      metadata: { sessionId: session.id },
+      metadata: { sessionId: session.id, method: authMethod },
     });
 
     return {
+      requiresTotp: false,
       user: toSafeUser(updatedUser),
       rawToken,
     };
@@ -302,7 +346,10 @@ export class AuthService {
     code: string,
     ipAddress?: string,
     userAgent?: string
-  ): Promise<{ user: SafeUser; rawToken: string }> {
+  ): Promise<
+    | { requiresTotp: false; user: SafeUser; rawToken: string }
+    | { requiresTotp: true; mfaToken: string; user: SafeUser }
+  > {
     const normalizedEmail = email.toLowerCase().trim();
     const codeHash = hashToken(code.trim());
 
@@ -374,18 +421,54 @@ export class AuthService {
           status: 'ACTIVE',
           emailVerified: true,
           emailVerifiedAt: new Date(),
-          lastLoginAt: new Date(),
         },
       });
-    } else {
+    } else if (!user.emailVerified) {
       user = await prisma.user.update({
         where: { id: user.id },
         data: {
-          lastLoginAt: new Date(),
-          ...(user.emailVerified ? {} : { emailVerified: true, emailVerifiedAt: new Date() }),
+          emailVerified: true,
+          emailVerifiedAt: new Date(),
         },
       });
+
+      await AuditService.logEvent({
+        actorUserId: user.id,
+        action: 'EMAIL_VERIFIED',
+        resourceType: 'USER',
+        resourceId: user.id,
+        status: 'SUCCESS',
+        ipAddress,
+        userAgent,
+        metadata: { email: normalizedEmail, method: 'EMAIL_OTP' },
+      });
     }
+
+    // Enforce TOTP MFA uniformly if enabled on this account
+    if (user.totpEnabled && user.totpSecretEncrypted) {
+      const mfaToken = createSignedActionToken(user.id, 'totp-login-mfa', 5 * 60);
+      await AuditService.logEvent({
+        actorUserId: user.id,
+        action: 'LOGIN_TOTP_CHALLENGE',
+        resourceType: 'AUTH',
+        resourceId: user.id,
+        status: 'SUCCESS',
+        ipAddress,
+        userAgent,
+        metadata: { email: normalizedEmail, method: 'OTP' },
+      });
+
+      return {
+        requiresTotp: true,
+        mfaToken,
+        user: toSafeUser(user),
+      };
+    }
+
+    user = await prisma.user.update({
+      where: { id: user.id },
+      data: { lastLoginAt: new Date() },
+    });
 
     // Create session
     const { rawToken, session } = await SessionService.createSession(user.id, ipAddress, userAgent);
@@ -402,7 +485,113 @@ export class AuthService {
     });
 
     return {
+      requiresTotp: false,
       user: toSafeUser(user),
+      rawToken,
+    };
+  }
+
+  /**
+   * Direct Login via Time-Based One-Time Password (TOTP)
+   */
+  public static async verifyTotpLogin(
+    email: string,
+    code: string,
+    ipAddress?: string,
+    userAgent?: string
+  ): Promise<{ user: SafeUser; rawToken: string }> {
+    const normalizedEmail = email.toLowerCase().trim();
+    const user = await prisma.user.findUnique({
+      where: { email: normalizedEmail },
+    });
+
+    if (!user) {
+      await AuditService.logEvent({
+        action: 'LOGIN_TOTP_FAILED',
+        resourceType: 'AUTH',
+        status: 'FAILURE',
+        ipAddress,
+        userAgent,
+        metadata: { email: normalizedEmail, reason: 'ACCOUNT_NOT_FOUND' },
+      });
+      throw new UnauthorizedError(
+        'Invalid authenticator code or TOTP is not configured for this account.',
+        'INVALID_TOTP'
+      );
+    }
+
+    if (user.status === 'SUSPENDED') {
+      throw new ForbiddenError(
+        'Your account has been suspended. Please contact your system administrator.',
+        'ACCOUNT_SUSPENDED'
+      );
+    }
+
+    const verifiedUser = await TotpService.verifyUserTotp(user, code, ipAddress, userAgent);
+    const { rawToken, session } = await SessionService.createSession(verifiedUser.id, ipAddress, userAgent);
+
+    await AuditService.logEvent({
+      actorUserId: verifiedUser.id,
+      action: 'LOGIN_SUCCESS',
+      resourceType: 'AUTH',
+      resourceId: session.id,
+      status: 'SUCCESS',
+      ipAddress,
+      userAgent,
+      metadata: { sessionId: session.id, method: 'TOTP' },
+    });
+
+    return {
+      user: toSafeUser(verifiedUser),
+      rawToken,
+    };
+  }
+
+  /**
+   * Complete Password + TOTP MFA challenge
+   */
+  public static async completeTotpChallenge(
+    mfaToken: string,
+    code: string,
+    ipAddress?: string,
+    userAgent?: string
+  ): Promise<{ user: SafeUser; rawToken: string }> {
+    const payload = verifySignedActionToken(mfaToken, 'totp-login-mfa');
+    if (!payload) {
+      throw new UnauthorizedError(
+        'Your verification session expired. Please enter your email and password again.',
+        'INVALID_MFA_TOKEN'
+      );
+    }
+
+    const user = await prisma.user.findUnique({ where: { id: payload.userId } });
+    if (!user) {
+      throw new UnauthorizedError('Invalid verification session.', 'INVALID_MFA_TOKEN');
+    }
+
+    if (user.status === 'SUSPENDED') {
+      throw new ForbiddenError(
+        'Your account has been suspended. Please contact your system administrator.',
+        'ACCOUNT_SUSPENDED'
+      );
+    }
+
+    const verifiedUser = await TotpService.verifyUserTotp(user, code, ipAddress, userAgent);
+    const { rawToken, session } = await SessionService.createSession(verifiedUser.id, ipAddress, userAgent);
+
+    await AuditService.logEvent({
+      actorUserId: verifiedUser.id,
+      action: 'LOGIN_SUCCESS',
+      resourceType: 'AUTH',
+      resourceId: session.id,
+      status: 'SUCCESS',
+      ipAddress,
+      userAgent,
+      metadata: { sessionId: session.id, method: 'PASSWORD_TOTP' },
+    });
+
+    return {
+      user: toSafeUser(verifiedUser),
       rawToken,
     };
   }

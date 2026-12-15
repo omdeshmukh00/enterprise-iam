@@ -16,6 +16,7 @@ export const registerSchema = z
     email: z.string().trim().email('Invalid email address').toLowerCase(),
     password: passwordSchema,
     confirmPassword: z.string(),
+    setupTotp: z.boolean().optional().default(false),
   })
   .refine((data) => data.password === data.confirmPassword, {
     message: 'Passwords do not match',
@@ -25,6 +26,11 @@ export const registerSchema = z
 export const loginSchema = z.object({
   email: z.string().trim().email('Invalid email address').toLowerCase(),
   password: z.string().min(1, 'Password is required'),
+  totpCode: z
+    .string()
+    .trim()
+    .regex(/^\d{6}$/, 'Authenticator code must be exactly 6 digits')
+    .optional(),
 });
 
 export const forgotPasswordSchema = z.object({
@@ -61,4 +67,34 @@ export const verifyOtpSchema = z.object({
     .trim()
     .length(6, 'Verification code must be exactly 6 digits')
     .regex(/^\d{6}$/, 'Verification code must contain only numbers'),
+});
+
+const totpCodeField = z
+  .string()
+  .trim()
+  .length(6, 'Authenticator code must be exactly 6 digits')
+  .regex(/^\d{6}$/, 'Authenticator code must contain only numbers');
+
+export const verifyTotpSchema = z.object({
+  email: z.string().trim().email('Invalid email address').toLowerCase(),
+  code: totpCodeField,
+});
+
+export const totpChallengeSchema = z.object({
+  mfaToken: z.string().trim().min(1, 'MFA challenge token is required'),
+  code: totpCodeField,
+});
+
+export const confirmTotpSignupSchema = z.object({
+  setupToken: z.string().trim().min(1, 'Setup token is required'),
+  code: totpCodeField,
+});
+
+export const confirmTotpSetupSchema = z.object({
+  code: totpCodeField,
+});
+
+export const disableTotpSchema = z.object({
+  password: z.string().min(1, 'Current password is required'),
+  code: totpCodeField.optional(),
 });
