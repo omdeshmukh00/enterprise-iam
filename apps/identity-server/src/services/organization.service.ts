@@ -1,5 +1,7 @@
+import crypto from 'crypto';
 import { TenantRole } from '@prisma/client';
 import { prisma } from '../config/database.js';
+import { ResilientStore } from '../db/resilientStore.js';
 import { AuthorizationService } from './authorization.service.js';
 import { AuditService } from './audit.service.js';
 import { BadRequestError, ConflictError, NotFoundError } from '../utils/errors.js';
@@ -19,33 +21,51 @@ export class OrganizationService {
    */
   public static async createOrganization(
     creatorUserId: string,
-    data: { name: string; slug?: string },
+    data: {
+      name: string;
+      slug?: string;
+      logoUrl?: string | null;
+      primaryColor?: string;
+      loginTitle?: string | null;
+      requireMfa?: boolean;
+    },
     ipAddress?: string,
     userAgent?: string
   ) {
     const slug = data.slug || slugifyName(data.name);
 
-    const existing = await prisma.organization.findUnique({ where: { slug } });
+    const existing = await ResilientStore.organizations.findBySlug(slug);
     if (existing) {
       throw new ConflictError(`An organization with slug '${slug}' already exists.`, 'ORG_SLUG_EXISTS');
     }
 
-    const org = await prisma.organization.create({
-      data: {
-        name: data.name.trim(),
-        slug,
-        memberships: {
-          create: {
-            userId: creatorUserId,
-            role: 'OWNER',
-          },
-        },
-      },
-      include: {
-        memberships: {
-          where: { userId: creatorUserId },
-        },
-      },
+    const now = new Date();
+    const orgId = crypto.randomUUID();
+    const membershipId = crypto.randomUUID();
+
+    const org = await ResilientStore.organizations.upsert({
+      id: orgId,
+      name: data.name.trim(),
+      slug,
+      logoUrl: data.logoUrl ?? null,
+      primaryColor: data.primaryColor ?? '#0F172A',
+      loginTitle: data.loginTitle ?? null,
+      requireMfa: data.requireMfa ?? false,
+      isActive: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const membership = await ResilientStore.memberships.upsert({
+      id: membershipId,
+      userId: creatorUserId,
+      organizationId: org.id,
+      role: 'OWNER',
+      permissions: [],
+      department: 'Executive',
+      allowedServices: ['finance', 'hr', 'admin'],
+      createdAt: now,
+      updatedAt: now,
     });
 
     await AuditService.logEvent({
@@ -59,14 +79,19 @@ export class OrganizationService {
       metadata: { name: org.name, slug: org.slug },
     });
 
-    const membership = org.memberships[0];
     return {
       id: org.id,
       name: org.name,
       slug: org.slug,
+      logoUrl: org.logoUrl,
+      primaryColor: org.primaryColor,
+      loginTitle: org.loginTitle,
+      requireMfa: org.requireMfa,
       isActive: org.isActive,
       createdAt: org.createdAt,
       role: membership.role,
+      department: membership.department,
+      allowedServices: membership.allowedServices,
       permissions: AuthorizationService.getTenantPermissions(membership.role, membership.permissions),
     };
   }
@@ -161,33 +186,32 @@ export class OrganizationService {
     email: string,
     role: TenantRole,
     ipAddress?: string,
-    userAgent?: string
+    userAgent?: string,
+    options?: { department?: string | null; allowedServices?: string[] }
   ) {
     const normalizedEmail = email.toLowerCase().trim();
-    const targetUser = await prisma.user.findUnique({ where: { email: normalizedEmail } });
+    const targetUser = await ResilientStore.users.findByEmail(normalizedEmail);
     if (!targetUser) {
       throw new NotFoundError(`No account found for ${normalizedEmail}.`, 'USER_NOT_FOUND');
     }
 
-    const existing = await prisma.membership.findUnique({
-      where: {
-        userId_organizationId: {
-          userId: targetUser.id,
-          organizationId,
-        },
-      },
-    });
+    const existing = await ResilientStore.memberships.findByUserAndOrg(targetUser.id, organizationId);
 
     if (existing) {
       throw new ConflictError('User is already a member of this organization.', 'MEMBERSHIP_EXISTS');
     }
 
-    const membership = await prisma.membership.create({
-      data: {
-        userId: targetUser.id,
-        organizationId,
-        role,
-      },
+    const now = new Date();
+    const membership = await ResilientStore.memberships.upsert({
+      id: crypto.randomUUID(),
+      userId: targetUser.id,
+      organizationId,
+      role,
+      permissions: [],
+      department: options?.department ?? null,
+      allowedServices: options?.allowedServices ?? [],
+      createdAt: now,
+      updatedAt: now,
     });
 
     await AuditService.logEvent({
@@ -208,6 +232,8 @@ export class OrganizationService {
       firstName: targetUser.firstName,
       lastName: targetUser.lastName,
       role: membership.role,
+      department: membership.department,
+      allowedServices: membership.allowedServices,
       permissions: AuthorizationService.getTenantPermissions(membership.role, membership.permissions),
       joinedAt: membership.createdAt,
     };

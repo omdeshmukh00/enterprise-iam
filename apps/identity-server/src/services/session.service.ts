@@ -1,6 +1,7 @@
 import { Response } from 'express';
 import { prisma } from '../config/database.js';
 import { env } from '../config/env.js';
+import { ResilientStore } from '../db/resilientStore.js';
 import { generateSecureToken, hashToken } from '../utils/tokens.js';
 import { logger } from '../utils/logger.js';
 import { Session, User } from '@prisma/client';
@@ -19,14 +20,12 @@ export class SessionService {
     const tokenHash = hashToken(rawToken);
     const expiresAt = new Date(Date.now() + env.SESSION_TTL_SECONDS * 1000);
 
-    const session = await prisma.session.create({
-      data: {
-        userId,
-        tokenHash,
-        expiresAt,
-        ipAddress: ipAddress || null,
-        userAgent: userAgent || null,
-      },
+    const session = await ResilientStore.sessions.create({
+      userId,
+      tokenHash,
+      expiresAt,
+      ipAddress: ipAddress || null,
+      userAgent: userAgent || null,
     });
 
     return { rawToken, session };
@@ -44,45 +43,36 @@ export class SessionService {
     const tokenHash = hashToken(rawToken);
     const now = new Date();
 
-    const session = await prisma.session.findUnique({
-      where: { tokenHash },
-      include: { user: true },
-    });
+    const found = await ResilientStore.sessions.findByTokenHashWithUser(tokenHash);
+    if (!found) return null;
 
-    if (!session) return null;
+    const { session, user } = found;
 
     // Check if revoked
     if (session.revokedAt !== null) return null;
 
     // Check absolute expiration
-    if (session.expiresAt <= now) return null;
+    if (new Date(session.expiresAt) <= now) return null;
 
     // Check idle timeout
     const idleLimit = env.SESSION_IDLE_TIMEOUT_SECONDS * 1000;
-    const timeSinceLastActive = now.getTime() - session.lastActiveAt.getTime();
+    const timeSinceLastActive = now.getTime() - new Date(session.lastActiveAt).getTime();
     if (timeSinceLastActive > idleLimit) {
-      // Mark as revoked due to idle timeout
-      await prisma.session.update({
-        where: { id: session.id },
-        data: { revokedAt: now },
-      });
+      await ResilientStore.sessions.updateById(session.id, { revokedAt: now });
       return null;
     }
 
     // Check if user is suspended
-    if (session.user.status === 'SUSPENDED') {
+    if (user.status === 'SUSPENDED') {
       return null;
     }
 
-    // Refresh lastActiveAt if more than 60 seconds have elapsed
+    // Refresh lastActiveAt if more than 60 seconds have elapsed (non-blocking)
     if (timeSinceLastActive > 60 * 1000) {
-      await prisma.session.update({
-        where: { id: session.id },
-        data: { lastActiveAt: now },
-      });
+      void ResilientStore.sessions.updateById(session.id, { lastActiveAt: now });
     }
 
-    return { session, user: session.user };
+    return { session, user };
   }
 
   /**
@@ -93,11 +83,7 @@ export class SessionService {
     const tokenHash = hashToken(rawToken);
 
     try {
-      await prisma.session.updateMany({
-        where: { tokenHash, revokedAt: null },
-        data: { revokedAt: new Date() },
-      });
-      return true;
+      return await ResilientStore.sessions.revokeByTokenHash(tokenHash);
     } catch (err) {
       logger.error('Failed to revoke session by token', err);
       return false;
@@ -109,14 +95,7 @@ export class SessionService {
    */
   public static async revokeSessionById(sessionId: string, userId?: string): Promise<boolean> {
     try {
-      const where: { id: string; userId?: string } = { id: sessionId };
-      if (userId) where.userId = userId;
-
-      await prisma.session.updateMany({
-        where: { ...where, revokedAt: null },
-        data: { revokedAt: new Date() },
-      });
-      return true;
+      return await ResilientStore.sessions.revokeById(sessionId, userId);
     } catch (err) {
       logger.error('Failed to revoke session by id', err);
       return false;
@@ -130,20 +109,7 @@ export class SessionService {
     userId: string,
     exceptSessionId?: string
   ): Promise<number> {
-    const where: { userId: string; revokedAt: null; id?: { not: string } } = {
-      userId,
-      revokedAt: null,
-    };
-    if (exceptSessionId) {
-      where.id = { not: exceptSessionId };
-    }
-
-    const result = await prisma.session.updateMany({
-      where,
-      data: { revokedAt: new Date() },
-    });
-
-    return result.count;
+    return ResilientStore.sessions.revokeAllForUser(userId, exceptSessionId);
   }
 
   /**

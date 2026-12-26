@@ -1,5 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '../config/database.js';
+import { ResilientStore } from '../db/resilientStore.js';
 import { logger } from '../utils/logger.js';
 
 export interface CreateAuditLogParams {
@@ -19,24 +20,21 @@ export class AuditService {
    */
   public static async logEvent(params: CreateAuditLogParams) {
     try {
-      return await prisma.auditLog.create({
-        data: {
-          actorUserId: params.actorUserId || null,
-          action: params.action,
-          resourceType: params.resourceType,
-          resourceId: params.resourceId || null,
-          status: params.status,
-          ipAddress: params.ipAddress || null,
-          userAgent: params.userAgent || null,
-          metadata: params.metadata ? (params.metadata as Prisma.InputJsonValue) : Prisma.JsonNull,
-        },
+      return ResilientStore.auditLogs.writeAsync({
+        actorUserId: params.actorUserId || null,
+        action: params.action,
+        resourceType: params.resourceType,
+        resourceId: params.resourceId || null,
+        status: params.status,
+        ipAddress: params.ipAddress || null,
+        userAgent: params.userAgent || null,
+        metadata: params.metadata || null,
       });
     } catch (err) {
-      logger.error('Failed to write audit log to database', {
+      logger.error('Failed to dispatch audit log', {
         action: params.action,
         error: err instanceof Error ? err.message : String(err),
       });
-      // Do not throw to avoid crashing core business logic
       return null;
     }
   }
@@ -45,25 +43,16 @@ export class AuditService {
    * Retrieves security activity for a specific user (for /users/me/activity).
    */
   public static async getUserActivity(userId: string, limit = 20) {
-    return prisma.auditLog.findMany({
-      where: {
-        OR: [
-          { actorUserId: userId },
-          { resourceId: userId, resourceType: 'USER' },
-        ],
-      },
-      orderBy: { timestamp: 'desc' },
-      take: limit,
-      select: {
-        id: true,
-        timestamp: true,
-        action: true,
-        status: true,
-        ipAddress: true,
-        userAgent: true,
-        metadata: true,
-      },
-    });
+    const logs = await ResilientStore.auditLogs.findForUser(userId, limit);
+    return logs.map((l) => ({
+      id: l.id,
+      timestamp: l.timestamp,
+      action: l.action,
+      status: l.status,
+      ipAddress: l.ipAddress,
+      userAgent: l.userAgent,
+      metadata: l.metadata,
+    }));
   }
 
   /**

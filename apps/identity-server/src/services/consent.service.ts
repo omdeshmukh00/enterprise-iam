@@ -1,4 +1,4 @@
-import { prisma } from '../config/database.js';
+import { ResilientStore } from '../db/resilientStore.js';
 import { AuditService } from './audit.service.js';
 import { OAuthConsent } from '@prisma/client';
 
@@ -47,11 +47,7 @@ export class ConsentService {
     clientId: string,
     requestedScopes: string[]
   ): Promise<boolean> {
-    const consent = await prisma.oAuthConsent.findUnique({
-      where: {
-        userId_clientId: { userId, clientId },
-      },
-    });
+    const consent = await ResilientStore.oauthConsents.findByUserAndClient(userId, clientId);
 
     if (!consent || consent.revokedAt !== null) {
       return false;
@@ -71,21 +67,7 @@ export class ConsentService {
     ipAddress?: string,
     userAgent?: string
   ): Promise<OAuthConsent> {
-    const consent = await prisma.oAuthConsent.upsert({
-      where: {
-        userId_clientId: { userId, clientId },
-      },
-      create: {
-        userId,
-        clientId,
-        scopes,
-        revokedAt: null,
-      },
-      update: {
-        scopes,
-        revokedAt: null,
-      },
-    });
+    const consent = await ResilientStore.oauthConsents.upsert(userId, clientId, scopes);
 
     await AuditService.logEvent({
       actorUserId: userId,
@@ -102,7 +84,7 @@ export class ConsentService {
   }
 
   /**
-   * Revokes a user's consent grant for an application.
+   * Revokes a user's consent grant and deletes active refresh tokens for an application.
    * This is separate from application logout.
    */
   public static async revokeConsent(
@@ -112,28 +94,7 @@ export class ConsentService {
     userAgent?: string
   ): Promise<boolean> {
     try {
-      await prisma.oAuthConsent.updateMany({
-        where: {
-          userId,
-          clientId,
-          revokedAt: null,
-        },
-        data: {
-          revokedAt: new Date(),
-        },
-      });
-
-      // Also revoke active refresh tokens for this user and client
-      await prisma.oAuthRefreshToken.updateMany({
-        where: {
-          userId,
-          clientId,
-          revokedAt: null,
-        },
-        data: {
-          revokedAt: new Date(),
-        },
-      });
+      await ResilientStore.oauthConsents.deleteAndRevokeTokens(userId, clientId);
 
       await AuditService.logEvent({
         actorUserId: userId,
@@ -153,48 +114,52 @@ export class ConsentService {
   }
 
   /**
-   * Lists active application consents for a user.
+   * Lists active application consents for a user with last used timestamp and recent audit logs.
    */
   public static async getUserConsents(userId: string) {
-    const consents = await prisma.oAuthConsent.findMany({
-      where: {
-        userId,
-        revokedAt: null,
-      },
-      include: {
-        client: {
-          select: {
-            clientId: true,
-            name: true,
-            clientType: true,
-            redirectUris: true,
-            createdAt: true,
-          },
-        },
-      },
-      orderBy: { updatedAt: 'desc' },
-    });
+    const consents = await ResilientStore.oauthConsents.listWithClientForUser(userId);
 
-    return consents.map((c) => {
-      let launchUrl: string | null = null;
-      if (c.client.redirectUris.length > 0) {
-        try {
-          launchUrl = new URL(c.client.redirectUris[0]).origin;
-        } catch {
-          launchUrl = null;
+    return Promise.all(
+      consents.map(async (c) => {
+        let launchUrl: string | null = null;
+        if (c.client && c.client.redirectUris.length > 0) {
+          try {
+            launchUrl = new URL(c.client.redirectUris[0]).origin;
+          } catch {
+            launchUrl = null;
+          }
         }
-      }
 
-      return {
-        id: c.id,
-        clientId: c.clientId,
-        clientName: c.client.name,
-        clientType: c.client.clientType,
-        launchUrl,
-        scopes: c.scopes,
-        grantedAt: c.createdAt,
-        updatedAt: c.updatedAt,
-      };
-    });
+        const recentLogs = await ResilientStore.auditLogs.findRecentForUserAndClient(
+          userId,
+          c.clientId,
+          5
+        );
+
+        const lastUsedAt = recentLogs.length > 0 ? recentLogs[0].timestamp : c.updatedAt;
+
+        return {
+          id: c.id,
+          clientId: c.clientId,
+          clientName: c.client?.name || c.clientId,
+          clientType: c.client?.clientType || 'PUBLIC',
+          organizationId: c.client?.organizationId ?? null,
+          isFirstParty: c.client?.isFirstParty ?? false,
+          launchUrl,
+          scopes: c.scopes,
+          grantedAt: c.createdAt,
+          updatedAt: c.updatedAt,
+          lastUsedAt,
+          recentAuditLogs: recentLogs.map((l) => ({
+            id: l.id,
+            action: l.action,
+            status: l.status,
+            timestamp: l.timestamp,
+            ipAddress: l.ipAddress,
+            userAgent: l.userAgent,
+          })),
+        };
+      })
+    );
   }
 }

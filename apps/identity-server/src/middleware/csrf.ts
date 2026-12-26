@@ -35,7 +35,12 @@ export function csrfProtection(req: Request, _res: Response, next: NextFunction)
     return next();
   }
 
-  const allowedOrigins = [...env.CORS_ALLOWED_ORIGINS, env.APP_BASE_URL, 'http://localhost:5000'];
+  const allowedOrigins = [
+    ...env.CORS_ALLOWED_ORIGINS,
+    env.FRONTEND_URL,
+    env.APP_BASE_URL,
+    'http://localhost:5000',
+  ];
 
   // If origin is provided and not literal "null", validate strictly against allowed origins
   if (origin && origin !== 'null') {

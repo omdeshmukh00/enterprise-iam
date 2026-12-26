@@ -2,6 +2,11 @@ import { User } from '@prisma/client';
 import { prisma } from '../config/database.js';
 import { env } from '../config/env.js';
 import {
+  ResilientStore,
+  isPostgresTransientError,
+} from '../db/resilientStore.js';
+import { getMongoCollection, isPostgresHealthy } from '../db/mongo.js';
+import {
   encryptSecret,
   decryptSecret,
   createSignedActionToken,
@@ -38,7 +43,7 @@ export class TotpService {
     userId: string,
     options?: { includeSetupToken?: boolean; ipAddress?: string; userAgent?: string }
   ): Promise<TotpSetupPayload> {
-    const user = await prisma.user.findUnique({ where: { id: userId } });
+    const user = await ResilientStore.users.findById(userId);
     if (!user) {
       throw new NotFoundError('User not found.');
     }
@@ -46,10 +51,7 @@ export class TotpService {
     const secret = generateTotpSecret();
     const totpPendingSecretEncrypted = encryptSecret(secret);
 
-    await prisma.user.update({
-      where: { id: user.id },
-      data: { totpPendingSecretEncrypted },
-    });
+    await ResilientStore.users.update(user.id, { totpPendingSecretEncrypted });
 
     const issuer = env.MFA_ISSUER || 'IdentityHub';
     const digits = env.MFA_DIGITS;
@@ -96,7 +98,7 @@ export class TotpService {
     ipAddress?: string,
     userAgent?: string
   ): Promise<{ user: SafeUser; message: string }> {
-    const user = await prisma.user.findUnique({ where: { id: userId } });
+    const user = await ResilientStore.users.findById(userId);
     if (!user) {
       throw new NotFoundError('User not found.');
     }
@@ -128,15 +130,12 @@ export class TotpService {
       );
     }
 
-    const updated = await prisma.user.update({
-      where: { id: user.id },
-      data: {
-        totpEnabled: true,
-        totpSecretEncrypted: user.totpPendingSecretEncrypted,
-        totpPendingSecretEncrypted: null,
-        totpVerifiedAt: new Date(),
-        totpLastUsedStep: step,
-      },
+    const updated = await ResilientStore.users.update(user.id, {
+      totpEnabled: true,
+      totpSecretEncrypted: user.totpPendingSecretEncrypted,
+      totpPendingSecretEncrypted: null,
+      totpVerifiedAt: new Date(),
+      totpLastUsedStep: step,
     });
 
     await AuditService.logEvent({
@@ -197,7 +196,7 @@ export class TotpService {
     ipAddress?: string,
     userAgent?: string
   ): Promise<{ user: SafeUser; message: string }> {
-    const user = await prisma.user.findUnique({ where: { id: userId } });
+    const user = await ResilientStore.users.findById(userId);
     if (!user) {
       throw new NotFoundError('User not found.');
     }
@@ -239,15 +238,12 @@ export class TotpService {
       }
     }
 
-    const updated = await prisma.user.update({
-      where: { id: user.id },
-      data: {
-        totpEnabled: false,
-        totpSecretEncrypted: null,
-        totpPendingSecretEncrypted: null,
-        totpVerifiedAt: null,
-        totpLastUsedStep: null,
-      },
+    const updated = await ResilientStore.users.update(user.id, {
+      totpEnabled: false,
+      totpSecretEncrypted: null,
+      totpPendingSecretEncrypted: null,
+      totpVerifiedAt: null,
+      totpLastUsedStep: null,
     });
 
     await AuditService.logEvent({
@@ -314,18 +310,65 @@ export class TotpService {
     }
 
     // Atomic compare-and-set to block concurrent replay of the same 30-second window
-    const updatedCount = await prisma.user.updateMany({
-      where: {
-        id: user.id,
-        OR: [{ totpLastUsedStep: null }, { totpLastUsedStep: { lt: step } }],
-      },
-      data: {
-        totpLastUsedStep: step,
-        lastLoginAt: new Date(),
-      },
-    });
+    let replayBlocked = false;
+    let updatedUser: User | null = null;
+    let handledByPg = false;
 
-    if (updatedCount.count === 0) {
+    if (isPostgresHealthy()) {
+      try {
+        const timeoutMs = env.DB_WRITE_TIMEOUT_MS || 3000;
+        const updatedCount = await Promise.race([
+          prisma.user.updateMany({
+            where: {
+              id: user.id,
+              OR: [{ totpLastUsedStep: null }, { totpLastUsedStep: { lt: step } }],
+            },
+            data: {
+              totpLastUsedStep: step,
+              lastLoginAt: new Date(),
+            },
+          }),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => {
+              const e = new Error('Postgres TOTP CAS timed out') as Error & { code?: string };
+              e.code = 'DB_TIMEOUT';
+              reject(e);
+            }, timeoutMs)
+          ),
+        ]);
+        handledByPg = true;
+        if (updatedCount.count === 0) {
+          replayBlocked = true;
+        } else {
+          updatedUser = await ResilientStore.users.update(user.id, {
+            totpLastUsedStep: step,
+            lastLoginAt: new Date(),
+          });
+        }
+      } catch (err) {
+        if (!isPostgresTransientError(err)) throw err;
+      }
+    }
+
+    if (!handledByPg) {
+      const col = await getMongoCollection<User>('users');
+      if (col) {
+        const res = await col.updateOne(
+          {
+            id: user.id,
+            $or: [{ totpLastUsedStep: null }, { totpLastUsedStep: { $lt: step } }],
+          },
+          { $set: { totpLastUsedStep: step, lastLoginAt: new Date(), updatedAt: new Date() } }
+        );
+        if (res.matchedCount === 0) {
+          replayBlocked = true;
+        } else {
+          updatedUser = await ResilientStore.users.findById(user.id);
+        }
+      }
+    }
+
+    if (replayBlocked) {
       await AuditService.logEvent({
         actorUserId: user.id,
         action: 'LOGIN_TOTP_FAILED',
@@ -342,7 +385,6 @@ export class TotpService {
       );
     }
 
-    const refreshed = await prisma.user.findUnique({ where: { id: user.id } });
-    return refreshed ?? user;
+    return updatedUser ?? user;
   }
 }

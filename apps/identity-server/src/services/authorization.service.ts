@@ -1,5 +1,5 @@
 import { Membership, Organization, Role, TenantRole, User } from '@prisma/client';
-import { prisma } from '../config/database.js';
+import { ResilientStore } from '../db/resilientStore.js';
 import { AuditService } from './audit.service.js';
 import { ForbiddenError, NotFoundError } from '../utils/errors.js';
 
@@ -70,9 +70,7 @@ export class AuthorizationService {
     requiredPermissions: string[] = [],
     context?: { ipAddress?: string; userAgent?: string }
   ): Promise<{ organization: Organization; membership: Membership; permissions: string[] }> {
-    const organization = await prisma.organization.findUnique({
-      where: { id: organizationId },
-    });
+    const organization = await ResilientStore.organizations.findById(organizationId);
 
     if (!organization) {
       throw new NotFoundError('Organization (tenant) not found.', 'TENANT_NOT_FOUND');
@@ -92,14 +90,7 @@ export class AuthorizationService {
       throw new ForbiddenError('This organization tenant is currently inactive.', 'TENANT_INACTIVE');
     }
 
-    const membership = await prisma.membership.findUnique({
-      where: {
-        userId_organizationId: {
-          userId: user.id,
-          organizationId,
-        },
-      },
-    });
+    const membership = await ResilientStore.memberships.findByUserAndOrg(user.id, organizationId);
 
     if (!membership) {
       await AuditService.logEvent({

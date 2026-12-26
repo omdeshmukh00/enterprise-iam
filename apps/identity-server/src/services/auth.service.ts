@@ -1,5 +1,6 @@
 import { prisma } from '../config/database.js';
 import { env } from '../config/env.js';
+import { ResilientStore } from '../db/resilientStore.js';
 import { PasswordService } from './password.service.js';
 import { SessionService } from './session.service.js';
 import { VerificationService } from './verification.service.js';
@@ -22,9 +23,7 @@ export class AuthService {
     ipAddress?: string,
     userAgent?: string
   ): Promise<{ user: SafeUser; verificationToken: string; totpSetup?: TotpSetupPayload }> {
-    const existing = await prisma.user.findUnique({
-      where: { email: data.email.toLowerCase() },
-    });
+    const existing = await ResilientStore.users.findByEmail(data.email);
 
     if (existing) {
       throw new ConflictError('An account with this email address already exists.', 'USER_ALREADY_EXISTS');
@@ -32,16 +31,14 @@ export class AuthService {
 
     const passwordHash = await PasswordService.hashPassword(data.password);
 
-    const user = await prisma.user.create({
-      data: {
-        email: data.email.toLowerCase(),
-        passwordHash,
-        firstName: data.firstName.trim(),
-        lastName: data.lastName.trim(),
-        role: 'USER',
-        status: 'ACTIVE',
-        emailVerified: false,
-      },
+    const user = await ResilientStore.users.create({
+      email: data.email.toLowerCase(),
+      passwordHash,
+      firstName: data.firstName.trim(),
+      lastName: data.lastName.trim(),
+      role: 'USER',
+      status: 'ACTIVE',
+      emailVerified: false,
     });
 
     // Create verification token and 6-digit OTP code
@@ -104,9 +101,7 @@ export class AuthService {
     | { requiresTotp: true; mfaToken: string; user: SafeUser }
   > {
     const email = data.email.toLowerCase();
-    const user = await prisma.user.findUnique({
-      where: { email },
-    });
+    const user = await ResilientStore.users.findByEmail(email);
 
     if (!user) {
       await AuditService.logEvent({
@@ -184,9 +179,8 @@ export class AuthService {
     const { rawToken, session } = await SessionService.createSession(authenticatedUser.id, ipAddress, userAgent);
 
     // Update lastLoginAt
-    const updatedUser = await prisma.user.update({
-      where: { id: authenticatedUser.id },
-      data: { lastLoginAt: new Date() },
+    const updatedUser = await ResilientStore.users.update(authenticatedUser.id, {
+      lastLoginAt: new Date(),
     });
 
     // Audit log
@@ -266,9 +260,7 @@ export class AuthService {
     userAgent?: string
   ): Promise<{ success: boolean; message: string }> {
     const normalizedEmail = email.toLowerCase().trim();
-    const user = await prisma.user.findUnique({
-      where: { email: normalizedEmail },
-    });
+    const user = await ResilientStore.users.findByEmail(normalizedEmail);
 
     if (user && user.status === 'SUSPENDED') {
       await AuditService.logEvent({
@@ -392,9 +384,7 @@ export class AuthService {
       data: { usedAt: new Date() },
     });
 
-    let user = await prisma.user.findUnique({
-      where: { email: normalizedEmail },
-    });
+    let user = await ResilientStore.users.findByEmail(normalizedEmail);
 
     if (user && user.status === 'SUSPENDED') {
       throw new ForbiddenError(
@@ -411,25 +401,20 @@ export class AuthService {
       const firstName = nameParts[0] ? nameParts[0].charAt(0).toUpperCase() + nameParts[0].slice(1) : 'User';
       const lastName = nameParts[1] ? nameParts[1].charAt(0).toUpperCase() + nameParts[1].slice(1) : '';
 
-      user = await prisma.user.create({
-        data: {
-          email: normalizedEmail,
-          passwordHash,
-          firstName,
-          lastName,
-          role: 'USER',
-          status: 'ACTIVE',
-          emailVerified: true,
-          emailVerifiedAt: new Date(),
-        },
+      user = await ResilientStore.users.create({
+        email: normalizedEmail,
+        passwordHash,
+        firstName,
+        lastName,
+        role: 'USER',
+        status: 'ACTIVE',
+        emailVerified: true,
+        emailVerifiedAt: new Date(),
       });
     } else if (!user.emailVerified) {
-      user = await prisma.user.update({
-        where: { id: user.id },
-        data: {
-          emailVerified: true,
-          emailVerifiedAt: new Date(),
-        },
+      user = await ResilientStore.users.update(user.id, {
+        emailVerified: true,
+        emailVerifiedAt: new Date(),
       });
 
       await AuditService.logEvent({
@@ -465,10 +450,7 @@ export class AuthService {
       };
     }
 
-    user = await prisma.user.update({
-      where: { id: user.id },
-      data: { lastLoginAt: new Date() },
-    });
+    user = await ResilientStore.users.update(user.id, { lastLoginAt: new Date() });
 
     // Create session
     const { rawToken, session } = await SessionService.createSession(user.id, ipAddress, userAgent);
@@ -501,9 +483,7 @@ export class AuthService {
     userAgent?: string
   ): Promise<{ user: SafeUser; rawToken: string }> {
     const normalizedEmail = email.toLowerCase().trim();
-    const user = await prisma.user.findUnique({
-      where: { email: normalizedEmail },
-    });
+    const user = await ResilientStore.users.findByEmail(normalizedEmail);
 
     if (!user) {
       await AuditService.logEvent({
@@ -564,7 +544,7 @@ export class AuthService {
       );
     }
 
-    const user = await prisma.user.findUnique({ where: { id: payload.userId } });
+    const user = await ResilientStore.users.findById(payload.userId);
     if (!user) {
       throw new UnauthorizedError('Invalid verification session.', 'INVALID_MFA_TOKEN');
     }

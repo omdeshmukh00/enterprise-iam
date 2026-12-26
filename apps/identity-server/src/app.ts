@@ -12,6 +12,7 @@ import oidcRoutes from './routes/oidc.routes.js';
 import consentRoutes from './routes/consent.routes.js';
 import clientRoutes from './routes/client.routes.js';
 import organizationRoutes from './routes/organization.routes.js';
+import publicRoutes from './routes/public.routes.js';
 import { errorHandler } from './middleware/errorHandler.js';
 import { NotFoundError } from './utils/errors.js';
 import { csrfProtection } from './middleware/csrf.js';
@@ -45,7 +46,12 @@ app.use(
       // Allow requests with no origin or 'null' (e.g. mobile apps, curl, server-to-server, or same-origin form POSTs)
       if (!origin || origin === 'null') return callback(null, true);
 
-      const allowed = [...env.CORS_ALLOWED_ORIGINS, env.APP_BASE_URL, 'http://localhost:5000'];
+      const allowed = [
+        ...env.CORS_ALLOWED_ORIGINS,
+        env.FRONTEND_URL,
+        env.APP_BASE_URL,
+        'http://localhost:5000',
+      ];
       if (allowed.includes(origin)) {
         return callback(null, true);
       }
@@ -84,6 +90,8 @@ app.use(csrfProtection);
 
 // Mount Application Routes
 app.use('/', healthRoutes);
+app.use('/api/public', publicRoutes);
+app.use('/api/user/connected-apps', consentRoutes);
 app.use('/', oidcRoutes);
 app.use('/oauth', oauthRoutes);
 app.use('/auth', authRoutes);

@@ -1,5 +1,5 @@
-import { prisma } from '../config/database.js';
 import { env } from '../config/env.js';
+import { ResilientStore } from '../db/resilientStore.js';
 import { generateSecureToken, hashToken } from '../utils/tokens.js';
 import { BadRequestError } from '../utils/errors.js';
 import { AuditService } from './audit.service.js';
@@ -17,20 +17,7 @@ export class VerificationService {
     const otpCode = Math.floor(100000 + Math.random() * 900000).toString();
     const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000); // 24 hours
 
-    // Invalidate existing unused verification tokens
-    await prisma.emailVerificationToken.updateMany({
-      where: { userId, usedAt: null },
-      data: { usedAt: new Date() },
-    });
-
-    await prisma.emailVerificationToken.create({
-      data: {
-        userId,
-        tokenHash,
-        otpCode,
-        expiresAt,
-      },
-    });
+    await ResilientStore.verificationTokens.createForUser(userId, tokenHash, otpCode, expiresAt);
 
     return { rawToken, otpCode };
   }
@@ -49,34 +36,12 @@ export class VerificationService {
     }
 
     const isOtp = /^\d{6}$/.test(trimmed);
-    let tokenRecord = null;
-
-    if (isOtp) {
-      // Look for active matching OTP
-      tokenRecord = await prisma.emailVerificationToken.findFirst({
-        where: { otpCode: trimmed, usedAt: null },
-        include: { user: true },
-        orderBy: { createdAt: 'desc' },
-      });
-
-      // If not found as active, check if already used for a friendly message
-      if (!tokenRecord) {
-        const used = await prisma.emailVerificationToken.findFirst({
-          where: { otpCode: trimmed },
-          include: { user: true },
-          orderBy: { createdAt: 'desc' },
-        });
-        if (used) {
-          tokenRecord = used;
-        }
-      }
-    } else {
-      const tokenHash = hashToken(trimmed);
-      tokenRecord = await prisma.emailVerificationToken.findUnique({
-        where: { tokenHash },
-        include: { user: true },
-      });
-    }
+    const tokenHash = isOtp ? '' : hashToken(trimmed);
+    const tokenRecord = await ResilientStore.verificationTokens.findByOtpOrTokenHash(
+      trimmed,
+      tokenHash,
+      isOtp
+    );
 
     if (!tokenRecord) {
       throw new BadRequestError('Invalid or unrecognized verification code/token', 'INVALID_TOKEN');
@@ -93,27 +58,15 @@ export class VerificationService {
       );
     }
 
-    if (tokenRecord.expiresAt <= new Date()) {
+    if (new Date(tokenRecord.expiresAt) <= new Date()) {
       throw new BadRequestError(
         'This verification token or code has expired. Please request a new one.',
         'TOKEN_EXPIRED'
       );
     }
 
-    // Mark token as used and user as verified in a transaction
-    await prisma.$transaction([
-      prisma.emailVerificationToken.update({
-        where: { id: tokenRecord.id },
-        data: { usedAt: new Date() },
-      }),
-      prisma.user.update({
-        where: { id: tokenRecord.userId },
-        data: {
-          emailVerified: true,
-          emailVerifiedAt: new Date(),
-        },
-      }),
-    ]);
+    // Mark token as used and user as verified
+    await ResilientStore.verificationTokens.markUsedAndVerifyUser(tokenRecord.id, tokenRecord.userId);
 
     // Audit log
     await AuditService.logEvent({
@@ -144,9 +97,7 @@ export class VerificationService {
     ipAddress?: string,
     userAgent?: string
   ): Promise<{ success: boolean; message: string }> {
-    const user = await prisma.user.findUnique({
-      where: { email: email.toLowerCase() },
-    });
+    const user = await ResilientStore.users.findByEmail(email);
 
     // Never leak whether user exists
     if (!user) {

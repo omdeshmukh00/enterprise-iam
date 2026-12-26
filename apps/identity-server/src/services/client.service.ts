@@ -1,4 +1,5 @@
 import { prisma } from '../config/database.js';
+import { ResilientStore } from '../db/resilientStore.js';
 import { hashToken } from '../utils/tokens.js';
 import { BadRequestError, NotFoundError, UnauthorizedError, ForbiddenError } from '../utils/errors.js';
 import { OAuthClient } from '@prisma/client';
@@ -11,6 +12,8 @@ export interface CreateClientDTO {
   redirectUris: string[];
   allowedScopes: string[];
   isActive?: boolean;
+  isFirstParty?: boolean;
+  organizationId?: string | null;
 }
 
 export class ClientService {
@@ -18,36 +21,36 @@ export class ClientService {
    * Registers a new OAuth client. Client secret is hashed if provided.
    */
   public static async registerClient(data: CreateClientDTO): Promise<OAuthClient> {
-    const existing = await prisma.oAuthClient.findUnique({
-      where: { clientId: data.clientId },
-    });
+    const existing = await ResilientStore.oauthClients.findByClientId(data.clientId);
 
     if (existing) {
       throw new BadRequestError(`Client with ID ${data.clientId} already exists.`, 'CLIENT_EXISTS');
     }
 
     const clientSecretHash = data.clientSecret ? hashToken(data.clientSecret) : null;
+    const now = new Date();
 
-    return prisma.oAuthClient.create({
-      data: {
-        clientId: data.clientId,
-        name: data.name,
-        clientSecretHash,
-        clientType: data.clientType || 'PUBLIC',
-        redirectUris: data.redirectUris,
-        allowedScopes: data.allowedScopes,
-        isActive: data.isActive !== undefined ? data.isActive : true,
-      },
+    return ResilientStore.oauthClients.upsert({
+      id: data.clientId,
+      clientId: data.clientId,
+      name: data.name,
+      clientSecretHash,
+      clientType: data.clientType || 'PUBLIC',
+      redirectUris: data.redirectUris,
+      allowedScopes: data.allowedScopes,
+      isActive: data.isActive !== undefined ? data.isActive : true,
+      isFirstParty: data.isFirstParty ?? false,
+      organizationId: data.organizationId ?? null,
+      createdAt: now,
+      updatedAt: now,
     });
   }
 
   /**
-   * Retrieves a client by clientId.
+   * Retrieves a client by clientId (with MongoDB failover).
    */
   public static async getClientByClientId(clientId: string): Promise<OAuthClient | null> {
-    return prisma.oAuthClient.findUnique({
-      where: { clientId },
-    });
+    return ResilientStore.oauthClients.findByClientId(clientId);
   }
 
   /**
@@ -131,15 +134,17 @@ export class ClientService {
   public static async ensureDefaultDevelopmentClients(): Promise<void> {
     const clients: CreateClientDTO[] = [
       {
-        clientId: 'identityhub-admin-console',
-        name: 'IdentityHub Admin Console',
+        clientId: 'identityhub-web',
+        name: 'IdentityHub Console',
         clientType: 'PUBLIC',
         redirectUris: [
           'http://localhost:3000/api/auth/callback',
+          'http://localhost:3000/sso/callback',
           'http://localhost:3000/login',
         ],
         allowedScopes: ['openid', 'profile', 'email', 'admin'],
         isActive: true,
+        isFirstParty: true,
       },
       {
         clientId: 'identityhub-crm',
@@ -150,6 +155,7 @@ export class ClientService {
         ],
         allowedScopes: ['openid', 'profile', 'email'],
         isActive: true,
+        isFirstParty: false,
       },
       {
         clientId: 'identityhub-analytics',
@@ -160,36 +166,25 @@ export class ClientService {
         ],
         allowedScopes: ['openid', 'profile', 'email'],
         isActive: true,
+        isFirstParty: false,
       },
     ];
 
     for (const c of clients) {
-      const existing = await prisma.oAuthClient.findUnique({
-        where: { clientId: c.clientId },
+      await ResilientStore.oauthClients.upsert({
+        id: c.clientId,
+        clientId: c.clientId,
+        name: c.name,
+        clientSecretHash: null,
+        clientType: c.clientType || 'PUBLIC',
+        redirectUris: c.redirectUris,
+        allowedScopes: c.allowedScopes,
+        isActive: c.isActive ?? true,
+        isFirstParty: c.isFirstParty ?? false,
+        organizationId: c.organizationId ?? null,
+        createdAt: new Date(),
+        updatedAt: new Date(),
       });
-
-      if (!existing) {
-        await prisma.oAuthClient.create({
-          data: {
-            clientId: c.clientId,
-            name: c.name,
-            clientType: c.clientType || 'PUBLIC',
-            redirectUris: c.redirectUris,
-            allowedScopes: c.allowedScopes,
-            isActive: true,
-          },
-        });
-      } else {
-        // Ensure redirectUris are up to date
-        await prisma.oAuthClient.update({
-          where: { clientId: c.clientId },
-          data: {
-            name: c.name,
-            redirectUris: c.redirectUris,
-            allowedScopes: c.allowedScopes,
-          },
-        });
-      }
     }
   }
 }

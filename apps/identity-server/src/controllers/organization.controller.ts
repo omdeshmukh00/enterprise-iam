@@ -59,7 +59,11 @@ export class OrganizationController {
         req.body.email,
         req.body.role,
         getClientIp(req),
-        getUserAgent(req)
+        getUserAgent(req),
+        {
+          department: req.body.department,
+          allowedServices: req.body.allowedServices,
+        }
       );
 
       res.status(201).json({

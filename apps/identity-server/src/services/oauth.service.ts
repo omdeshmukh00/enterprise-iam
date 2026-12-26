@@ -1,13 +1,12 @@
-import { prisma } from '../config/database.js';
 import { env } from '../config/env.js';
+import { ResilientStore } from '../db/resilientStore.js';
 import { generateSecureToken, hashToken } from '../utils/tokens.js';
 import { verifyCodeChallenge } from '../crypto/pkce.js';
 import { signJwt } from '../crypto/jwt.js';
 import { ClientService } from './client.service.js';
-import { ConsentService } from './consent.service.js';
 import { AuditService } from './audit.service.js';
 import { BadRequestError, UnauthorizedError, ForbiddenError } from '../utils/errors.js';
-import { OAuthClient, User } from '@prisma/client';
+import { OAuthClient } from '@prisma/client';
 
 export interface AuthorizeRequestParams {
   clientId: string;
@@ -96,18 +95,16 @@ export class OAuthService {
     const codeHash = hashToken(rawCode);
     const expiresAt = new Date(Date.now() + 5 * 60 * 1000); // 5 minutes
 
-    await prisma.oAuthAuthorizationCode.create({
-      data: {
-        codeHash,
-        clientId: options.clientId,
-        userId: options.userId,
-        redirectUri: options.redirectUri,
-        codeChallenge: options.codeChallenge,
-        codeChallengeMethod: options.codeChallengeMethod || 'S256',
-        scopes: options.scopes,
-        nonce: options.nonce || null,
-        expiresAt,
-      },
+    await ResilientStore.oauthCodes.create({
+      codeHash,
+      clientId: options.clientId,
+      userId: options.userId,
+      redirectUri: options.redirectUri,
+      codeChallenge: options.codeChallenge,
+      codeChallengeMethod: options.codeChallengeMethod || 'S256',
+      scopes: options.scopes,
+      nonce: options.nonce || null,
+      expiresAt,
     });
 
     return rawCode;
@@ -152,10 +149,7 @@ export class OAuthService {
     }
 
     const codeHash = hashToken(code.trim());
-    const authCode = await prisma.oAuthAuthorizationCode.findUnique({
-      where: { codeHash },
-      include: { user: true },
-    });
+    const authCode = await ResilientStore.oauthCodes.findByCodeHashWithUser(codeHash);
 
     if (!authCode) {
       throw new BadRequestError('Invalid authorization code.', 'invalid_grant');
@@ -177,7 +171,7 @@ export class OAuthService {
     }
 
     // Expiry check
-    if (authCode.expiresAt <= new Date()) {
+    if (new Date(authCode.expiresAt) <= new Date()) {
       throw new BadRequestError('Authorization code has expired.', 'invalid_grant');
     }
 
@@ -203,19 +197,41 @@ export class OAuthService {
     }
 
     // Mark code as used immediately
-    await prisma.oAuthAuthorizationCode.update({
-      where: { id: authCode.id },
-      data: { usedAt: new Date() },
-    });
+    await ResilientStore.oauthCodes.markUsed(authCode.id);
 
     const user = authCode.user;
     if (user.status === 'SUSPENDED') {
       throw new ForbiddenError('User account has been suspended.', 'user_suspended');
     }
 
+    // Resolve optional organization & department/service claims when client belongs to an org
+    let orgClaims: {
+      org_id?: string | null;
+      org_slug?: string | null;
+      org_role?: string | null;
+      department?: string | null;
+      allowed_services?: string[];
+    } = {};
+
+    if (client.organizationId) {
+      const [org, membership] = await Promise.all([
+        ResilientStore.organizations.findById(client.organizationId),
+        ResilientStore.memberships.findByUserAndOrg(user.id, client.organizationId),
+      ]);
+      if (org && membership) {
+        orgClaims = {
+          org_id: org.id,
+          org_slug: org.slug,
+          org_role: membership.role,
+          department: membership.department ?? null,
+          allowed_services: membership.allowedServices ?? [],
+        };
+      }
+    }
+
     const scopes = authCode.scopes;
     const scopeString = scopes.join(' ');
-    const issuer = process.env.OIDC_ISSUER || 'http://localhost:5000';
+    const issuer = process.env.OIDC_ISSUER || env.APP_BASE_URL || 'http://localhost:5000';
 
     // 1. Access Token (JWT)
     const accessExpiresIn = 900; // 15 minutes
@@ -226,6 +242,7 @@ export class OAuthService {
         scope: scopeString,
         email: user.email,
         role: user.role,
+        ...orgClaims,
       },
       {
         issuer,
@@ -245,6 +262,7 @@ export class OAuthService {
         given_name: user.firstName,
         family_name: user.lastName,
         role: user.role,
+        ...orgClaims,
       },
       {
         issuer,

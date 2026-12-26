@@ -8,21 +8,27 @@ const router: Router = Router();
 router.use(authenticate);
 
 /**
- * GET /users/consents
- * List all active application consents granted by the authenticated user
+ * GET /api/user/connected-apps (and legacy /users/consents)
+ * List all active OAuth consents with scopes, lastUsedAt, and recent audit logs.
  */
 router.get('/', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const consents = await ConsentService.getUserConsents(req.user!.id);
-    res.json({ success: true, data: { consents } });
+    const apps = await ConsentService.getUserConsents(req.user!.id);
+    res.json({
+      success: true,
+      data: {
+        apps,
+        consents: apps,
+      },
+    });
   } catch (err) {
     next(err);
   }
 });
 
 /**
- * DELETE /users/consents/:clientId
- * Revoke application access
+ * DELETE /api/user/connected-apps/:clientId (and legacy /users/consents/:clientId)
+ * Revokes all OAuthRefreshTokens, deletes the OAuthConsent record in both DBs, and logs CONSENT_REVOKED.
  */
 router.delete('/:clientId', async (req: Request, res: Response, next: NextFunction) => {
   try {
@@ -32,7 +38,11 @@ router.delete('/:clientId', async (req: Request, res: Response, next: NextFuncti
       getClientIp(req),
       getUserAgent(req)
     );
-    res.json({ success, message: 'Application access revoked successfully.' });
+    res.json({
+      success,
+      data: { message: 'Application access and refresh tokens revoked successfully.' },
+      message: 'Application access and refresh tokens revoked successfully.',
+    });
   } catch (err) {
     next(err);
   }

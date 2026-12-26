@@ -1,7 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { getJwks } from '../crypto/keys.js';
 import { verifyJwt } from '../crypto/jwt.js';
-import { prisma } from '../config/database.js';
+import { ResilientStore } from '../db/resilientStore.js';
 
 const router: Router = Router();
 
@@ -37,6 +37,11 @@ router.get(['/.well-known/openid-configuration', '/oidc/.well-known/openid-confi
       'given_name',
       'family_name',
       'role',
+      'org_id',
+      'org_slug',
+      'org_role',
+      'department',
+      'allowed_services',
     ],
     code_challenge_methods_supported: ['S256'],
     grant_types_supported: ['authorization_code'],
@@ -69,12 +74,27 @@ router.get('/oidc/userinfo', async (req: Request, res: Response) => {
       audience: 'identityhub-api',
     });
 
-    const user = await prisma.user.findUnique({
-      where: { id: payload.sub },
-    });
+    const user = await ResilientStore.users.findById(payload.sub);
 
     if (!user || user.status === 'SUSPENDED') {
       return res.status(401).json({ error: 'invalid_token', error_description: 'User not found or suspended' });
+    }
+
+    let orgClaims: Record<string, unknown> = {};
+    if (payload.org_id) {
+      const [org, membership] = await Promise.all([
+        ResilientStore.organizations.findById(String(payload.org_id)),
+        ResilientStore.memberships.findByUserAndOrg(user.id, String(payload.org_id)),
+      ]);
+      if (org && membership) {
+        orgClaims = {
+          org_id: org.id,
+          org_slug: org.slug,
+          org_role: membership.role,
+          department: membership.department ?? null,
+          allowed_services: membership.allowedServices ?? [],
+        };
+      }
     }
 
     return res.json({
@@ -85,6 +105,7 @@ router.get('/oidc/userinfo', async (req: Request, res: Response) => {
       given_name: user.firstName,
       family_name: user.lastName,
       role: user.role,
+      ...orgClaims,
     });
   } catch (err: any) {
     return res.status(401).json({ error: 'invalid_token', error_description: err.message || 'Invalid access token' });
