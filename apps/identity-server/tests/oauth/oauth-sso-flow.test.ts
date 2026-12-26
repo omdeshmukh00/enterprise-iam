@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
 import app from '../../src/app.js';
 import { prisma } from '../../src/config/database.js';
+import { getMongoDb } from '../../src/db/mongo.js';
 import { PasswordService } from '../../src/services/password.service.js';
 import { ClientService } from '../../src/services/client.service.js';
 import { ConsentService } from '../../src/services/consent.service.js';
@@ -16,6 +17,17 @@ describe('Phase B — OAuth 2.0 & OpenID Connect Full Milestone Tests', () => {
   let ssoCookie: string;
 
   beforeAll(async () => {
+    // Clean any leftover test clients in both Postgres and MongoDB
+    await prisma.oAuthClient.deleteMany({
+      where: { clientId: { in: ['test-confidential-client', 'test-disabled-client'] } },
+    });
+    const db = await getMongoDb();
+    if (db) {
+      await db
+        .collection('oauth_clients')
+        .deleteMany({ clientId: { $in: ['test-confidential-client', 'test-disabled-client'] } });
+    }
+
     // Seed default development clients
     await ClientService.ensureDefaultDevelopmentClients();
 
@@ -53,6 +65,12 @@ describe('Phase B — OAuth 2.0 & OpenID Connect Full Milestone Tests', () => {
     await prisma.oAuthClient.deleteMany({
       where: { clientId: { in: ['test-confidential-client', 'test-disabled-client'] } },
     });
+    const db = await getMongoDb();
+    if (db) {
+      await db
+        .collection('oauth_clients')
+        .deleteMany({ clientId: { $in: ['test-confidential-client', 'test-disabled-client'] } });
+    }
     await prisma.$disconnect();
   });
 
@@ -194,7 +212,7 @@ describe('Phase B — OAuth 2.0 & OpenID Connect Full Milestone Tests', () => {
   });
 
   describe('B3. Consent Management: Allow, Deny, and Access Revocation', () => {
-    it('should render the real consent screen when consent has not yet been granted', async () => {
+    it('should redirect to frontend consent screen when consent has not yet been granted', async () => {
       // Clear consent for test
       await ConsentService.revokeConsent(userId, 'identityhub-crm');
 
@@ -214,12 +232,12 @@ describe('Phase B — OAuth 2.0 & OpenID Connect Full Milestone Tests', () => {
         })
         .set('Cookie', ssoCookie);
 
-      expect(res.status).toBe(200);
-      expect(res.text).toContain('Authorize Access');
-      expect(res.text).toContain('IdentityHub CRM');
-      expect(res.text).toContain('Allow Access');
-      expect(res.text).toContain('Deny Access');
-      expect(res.text).toContain('Requested Permissions');
+      expect(res.status).toBe(302);
+      const target = new URL(res.headers.location);
+      expect(target.pathname).toBe('/sso/consent');
+      expect(target.searchParams.get('client_id')).toBe('identityhub-crm');
+      expect(target.searchParams.get('scopes')).toBe('openid profile email');
+      expect(target.searchParams.get('return_to')).toContain('/oauth/authorize');
     });
 
     it('should handle consent denial by returning access_denied error to redirect URI', async () => {
@@ -389,9 +407,11 @@ describe('Phase B — OAuth 2.0 & OpenID Connect Full Milestone Tests', () => {
         })
         .set('Cookie', ssoCookie);
 
-      // Since access was revoked, consent screen is shown again instead of silent code redirect
-      expect(authRes.status).toBe(200);
-      expect(authRes.text).toContain('Authorize Access');
+      // Since access was revoked, user is redirected to frontend consent prompt again!
+      expect(authRes.status).toBe(302);
+      const target = new URL(authRes.headers.location);
+      expect(target.pathname).toBe('/sso/consent');
+      expect(target.searchParams.get('client_id')).toBe('identityhub-crm');
     });
 
     it('should reject authorization requests for disabled clients', async () => {

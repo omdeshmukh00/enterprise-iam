@@ -9,6 +9,11 @@ describe('Authentication & Session Integration Tests', () => {
   let rawVerificationToken: string;
   let sessionCookie: string;
 
+  beforeAll(async () => {
+    // Warm up database connection pool before running assertions
+    await prisma.$queryRaw`SELECT 1`;
+  });
+
   afterAll(async () => {
     // Cleanup created test records
     await prisma.user.deleteMany({

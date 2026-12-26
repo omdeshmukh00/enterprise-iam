@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
 import app from '../../src/app.js';
 import { prisma } from '../../src/config/database.js';
+import { getMongoDb } from '../../src/db/mongo.js';
 import { PasswordService } from '../../src/services/password.service.js';
 
 describe('Admin Management Integration Tests', () => {
@@ -43,6 +44,13 @@ describe('Admin Management Integration Tests', () => {
     });
     normalUserId = normal.id;
 
+    // Mirror test users to MongoDB so ResilientStore failover reads remain consistent
+    const db = await getMongoDb();
+    if (db) {
+      await db.collection('users').updateOne({ id: admin.id }, { $set: admin }, { upsert: true });
+      await db.collection('users').updateOne({ id: normal.id }, { $set: normal }, { upsert: true });
+    }
+
     // Login as admin
     const adminLogin = await request(app).post('/auth/login').send({
       email: adminEmail,
@@ -68,6 +76,10 @@ describe('Admin Management Integration Tests', () => {
         email: { in: [adminEmail, normalEmail] },
       },
     });
+    const db = await getMongoDb();
+    if (db) {
+      await db.collection('users').deleteMany({ email: { $in: [adminEmail, normalEmail] } });
+    }
     await prisma.$disconnect();
   });
 
