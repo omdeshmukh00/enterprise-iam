@@ -234,7 +234,7 @@ function ConsentContent() {
 
           <div className="px-6 py-3 bg-slate-50/80 border-t border-slate-200/70 flex items-center justify-center gap-1.5 text-[11px] text-slate-500">
             <Lock className="w-3 h-3 text-slate-400" />
-            <span>You can revoke app access anytime in IdentityHub Account → Connected Apps</span>
+            <span>You can revoke app access anytime in Developer Dashboard → Connected Applications</span>
           </div>
         </div>
       </div>

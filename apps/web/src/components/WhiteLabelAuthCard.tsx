@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
-import { useRouter, useSearchParams } from 'next/navigation';
+import { useSearchParams } from 'next/navigation';
 import { api, OrgBranding } from '@/lib/api';
 import { useAuth } from '@/context/AuthContext';
 import {
@@ -49,7 +49,6 @@ function isSafeReturnTo(url: string | null): url is string {
 
 export function WhiteLabelAuthCard() {
   const searchParams = useSearchParams();
-  const router = useRouter();
   const { refreshUser } = useAuth();
 
   const clientId = searchParams.get('client_id') || '';
@@ -114,7 +113,7 @@ export function WhiteLabelAuthCard() {
       window.location.href = returnTo;
       return;
     }
-    router.push('/account');
+    window.location.href = process.env.NEXT_PUBLIC_DASHBOARD_URL || 'http://localhost:3002';
   };
 
   const handlePasswordSubmit = async (e: React.FormEvent) => {
