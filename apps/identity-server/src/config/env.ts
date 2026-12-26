@@ -12,7 +12,11 @@ const envSchema = z.object({
 
   DATABASE_URL: z.string().min(1, 'DATABASE_URL is required'),
   DIRECT_URL: z.string().optional(),
+  MONGODB_URI: z.string().optional().default(''),
+  DB_READ_TIMEOUT_MS: z.string().transform((val) => parseInt(val, 10)).default('1500'),
+  DB_WRITE_TIMEOUT_MS: z.string().transform((val) => parseInt(val, 10)).default('3000'),
 
+  FRONTEND_URL: z.string().url().default('http://localhost:3000'),
   ADMIN_CONSOLE_URL: z.string().url().default('http://localhost:3000'),
   CRM_APP_URL: z.string().url().default('http://localhost:3001'),
   ANALYTICS_APP_URL: z.string().url().default('http://localhost:3002'),
