@@ -1,5 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { checkDatabaseConnection } from '../config/database.js';
+import { checkMongoHealth, checkPostgresHealth } from '../db/mongo.js';
+import { getPendingSyncCount } from '../db/resilientStore.js';
 import { EmailService } from '../services/email.service.js';
 import { env } from '../config/env.js';
 
@@ -11,6 +13,32 @@ router.get('/health', (_req: Request, res: Response) => {
     service: 'identity-server',
     status: 'healthy',
     version: env.APP_VERSION,
+  });
+});
+
+/**
+ * GET /api/health
+ * Live status and latency for both PostgreSQL (Supabase) and MongoDB.
+ */
+router.get('/api/health', async (_req: Request, res: Response) => {
+  const [postgres, mongodb] = await Promise.all([
+    checkPostgresHealth(),
+    checkMongoHealth(),
+  ]);
+
+  const anyDatabaseHealthy = postgres.healthy || mongodb.healthy;
+
+  res.status(anyDatabaseHealthy ? 200 : 503).json({
+    success: anyDatabaseHealthy,
+    service: 'identity-server',
+    version: env.APP_VERSION,
+    status: postgres.healthy && mongodb.healthy ? 'healthy' : anyDatabaseHealthy ? 'degraded' : 'down',
+    databases: {
+      postgres,
+      mongodb,
+    },
+    pendingSyncCount: getPendingSyncCount(),
+    timestamp: new Date().toISOString(),
   });
 });
 

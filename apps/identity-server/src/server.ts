@@ -1,6 +1,7 @@
 import app from './app.js';
 import { env } from './config/env.js';
 import { checkDatabaseConnection, prisma } from './config/database.js';
+import { checkMongoHealth, closeMongo } from './db/mongo.js';
 import { ClientService } from './services/client.service.js';
 
 const server = app.listen(env.PORT, async () => {
@@ -9,14 +10,28 @@ const server = app.listen(env.PORT, async () => {
   console.log(`🌍 Environment: ${env.NODE_ENV}`);
   console.log(`🔌 Port:        ${env.PORT}`);
   console.log(`🔗 Base URL:    ${env.APP_BASE_URL}`);
-  
-  const isDbConnected = await checkDatabaseConnection();
-  console.log(`🗄️ Database:    ${isDbConnected ? 'Connected (PostgreSQL)' : 'Disconnected (Pending connection)'}`);
+  console.log(`🖥️ Frontend URL:${env.FRONTEND_URL}`);
 
-  if (isDbConnected) {
+  const [isPgConnected, mongoHealth] = await Promise.all([
+    checkDatabaseConnection(),
+    checkMongoHealth(),
+  ]);
+
+  console.log(`🗄️ PostgreSQL:  ${isPgConnected ? 'Connected (Supabase)' : 'Unavailable (Failover active)'}`);
+  console.log(
+    `🍃 MongoDB:     ${
+      mongoHealth.healthy
+        ? `Connected (${mongoHealth.latencyMs}ms)`
+        : mongoHealth.configured
+        ? `Unavailable (${mongoHealth.error || 'error'})`
+        : 'Not configured'
+    }`
+  );
+
+  if (isPgConnected || mongoHealth.healthy) {
     try {
       await ClientService.ensureDefaultDevelopmentClients();
-      console.log('🛡️ OAuth Clients: Registered (Admin Console, CRM & Analytics)');
+      console.log('🛡️ OAuth Clients: Registered (Console, CRM & Analytics)');
     } catch (err) {
       console.error('Failed to initialize OAuth development clients:', err);
     }
@@ -28,8 +43,8 @@ const gracefulShutdown = async (signal: string) => {
   console.log(`\nReceived ${signal}. Shutting down identity-server gracefully...`);
   server.close(async () => {
     console.log('HTTP server closed.');
-    await prisma.$disconnect();
-    console.log('Prisma database client disconnected.');
+    await Promise.allSettled([prisma.$disconnect(), closeMongo()]);
+    console.log('Database clients disconnected.');
     process.exit(0);
   });
 };

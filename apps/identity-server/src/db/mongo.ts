@@ -1,0 +1,244 @@
+import { MongoClient, Db, Collection, Document } from 'mongodb';
+import { prisma } from '../config/database.js';
+import { env } from '../config/env.js';
+import { logger } from '../utils/logger.js';
+
+export interface DbHealthStatus {
+  healthy: boolean;
+  configured: boolean;
+  latencyMs: number | null;
+  lastCheckedAt: string | null;
+  error?: string;
+}
+
+let mongoClient: MongoClient | null = null;
+let mongoConnectPromise: Promise<Db | null> | null = null;
+let indexesInitialized = false;
+
+let postgresHealthyState = true;
+let mongoHealthyState = Boolean(process.env.MONGODB_URI || env.MONGODB_URI);
+
+let lastPostgresCheck: DbHealthStatus = {
+  healthy: true,
+  configured: Boolean(process.env.DATABASE_URL || env.DATABASE_URL),
+  latencyMs: null,
+  lastCheckedAt: null,
+};
+
+let lastMongoCheck: DbHealthStatus = {
+  healthy: Boolean(process.env.MONGODB_URI || env.MONGODB_URI),
+  configured: Boolean(process.env.MONGODB_URI || env.MONGODB_URI),
+  latencyMs: null,
+  lastCheckedAt: null,
+};
+
+function getMongoUri(): string {
+  return (process.env.MONGODB_URI || env.MONGODB_URI || '').trim();
+}
+
+export function isPostgresHealthy(): boolean {
+  return postgresHealthyState;
+}
+
+export function isMongoHealthy(): boolean {
+  return mongoHealthyState;
+}
+
+export function markPostgresHealth(healthy: boolean, latencyMs: number | null = null, error?: string) {
+  postgresHealthyState = healthy;
+  lastPostgresCheck = {
+    healthy,
+    configured: Boolean(process.env.DATABASE_URL || env.DATABASE_URL),
+    latencyMs,
+    lastCheckedAt: new Date().toISOString(),
+    ...(error ? { error } : {}),
+  };
+}
+
+export function markMongoHealth(healthy: boolean, latencyMs: number | null = null, error?: string) {
+  mongoHealthyState = healthy;
+  lastMongoCheck = {
+    healthy,
+    configured: Boolean(getMongoUri()),
+    latencyMs,
+    lastCheckedAt: new Date().toISOString(),
+    ...(error ? { error } : {}),
+  };
+}
+
+async function ensureMongoIndexes(db: Db): Promise<void> {
+  if (indexesInitialized) return;
+  indexesInitialized = true;
+
+  try {
+    await Promise.all([
+      db.collection('users').createIndex({ id: 1 }, { unique: true }),
+      db.collection('users').createIndex({ email: 1 }, { unique: true }),
+      db.collection('sessions').createIndex({ id: 1 }, { unique: true }),
+      db.collection('sessions').createIndex({ tokenHash: 1 }, { unique: true }),
+      db.collection('sessions').createIndex({ userId: 1 }),
+      db.collection('organizations').createIndex({ id: 1 }, { unique: true }),
+      db.collection('organizations').createIndex({ slug: 1 }, { unique: true }),
+      db.collection('memberships').createIndex({ id: 1 }, { unique: true }),
+      db.collection('memberships').createIndex({ userId: 1, organizationId: 1 }, { unique: true }),
+      db.collection('oauth_clients').createIndex({ id: 1 }, { unique: true }),
+      db.collection('oauth_clients').createIndex({ clientId: 1 }, { unique: true }),
+      db.collection('oauth_clients').createIndex({ organizationId: 1 }),
+      db.collection('oauth_consents').createIndex({ id: 1 }, { unique: true }),
+      db.collection('oauth_consents').createIndex({ userId: 1, clientId: 1 }, { unique: true }),
+      db.collection('oauth_authorization_codes').createIndex({ codeHash: 1 }, { unique: true }),
+      db.collection('oauth_refresh_tokens').createIndex({ tokenHash: 1 }, { unique: true }),
+      db.collection('oauth_refresh_tokens').createIndex({ userId: 1, clientId: 1 }),
+      db.collection('audit_logs').createIndex({ id: 1 }, { unique: true }),
+      db.collection('audit_logs').createIndex({ actorUserId: 1, resourceId: 1, timestamp: -1 }),
+    ]);
+  } catch (err) {
+    indexesInitialized = false;
+    logger.warn('MongoDB index initialization warning', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+/**
+ * Returns a pooled MongoDB Db instance with automatic reconnection on failure.
+ */
+export async function getMongoDb(): Promise<Db | null> {
+  const uri = getMongoUri();
+  if (!uri) {
+    markMongoHealth(false, null, 'MONGODB_URI not configured');
+    return null;
+  }
+
+  if (mongoClient) {
+    try {
+      return mongoClient.db();
+    } catch {
+      mongoClient = null;
+      mongoConnectPromise = null;
+    }
+  }
+
+  if (!mongoConnectPromise) {
+    mongoConnectPromise = (async () => {
+      const start = Date.now();
+      try {
+        const client = new MongoClient(uri, {
+          maxPoolSize: 20,
+          minPoolSize: 1,
+          serverSelectionTimeoutMS: 3000,
+          connectTimeoutMS: 3000,
+          socketTimeoutMS: 10000,
+          retryWrites: true,
+        });
+
+        client.on('close', () => {
+          mongoHealthyState = false;
+        });
+        client.on('topologyDescriptionChanged', (event) => {
+          const hasWritable = Array.from(event.newDescription.servers.values()).some(
+            (s) => s.type !== 'Unknown'
+          );
+          mongoHealthyState = hasWritable;
+        });
+
+        await client.connect();
+        const db = client.db();
+        mongoClient = client;
+        markMongoHealth(true, Date.now() - start);
+        void ensureMongoIndexes(db);
+        return db;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        markMongoHealth(false, Date.now() - start, message);
+        logger.warn('MongoDB connection failed', { error: message });
+        mongoClient = null;
+        return null;
+      } finally {
+        mongoConnectPromise = null;
+      }
+    })();
+  }
+
+  return mongoConnectPromise;
+}
+
+export async function getMongoCollection<T extends Document = Document>(
+  name: string
+): Promise<Collection<T> | null> {
+  const db = await getMongoDb();
+  if (!db) return null;
+  return db.collection<T>(name);
+}
+
+/**
+ * Live health check for PostgreSQL (Supabase/Prisma) with strict timeout.
+ */
+export async function checkPostgresHealth(timeoutMs = 2000): Promise<DbHealthStatus> {
+  const start = Date.now();
+  try {
+    await Promise.race([
+      prisma.$queryRaw`SELECT 1`,
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error(`PostgreSQL health check timed out after ${timeoutMs}ms`)), timeoutMs)
+      ),
+    ]);
+    const latencyMs = Date.now() - start;
+    markPostgresHealth(true, latencyMs);
+    return lastPostgresCheck;
+  } catch (err) {
+    const latencyMs = Date.now() - start;
+    const message = err instanceof Error ? err.message : String(err);
+    markPostgresHealth(false, latencyMs, message);
+    return lastPostgresCheck;
+  }
+}
+
+/**
+ * Live health check for MongoDB.
+ */
+export async function checkMongoHealth(timeoutMs = 2000): Promise<DbHealthStatus> {
+  const uri = getMongoUri();
+  if (!uri) {
+    markMongoHealth(false, null, 'MONGODB_URI not configured');
+    return lastMongoCheck;
+  }
+
+  const start = Date.now();
+  try {
+    const db = await getMongoDb();
+    if (!db) {
+      return lastMongoCheck;
+    }
+
+    await Promise.race([
+      db.command({ ping: 1 }),
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error(`MongoDB ping timed out after ${timeoutMs}ms`)), timeoutMs)
+      ),
+    ]);
+    const latencyMs = Date.now() - start;
+    markMongoHealth(true, latencyMs);
+    return lastMongoCheck;
+  } catch (err) {
+    const latencyMs = Date.now() - start;
+    const message = err instanceof Error ? err.message : String(err);
+    markMongoHealth(false, latencyMs, message);
+    mongoClient = null;
+    return lastMongoCheck;
+  }
+}
+
+export async function closeMongo(): Promise<void> {
+  if (mongoClient) {
+    try {
+      await mongoClient.close();
+    } catch {
+      // Ignore close errors during shutdown
+    } finally {
+      mongoClient = null;
+      mongoConnectPromise = null;
+      indexesInitialized = false;
+    }
+  }
+}
