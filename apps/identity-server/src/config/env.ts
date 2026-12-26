@@ -16,15 +16,18 @@ const envSchema = z.object({
   DB_READ_TIMEOUT_MS: z.string().transform((val) => parseInt(val, 10)).default('1500'),
   DB_WRITE_TIMEOUT_MS: z.string().transform((val) => parseInt(val, 10)).default('3000'),
 
-  FRONTEND_URL: z.string().url().default('http://localhost:3000'),
+  FRONTEND_URL: z.string().url().default('http://localhost:3001'),
   ADMIN_CONSOLE_URL: z.string().url().default('http://localhost:3000'),
-  CRM_APP_URL: z.string().url().default('http://localhost:3001'),
-  ANALYTICS_APP_URL: z.string().url().default('http://localhost:3002'),
-  HR_APP_URL: z.string().url().default('http://localhost:3003'),
+  DASHBOARD_URL: z.string().url().default('http://localhost:3002'),
+  CRM_APP_URL: z.string().url().default('http://localhost:5173'),
+  ANALYTICS_APP_URL: z.string().url().default('http://localhost:5174'),
+  HR_APP_URL: z.string().url().default('http://localhost:5175'),
 
   CORS_ALLOWED_ORIGINS: z
     .string()
-    .default('http://localhost:3000,http://localhost:3001,http://localhost:3002,http://localhost:3003')
+    .default(
+      'http://localhost:3000,http://localhost:3001,http://localhost:3002,http://localhost:5173,http://localhost:5174,http://localhost:5175'
+    )
     .transform((val) => val.split(',').map((origin) => origin.trim()).filter(Boolean)),
 
   SSO_SESSION_COOKIE_NAME: z.string().default('identityhub_sso_session'),
@@ -50,9 +53,9 @@ const envSchema = z.object({
   SMTP_FROM_EMAIL: z.string().default(''),
   SMTP_FROM_NAME: z.string().default('IdentityHub'),
 
-  EMAIL_VERIFICATION_URL: z.string().url().default('http://localhost:3000/verify-email'),
-  PASSWORD_RESET_URL: z.string().url().default('http://localhost:3000/reset-password'),
-  SECURITY_NOTIFICATION_URL: z.string().url().default('http://localhost:3000/security'),
+  EMAIL_VERIFICATION_URL: z.string().url().default('http://localhost:3001/verify-email'),
+  PASSWORD_RESET_URL: z.string().url().default('http://localhost:3001/reset-password'),
+  SECURITY_NOTIFICATION_URL: z.string().url().default('http://localhost:3002/security'),
 
   LOGIN_MAX_ATTEMPTS: z.string().transform((val) => parseInt(val, 10)).default('5'),
   LOGIN_RATE_LIMIT_WINDOW_SECONDS: z.string().transform((val) => parseInt(val, 10)).default('900'),

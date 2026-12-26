@@ -68,3 +68,56 @@ export interface OidcClaims {
   department?: string | null;
   allowed_services?: string[];
 }
+
+export interface UserAppServiceClient {
+  id: string;
+  clientId: string;
+  name: string;
+  clientType: string;
+  redirectUris: string[];
+  allowedScopes: string[];
+  isActive: boolean;
+  isFirstParty: boolean;
+  organizationId: string | null;
+  ownerUserId: string | null;
+  hasClientSecret: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OrganizationEmployeeRow {
+  id: string;
+  userId: string;
+  email: string;
+  firstName: string;
+  lastName: string;
+  userStatus: UserStatus;
+  systemRole: SystemRole;
+  role: TenantRole;
+  department: string | null;
+  allowedServices: string[];
+  joinedAt: string;
+}
+
+export interface UserAppOrganizationSuite {
+  id: string;
+  name: string;
+  slug: string;
+  logoUrl: string | null;
+  primaryColor: string;
+  loginTitle: string | null;
+  requireMfa: boolean;
+  isActive: boolean;
+  createdAt: string;
+  role: TenantRole;
+  department: string | null;
+  allowedServices: string[];
+  services: UserAppServiceClient[];
+  members: OrganizationEmployeeRow[];
+}
+
+export interface UserAppsOverview {
+  organizationSuites: UserAppOrganizationSuite[];
+  personalApps: UserAppServiceClient[];
+  oidcDiscoveryUrl: string;
+}

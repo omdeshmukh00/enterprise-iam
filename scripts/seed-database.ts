@@ -32,16 +32,38 @@ async function seedDatabase() {
   const parallelism = parseInt(process.env.ARGON2_PARALLELISM || '1', 10);
 
   console.log('--- IdentityHub Dual-DB Seed (PostgreSQL + MongoDB) ---');
-  console.log(`Target admin email: ${adminEmail}`);
+  console.log(`Target system admin email: ${adminEmail}`);
 
-  const passwordHash = await argon2.hash(adminPassword, {
+  // Ensure ownerUserId column exists even if direct port 5432 schema push is unavailable
+  try {
+    await prisma.$executeRawUnsafe(
+      'ALTER TABLE "oauth_clients" ADD COLUMN IF NOT EXISTS "ownerUserId" TEXT'
+    );
+    await prisma.$executeRawUnsafe(
+      'CREATE INDEX IF NOT EXISTS "oauth_clients_ownerUserId_idx" ON "oauth_clients"("ownerUserId")'
+    );
+  } catch (err) {
+    console.warn(
+      'Note: Skipped inline ownerUserId DDL ensure:',
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+
+  const hashOpts = {
     type: argon2.argon2id,
     memoryCost,
     timeCost,
     parallelism,
-  });
+  } as const;
 
-  // 1. Seed System Admin User
+  const [adminPasswordHash, neonAdminHash, neonEmployeeHash, orgAMemberHash] = await Promise.all([
+    argon2.hash(adminPassword, hashOpts),
+    argon2.hash('NeonAdmin123!', hashOpts),
+    argon2.hash('NeonUser123!', hashOpts),
+    argon2.hash('OrgMember123!', hashOpts),
+  ]);
+
+  // 1. Seed System Super-Admin
   const adminUser = await prisma.user.upsert({
     where: { email: adminEmail },
     update: {
@@ -49,11 +71,11 @@ async function seedDatabase() {
       status: 'ACTIVE',
       emailVerified: true,
       emailVerifiedAt: new Date(),
-      passwordHash,
+      passwordHash: adminPasswordHash,
     },
     create: {
       email: adminEmail,
-      passwordHash,
+      passwordHash: adminPasswordHash,
       firstName: 'System',
       lastName: 'Administrator',
       role: 'ADMIN',
@@ -62,27 +84,81 @@ async function seedDatabase() {
       emailVerifiedAt: new Date(),
     },
   });
-  console.log(`✔ Admin account synced in Postgres: ${adminUser.id}`);
+  console.log(`✔ System Admin synced: ${adminUser.email}`);
 
-  // 2. Seed Sample Org A Member Users (Finance & HR)
-  const memberPasswordHash = await argon2.hash('OrgMember123!', {
-    type: argon2.argon2id,
-    memoryCost,
-    timeCost,
-    parallelism,
+  // 2. Seed NEON-ORG Users (Org Admin, HRM Employee, Finance Employee)
+  const neonAdminUser = await prisma.user.upsert({
+    where: { email: 'neon.admin@neon.example.com' },
+    update: {
+      status: 'ACTIVE',
+      emailVerified: true,
+      emailVerifiedAt: new Date(),
+      passwordHash: neonAdminHash,
+    },
+    create: {
+      email: 'neon.admin@neon.example.com',
+      passwordHash: neonAdminHash,
+      firstName: 'Nova',
+      lastName: 'Admin',
+      role: 'USER',
+      status: 'ACTIVE',
+      emailVerified: true,
+      emailVerifiedAt: new Date(),
+    },
   });
 
+  const neonHrmUser = await prisma.user.upsert({
+    where: { email: 'hrm@neon.example.com' },
+    update: {
+      status: 'ACTIVE',
+      emailVerified: true,
+      emailVerifiedAt: new Date(),
+      passwordHash: neonEmployeeHash,
+    },
+    create: {
+      email: 'hrm@neon.example.com',
+      passwordHash: neonEmployeeHash,
+      firstName: 'Elena',
+      lastName: 'HR',
+      role: 'USER',
+      status: 'ACTIVE',
+      emailVerified: true,
+      emailVerifiedAt: new Date(),
+    },
+  });
+
+  const neonFinanceUser = await prisma.user.upsert({
+    where: { email: 'finance@neon.example.com' },
+    update: {
+      status: 'ACTIVE',
+      emailVerified: true,
+      emailVerifiedAt: new Date(),
+      passwordHash: neonEmployeeHash,
+    },
+    create: {
+      email: 'finance@neon.example.com',
+      passwordHash: neonEmployeeHash,
+      firstName: 'Marcus',
+      lastName: 'Finance',
+      role: 'USER',
+      status: 'ACTIVE',
+      emailVerified: true,
+      emailVerifiedAt: new Date(),
+    },
+  });
+
+  // 3. Seed legacy Org A sample accounts for compatibility
   const financeUser = await prisma.user.upsert({
     where: { email: 'finance@orga.example.com' },
     update: {
       status: 'ACTIVE',
       emailVerified: true,
       emailVerifiedAt: new Date(),
-      passwordHash: memberPasswordHash,
+      passwordHash: orgAMemberHash,
     },
     create: {
       email: 'finance@orga.example.com',
-      passwordHash: memberPasswordHash,
+      passwordHash: orgAMemberHash,
       firstName: 'Maya',
       lastName: 'Finance',
       role: 'USER',
@@ -98,11 +174,11 @@ async function seedDatabase() {
       status: 'ACTIVE',
       emailVerified: true,
       emailVerifiedAt: new Date(),
-      passwordHash: memberPasswordHash,
+      passwordHash: orgAMemberHash,
     },
     create: {
       email: 'hr@orga.example.com',
-      passwordHash: memberPasswordHash,
+      passwordHash: orgAMemberHash,
       firstName: 'Liam',
       lastName: 'HR',
       role: 'USER',
@@ -112,7 +188,28 @@ async function seedDatabase() {
     },
   });
 
-  // 3. Seed White-Label Organization ("Org A")
+  // 4. Seed NEON-ORG & Org A Organizations
+  const neonOrg = await prisma.organization.upsert({
+    where: { slug: 'neon-org' },
+    update: {
+      name: 'NEON-ORG',
+      logoUrl: 'https://placehold.co/120x120/06b6d4/0f172a?text=NEON',
+      primaryColor: '#06B6D4',
+      loginTitle: 'Sign in to NEON-ORG',
+      requireMfa: false,
+      isActive: true,
+    },
+    create: {
+      name: 'NEON-ORG',
+      slug: 'neon-org',
+      logoUrl: 'https://placehold.co/120x120/06b6d4/0f172a?text=NEON',
+      primaryColor: '#06B6D4',
+      loginTitle: 'Sign in to NEON-ORG',
+      requireMfa: false,
+      isActive: true,
+    },
+  });
+
   const orgA = await prisma.organization.upsert({
     where: { slug: 'org-a' },
     update: {
@@ -133,10 +230,42 @@ async function seedDatabase() {
       isActive: true,
     },
   });
-  console.log(`✔ Organization synced: ${orgA.name} (slug=${orgA.slug})`);
+  console.log(`✔ Organizations synced: ${neonOrg.name} (slug=${neonOrg.slug}), ${orgA.name}`);
 
-  // 4. Seed Org A Memberships with Department & Allowed Services
+  // 5. Seed Memberships & Service Permissions
   const membershipsData = [
+    {
+      userId: neonAdminUser.id,
+      organizationId: neonOrg.id,
+      role: 'OWNER' as const,
+      permissions: [],
+      department: 'Platform & IT',
+      allowedServices: ['main', 'hrm', 'finance'],
+    },
+    {
+      userId: adminUser.id,
+      organizationId: neonOrg.id,
+      role: 'ADMIN' as const,
+      permissions: [],
+      department: 'Executive',
+      allowedServices: ['main', 'hrm', 'finance'],
+    },
+    {
+      userId: neonHrmUser.id,
+      organizationId: neonOrg.id,
+      role: 'MEMBER' as const,
+      permissions: [],
+      department: 'Human Resources',
+      allowedServices: ['main', 'hrm'],
+    },
+    {
+      userId: neonFinanceUser.id,
+      organizationId: neonOrg.id,
+      role: 'MEMBER' as const,
+      permissions: [],
+      department: 'Finance & Treasury',
+      allowedServices: ['main', 'finance'],
+    },
     {
       userId: adminUser.id,
       organizationId: orgA.id,
@@ -181,9 +310,9 @@ async function seedDatabase() {
     });
     syncedMemberships.push(saved);
   }
-  console.log(`✔ Synced ${syncedMemberships.length} Org A memberships (Executive, Finance, HR).`);
+  console.log(`✔ Synced ${syncedMemberships.length} organization memberships.`);
 
-  // 5. Seed First-Party Org A Apps + External Type-2 OAuth Clients (GitHub Demo, Vercel Demo)
+  // 6. Seed NEON-ORG Suite Apps (5173, 5174, 5175) & External Type-2 Apps (GitHub, Eraser.io, Whisperflow)
   const clientsData = [
     {
       clientId: 'identityhub-web',
@@ -191,57 +320,126 @@ async function seedDatabase() {
       clientType: 'PUBLIC',
       redirectUris: [
         'http://localhost:3000/api/auth/callback',
-        'http://localhost:3000/sso/callback',
-        'http://localhost:3000/login',
+        'http://localhost:3001/api/auth/callback',
+        'http://localhost:3002/api/auth/callback',
       ],
       allowedScopes: ['openid', 'profile', 'email', 'admin'],
       isActive: true,
       isFirstParty: true,
       organizationId: null,
+      ownerUserId: adminUser.id,
+    },
+    {
+      clientId: 'neon-main',
+      name: 'NEON-ORG Main Dashboard',
+      clientType: 'PUBLIC',
+      redirectUris: ['http://localhost:5173/api/auth/callback'],
+      allowedScopes: ['openid', 'profile', 'email'],
+      isActive: true,
+      isFirstParty: true,
+      organizationId: neonOrg.id,
+      ownerUserId: neonAdminUser.id,
+    },
+    {
+      clientId: 'neon-hrm',
+      name: 'NEON-ORG HRM App',
+      clientType: 'PUBLIC',
+      redirectUris: ['http://localhost:5174/api/auth/callback'],
+      allowedScopes: ['openid', 'profile', 'email'],
+      isActive: true,
+      isFirstParty: true,
+      organizationId: neonOrg.id,
+      ownerUserId: neonAdminUser.id,
+    },
+    {
+      clientId: 'neon-finance',
+      name: 'NEON-ORG Finance App',
+      clientType: 'PUBLIC',
+      redirectUris: ['http://localhost:5175/api/auth/callback'],
+      allowedScopes: ['openid', 'profile', 'email'],
+      isActive: true,
+      isFirstParty: true,
+      organizationId: neonOrg.id,
+      ownerUserId: neonAdminUser.id,
+    },
+    {
+      clientId: 'github-demo',
+      name: 'GitHub',
+      clientType: 'PUBLIC',
+      redirectUris: [
+        'http://localhost:5173/api/auth/callback',
+        'http://localhost:3002/api/auth/callback',
+        'http://localhost:4001/callback',
+      ],
+      allowedScopes: ['openid', 'profile', 'email', 'offline_access'],
+      isActive: true,
+      isFirstParty: false,
+      organizationId: null,
+      ownerUserId: null,
+    },
+    {
+      clientId: 'eraser-demo',
+      name: 'Eraser.io',
+      clientType: 'PUBLIC',
+      redirectUris: [
+        'http://localhost:5173/api/auth/callback',
+        'http://localhost:3002/api/auth/callback',
+      ],
+      allowedScopes: ['openid', 'profile', 'email'],
+      isActive: true,
+      isFirstParty: false,
+      organizationId: null,
+      ownerUserId: null,
+    },
+    {
+      clientId: 'whisperflow-demo',
+      name: 'Whisperflow',
+      clientType: 'PUBLIC',
+      redirectUris: [
+        'http://localhost:5173/api/auth/callback',
+        'http://localhost:3002/api/auth/callback',
+      ],
+      allowedScopes: ['openid', 'profile', 'email'],
+      isActive: true,
+      isFirstParty: false,
+      organizationId: null,
+      ownerUserId: null,
+    },
+    {
+      clientId: 'vercel-demo',
+      name: 'Vercel',
+      clientType: 'PUBLIC',
+      redirectUris: [
+        'http://localhost:5173/api/auth/callback',
+        'http://localhost:3002/api/auth/callback',
+      ],
+      allowedScopes: ['openid', 'profile', 'email'],
+      isActive: true,
+      isFirstParty: false,
+      organizationId: null,
+      ownerUserId: null,
     },
     {
       clientId: 'org-a-finance',
       name: 'Org A Finance Portal',
       clientType: 'PUBLIC',
-      redirectUris: ['http://localhost:3001/api/auth/callback', 'http://localhost:3001/callback'],
+      redirectUris: ['http://localhost:3001/api/auth/callback', 'http://localhost:4101/callback'],
       allowedScopes: ['openid', 'profile', 'email'],
       isActive: true,
       isFirstParty: true,
       organizationId: orgA.id,
+      ownerUserId: adminUser.id,
     },
     {
       clientId: 'org-a-hr',
       name: 'Org A HR Portal',
       clientType: 'PUBLIC',
-      redirectUris: [
-        'http://localhost:3001/api/auth/callback',
-        'http://localhost:3002/api/auth/callback',
-        'http://localhost:3002/callback',
-      ],
+      redirectUris: ['http://localhost:3002/api/auth/callback', 'http://localhost:4102/callback'],
       allowedScopes: ['openid', 'profile', 'email'],
       isActive: true,
       isFirstParty: true,
       organizationId: orgA.id,
-    },
-    {
-      clientId: 'github-demo',
-      name: 'GitHub Demo',
-      clientType: 'PUBLIC',
-      redirectUris: ['http://localhost:3001/api/auth/callback', 'http://localhost:4001/callback'],
-      allowedScopes: ['openid', 'profile', 'email'],
-      isActive: true,
-      isFirstParty: false,
-      organizationId: null,
-    },
-    {
-      clientId: 'vercel-demo',
-      name: 'Vercel Demo',
-      clientType: 'PUBLIC',
-      redirectUris: ['http://localhost:3001/api/auth/callback', 'http://localhost:4002/callback'],
-      allowedScopes: ['openid', 'profile', 'email'],
-      isActive: true,
-      isFirstParty: false,
-      organizationId: null,
+      ownerUserId: adminUser.id,
     },
   ];
 
@@ -256,6 +454,7 @@ async function seedDatabase() {
         isActive: c.isActive,
         isFirstParty: c.isFirstParty,
         organizationId: c.organizationId,
+        ownerUserId: c.ownerUserId,
       },
       create: c,
     });
@@ -263,7 +462,6 @@ async function seedDatabase() {
   }
   console.log(`✔ Synced ${syncedClients.length} OAuth clients in Postgres.`);
 
-  // Audit log entry in Postgres
   const seedAudit = await prisma.auditLog.create({
     data: {
       id: crypto.randomUUID(),
@@ -271,11 +469,15 @@ async function seedDatabase() {
       action: 'DATABASE_SEEDED',
       resourceType: 'SYSTEM',
       status: 'SUCCESS',
-      metadata: { adminEmail, orgSlug: orgA.slug, clients: syncedClients.map((c) => c.clientId) },
+      metadata: {
+        adminEmail,
+        orgs: [neonOrg.slug, orgA.slug],
+        clients: syncedClients.map((c) => c.clientId),
+      },
     },
   });
 
-  // 6. Mirror all seeded documents into MongoDB (if MONGODB_URI is configured)
+  // 7. Mirror all seeded documents into MongoDB (if MONGODB_URI is configured)
   const mongoUri = (process.env.MONGODB_URI || '').trim();
   if (mongoUri) {
     const mongo = new MongoClient(mongoUri, { serverSelectionTimeoutMS: 5000 });
@@ -283,31 +485,43 @@ async function seedDatabase() {
       await mongo.connect();
       const db = mongo.db();
 
-      for (const user of [adminUser, financeUser, hrUser]) {
+      for (const user of [
+        adminUser,
+        neonAdminUser,
+        neonHrmUser,
+        neonFinanceUser,
+        financeUser,
+        hrUser,
+      ]) {
         await db.collection('users').updateOne({ id: user.id }, { $set: user }, { upsert: true });
       }
-      await db.collection('organizations').updateOne({ id: orgA.id }, { $set: orgA }, { upsert: true });
+      for (const org of [neonOrg, orgA]) {
+        await db.collection('organizations').updateOne({ id: org.id }, { $set: org }, { upsert: true });
+      }
       for (const m of syncedMemberships) {
         await db
           .collection('memberships')
-          .updateOne({ userId: m.userId, organizationId: m.organizationId }, { $set: m }, { upsert: true });
+          .updateOne(
+            { userId: m.userId, organizationId: m.organizationId },
+            { $set: m },
+            { upsert: true }
+          );
       }
       for (const cl of syncedClients) {
         await db
           .collection('oauth_clients')
           .updateOne({ clientId: cl.clientId }, { $set: cl }, { upsert: true });
       }
-      await db.collection('audit_logs').insertOne({
-        ...seedAudit,
-        metadata: seedAudit.metadata as Record<string, unknown>,
-      });
-
+      await db.collection('audit_logs').insertOne(seedAudit);
       console.log('✔ Seeded documents mirrored to MongoDB successfully.');
+    } catch (err) {
+      console.warn(
+        'Warning: MongoDB mirror skipped during seed:',
+        err instanceof Error ? err.message : String(err)
+      );
     } finally {
       await mongo.close();
     }
-  } else {
-    console.log('⚠ MONGODB_URI not set; skipped MongoDB seed mirror.');
   }
 
   console.log('Seed completed successfully.');
@@ -315,7 +529,7 @@ async function seedDatabase() {
 
 seedDatabase()
   .catch((err) => {
-    console.error('❌ Seeding failed:', err);
+    console.error('Seed failed:', err);
     process.exit(1);
   })
   .finally(async () => {

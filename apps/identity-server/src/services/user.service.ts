@@ -1,4 +1,5 @@
 import { prisma } from '../config/database.js';
+import { ResilientStore } from '../db/resilientStore.js';
 import { PasswordService } from './password.service.js';
 import { SessionService } from './session.service.js';
 import { AuditService } from './audit.service.js';
@@ -186,15 +187,12 @@ export class UserService {
     ipAddress?: string,
     userAgent?: string
   ): Promise<SafeUser> {
-    const user = await prisma.user.findUnique({ where: { id: userId } });
+    const user = await ResilientStore.users.findById(userId);
     if (!user) {
       throw new NotFoundError('User not found');
     }
 
-    const updated = await prisma.user.update({
-      where: { id: userId },
-      data: { status },
-    });
+    const updated = await ResilientStore.users.update(userId, { status });
 
     // If suspended, revoke all active sessions immediately!
     if (status === 'SUSPENDED') {
@@ -234,15 +232,12 @@ export class UserService {
       );
     }
 
-    const user = await prisma.user.findUnique({ where: { id: userId } });
+    const user = await ResilientStore.users.findById(userId);
     if (!user) {
       throw new NotFoundError('User not found');
     }
 
-    const updated = await prisma.user.update({
-      where: { id: userId },
-      data: { role },
-    });
+    const updated = await ResilientStore.users.update(userId, { role });
 
     await AuditService.logEvent({
       actorUserId: adminUserId,

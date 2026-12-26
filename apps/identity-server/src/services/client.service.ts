@@ -14,6 +14,7 @@ export interface CreateClientDTO {
   isActive?: boolean;
   isFirstParty?: boolean;
   organizationId?: string | null;
+  ownerUserId?: string | null;
 }
 
 export class ClientService {
@@ -41,6 +42,7 @@ export class ClientService {
       isActive: data.isActive !== undefined ? data.isActive : true,
       isFirstParty: data.isFirstParty ?? false,
       organizationId: data.organizationId ?? null,
+      ownerUserId: data.ownerUserId ?? null,
       createdAt: now,
       updatedAt: now,
     });
@@ -121,6 +123,7 @@ export class ClientService {
         clientType: true,
         isFirstParty: true,
         organizationId: true,
+        ownerUserId: true,
         redirectUris: true,
         allowedScopes: true,
         isActive: true,
@@ -184,6 +187,7 @@ export class ClientService {
         isActive: c.isActive ?? true,
         isFirstParty: c.isFirstParty ?? false,
         organizationId: c.organizationId ?? null,
+        ownerUserId: c.ownerUserId ?? null,
         createdAt: new Date(),
         updatedAt: new Date(),
       });

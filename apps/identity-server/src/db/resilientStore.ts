@@ -609,6 +609,21 @@ export const ResilientStore = {
       );
     },
 
+    async listAll(): Promise<Organization[]> {
+      const rows = await readWithFailover(
+        'organizations.listAll',
+        'organizations',
+        () => prisma.organization.findMany({ orderBy: { createdAt: 'desc' } }),
+        async () => {
+          const col = await getMongoCollection<Organization>('organizations');
+          if (!col) return [];
+          const docs = await col.find({}).sort({ createdAt: -1 }).toArray();
+          return docs.map((d) => stripMongoId(d) as Organization);
+        }
+      );
+      return rows ?? [];
+    },
+
     async upsert(org: Organization): Promise<Organization> {
       if (shouldTryPostgres()) {
         const start = Date.now();
@@ -710,6 +725,97 @@ export const ResilientStore = {
       );
       return membership;
     },
+
+    async listForUser(userId: string): Promise<Array<Membership & { organization: Organization }>> {
+      const rows = await readWithFailover(
+        'memberships.listForUser',
+        'memberships',
+        () =>
+          prisma.membership.findMany({
+            where: { userId },
+            include: { organization: true },
+            orderBy: { createdAt: 'desc' },
+          }),
+        async () => {
+          const memCol = await getMongoCollection<Membership>('memberships');
+          const orgCol = await getMongoCollection<Organization>('organizations');
+          if (!memCol || !orgCol) return [];
+          const mems = await memCol.find({ userId }).sort({ createdAt: -1 }).toArray();
+          const orgIds = mems.map((m) => m.organizationId);
+          const orgs =
+            orgIds.length > 0 ? await orgCol.find({ id: { $in: orgIds } }).toArray() : [];
+          const orgMap = new Map(orgs.map((o) => [o.id, stripMongoId(o) as Organization]));
+          return mems
+            .map((m) => {
+              const org = orgMap.get(m.organizationId);
+              if (!org) return null;
+              return { ...(stripMongoId(m) as Membership), organization: org };
+            })
+            .filter((item): item is Membership & { organization: Organization } => item !== null);
+        }
+      );
+      return rows ?? [];
+    },
+
+    async listByOrganization(
+      organizationId: string
+    ): Promise<Array<Membership & { user: Pick<User, 'id' | 'email' | 'firstName' | 'lastName' | 'status' | 'role'> }>> {
+      const rows = await readWithFailover(
+        'memberships.listByOrganization',
+        'memberships',
+        () =>
+          prisma.membership.findMany({
+            where: { organizationId },
+            include: {
+              user: {
+                select: {
+                  id: true,
+                  email: true,
+                  firstName: true,
+                  lastName: true,
+                  status: true,
+                  role: true,
+                },
+              },
+            },
+            orderBy: { createdAt: 'asc' },
+          }),
+        async () => {
+          const memCol = await getMongoCollection<Membership>('memberships');
+          const userCol = await getMongoCollection<User>('users');
+          if (!memCol || !userCol) return [];
+          const mems = await memCol.find({ organizationId }).sort({ createdAt: 1 }).toArray();
+          const userIds = mems.map((m) => m.userId);
+          const users =
+            userIds.length > 0 ? await userCol.find({ id: { $in: userIds } }).toArray() : [];
+          const userMap = new Map(users.map((u) => [u.id, stripMongoId(u) as User]));
+          return mems
+            .map((m) => {
+              const user = userMap.get(m.userId);
+              if (!user) return null;
+              return {
+                ...(stripMongoId(m) as Membership),
+                user: {
+                  id: user.id,
+                  email: user.email,
+                  firstName: user.firstName,
+                  lastName: user.lastName,
+                  status: user.status,
+                  role: user.role,
+                },
+              };
+            })
+            .filter(
+              (
+                item
+              ): item is Membership & {
+                user: Pick<User, 'id' | 'email' | 'firstName' | 'lastName' | 'status' | 'role'>;
+              } => item !== null
+            );
+        }
+      );
+      return rows ?? [];
+    },
   },
 
   oauthClients: {
@@ -724,6 +830,43 @@ export const ResilientStore = {
           return stripMongoId(await col.findOne({ clientId })) as OAuthClient | null;
         }
       );
+    },
+
+    async findByOrganizationId(organizationId: string): Promise<OAuthClient[]> {
+      const rows = await readWithFailover(
+        'oauthClients.findByOrganizationId',
+        'oauth_clients',
+        () => prisma.oAuthClient.findMany({ where: { organizationId }, orderBy: { createdAt: 'asc' } }),
+        async () => {
+          const col = await getMongoCollection<OAuthClient>('oauth_clients');
+          if (!col) return [];
+          const docs = await col.find({ organizationId }).sort({ createdAt: 1 }).toArray();
+          return docs.map((d) => stripMongoId(d) as OAuthClient);
+        }
+      );
+      return rows ?? [];
+    },
+
+    async findByOwnerUserId(ownerUserId: string): Promise<OAuthClient[]> {
+      const rows = await readWithFailover(
+        'oauthClients.findByOwnerUserId',
+        'oauth_clients',
+        () =>
+          prisma.oAuthClient.findMany({
+            where: { ownerUserId, organizationId: null },
+            orderBy: { createdAt: 'desc' },
+          }),
+        async () => {
+          const col = await getMongoCollection<OAuthClient>('oauth_clients');
+          if (!col) return [];
+          const docs = await col
+            .find({ ownerUserId, organizationId: null })
+            .sort({ createdAt: -1 })
+            .toArray();
+          return docs.map((d) => stripMongoId(d) as OAuthClient);
+        }
+      );
+      return rows ?? [];
     },
 
     async upsert(client: OAuthClient): Promise<OAuthClient> {
@@ -743,6 +886,7 @@ export const ResilientStore = {
                 isActive: client.isActive,
                 isFirstParty: client.isFirstParty,
                 organizationId: client.organizationId,
+                ownerUserId: client.ownerUserId,
               },
             }),
             writeTimeoutMs,

@@ -31,5 +31,7 @@ router.post(
   AdminController.revokeUserSessions
 );
 router.get('/audit-logs', authorize(['ADMIN'], ['admin:audit:read']), AdminController.getAuditLogs);
+router.get('/organizations', AdminController.listOrganizations);
+router.patch('/organizations/:id/status', AdminController.updateOrganizationStatus);
 
 export default router;
