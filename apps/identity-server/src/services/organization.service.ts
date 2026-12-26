@@ -119,12 +119,63 @@ export class OrganizationService {
       id: m.organization.id,
       name: m.organization.name,
       slug: m.organization.slug,
+      logoUrl: m.organization.logoUrl,
+      primaryColor: m.organization.primaryColor,
+      loginTitle: m.organization.loginTitle,
+      requireMfa: m.organization.requireMfa,
       isActive: m.organization.isActive,
       createdAt: m.organization.createdAt,
       memberCount: m.organization._count.memberships,
       role: m.role,
+      department: m.department,
+      allowedServices: m.allowedServices,
       permissions: AuthorizationService.getTenantPermissions(m.role, m.permissions),
     }));
+  }
+
+  /**
+   * Updates organization white-label branding and security policy (dual-DB).
+   */
+  public static async updateOrganization(
+    organizationId: string,
+    actorUserId: string,
+    data: {
+      name?: string;
+      logoUrl?: string | null;
+      primaryColor?: string;
+      loginTitle?: string | null;
+      requireMfa?: boolean;
+    },
+    ipAddress?: string,
+    userAgent?: string
+  ) {
+    const current = await ResilientStore.organizations.findById(organizationId);
+    if (!current) {
+      throw new NotFoundError('Organization not found.', 'TENANT_NOT_FOUND');
+    }
+
+    const updated = await ResilientStore.organizations.upsert({
+      ...current,
+      name: data.name !== undefined ? data.name.trim() : current.name,
+      logoUrl: data.logoUrl !== undefined ? data.logoUrl : current.logoUrl,
+      primaryColor: data.primaryColor !== undefined ? data.primaryColor : current.primaryColor,
+      loginTitle: data.loginTitle !== undefined ? data.loginTitle : current.loginTitle,
+      requireMfa: data.requireMfa !== undefined ? data.requireMfa : current.requireMfa,
+      updatedAt: new Date(),
+    });
+
+    await AuditService.logEvent({
+      actorUserId,
+      action: 'ORGANIZATION_BRANDING_UPDATED',
+      resourceType: 'ORGANIZATION',
+      resourceId: organizationId,
+      status: 'SUCCESS',
+      ipAddress,
+      userAgent,
+      metadata: { fields: Object.keys(data) },
+    });
+
+    return updated;
   }
 
   /**
@@ -160,6 +211,10 @@ export class OrganizationService {
       id: org.id,
       name: org.name,
       slug: org.slug,
+      logoUrl: org.logoUrl,
+      primaryColor: org.primaryColor,
+      loginTitle: org.loginTitle,
+      requireMfa: org.requireMfa,
       isActive: org.isActive,
       createdAt: org.createdAt,
       members: org.memberships.map((m) => ({
@@ -171,6 +226,8 @@ export class OrganizationService {
         userStatus: m.user.status,
         systemRole: m.user.role,
         role: m.role,
+        department: m.department,
+        allowedServices: m.allowedServices,
         permissions: AuthorizationService.getTenantPermissions(m.role, m.permissions),
         joinedAt: m.createdAt,
       })),
@@ -248,16 +305,10 @@ export class OrganizationService {
     targetUserId: string,
     newRole: TenantRole,
     ipAddress?: string,
-    userAgent?: string
+    userAgent?: string,
+    options?: { department?: string | null; allowedServices?: string[] }
   ) {
-    const existing = await prisma.membership.findUnique({
-      where: {
-        userId_organizationId: {
-          userId: targetUserId,
-          organizationId,
-        },
-      },
-    });
+    const existing = await ResilientStore.memberships.findByUserAndOrg(targetUserId, organizationId);
 
     if (!existing) {
       throw new NotFoundError('Organization membership not found.', 'MEMBERSHIP_NOT_FOUND');
@@ -275,9 +326,13 @@ export class OrganizationService {
       }
     }
 
-    const updated = await prisma.membership.update({
-      where: { id: existing.id },
-      data: { role: newRole },
+    const updated = await ResilientStore.memberships.upsert({
+      ...existing,
+      role: newRole,
+      department: options?.department !== undefined ? options.department : existing.department,
+      allowedServices:
+        options?.allowedServices !== undefined ? options.allowedServices : existing.allowedServices,
+      updatedAt: new Date(),
     });
 
     await AuditService.logEvent({

@@ -5,6 +5,7 @@ import { tenantGuard } from '../middleware/authorize.js';
 import { validate } from '../middleware/validate.js';
 import {
   createOrganizationSchema,
+  updateOrganizationBrandingSchema,
   addOrganizationMemberSchema,
   updateOrganizationMemberRoleSchema,
 } from '../validators/organization.schema.js';
@@ -19,6 +20,12 @@ router.post('/', validate(createOrganizationSchema), OrganizationController.crea
 
 // Tenant-isolated & RBAC-enforced routes
 router.get('/:organizationId', tenantGuard(['org:read']), OrganizationController.getDetails);
+router.patch(
+  '/:organizationId',
+  tenantGuard(['org:update']),
+  validate(updateOrganizationBrandingSchema),
+  OrganizationController.update
+);
 router.post(
   '/:organizationId/members',
   tenantGuard(['member:invite']),

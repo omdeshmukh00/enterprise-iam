@@ -51,6 +51,25 @@ export class OrganizationController {
     }
   }
 
+  public static async update(req: Request, res: Response, next: NextFunction) {
+    try {
+      const organization = await OrganizationService.updateOrganization(
+        req.organization!.id,
+        req.user!.id,
+        req.body,
+        getClientIp(req),
+        getUserAgent(req)
+      );
+
+      res.status(200).json({
+        success: true,
+        data: { organization, message: 'Organization branding updated successfully.' },
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
   public static async addMember(req: Request, res: Response, next: NextFunction) {
     try {
       const member = await OrganizationService.addMember(
@@ -83,12 +102,16 @@ export class OrganizationController {
         req.params.memberUserId,
         req.body.role,
         getClientIp(req),
-        getUserAgent(req)
+        getUserAgent(req),
+        {
+          department: req.body.department,
+          allowedServices: req.body.allowedServices,
+        }
       );
 
       res.status(200).json({
         success: true,
-        data: { membership, message: 'Member role updated successfully.' },
+        data: { membership, message: 'Member updated successfully.' },
       });
     } catch (err) {
       next(err);

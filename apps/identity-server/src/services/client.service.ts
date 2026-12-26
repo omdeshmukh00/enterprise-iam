@@ -119,6 +119,8 @@ export class ClientService {
         clientId: true,
         name: true,
         clientType: true,
+        isFirstParty: true,
+        organizationId: true,
         redirectUris: true,
         allowedScopes: true,
         isActive: true,

@@ -213,7 +213,11 @@ async function seedDatabase() {
       clientId: 'org-a-hr',
       name: 'Org A HR Portal',
       clientType: 'PUBLIC',
-      redirectUris: ['http://localhost:3002/api/auth/callback', 'http://localhost:3002/callback'],
+      redirectUris: [
+        'http://localhost:3001/api/auth/callback',
+        'http://localhost:3002/api/auth/callback',
+        'http://localhost:3002/callback',
+      ],
       allowedScopes: ['openid', 'profile', 'email'],
       isActive: true,
       isFirstParty: true,

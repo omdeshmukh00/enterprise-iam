@@ -26,6 +26,10 @@ export class ConsentService {
         name: 'Email Address',
         description: 'View your primary email address and verification status.',
       },
+      offline_access: {
+        name: 'Offline Access',
+        description: 'Maintain access and refresh your session in the background.',
+      },
       admin: {
         name: 'Administrative Access',
         description: 'Manage users, system health, and IAM configurations.',
