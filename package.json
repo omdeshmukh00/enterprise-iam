@@ -6,8 +6,10 @@
   "scripts": {
     "dev": "pnpm --parallel dev",
     "dev:backend": "pnpm --filter identity-server dev",
+    "dev:admin": "pnpm --filter admin-console dev",
     "dev:web": "pnpm --filter web dev",
-    "dev:demo": "pnpm --filter demo-workspace dev",
+    "dev:dashboard": "pnpm --filter dashboard dev",
+    "dev:neon": "pnpm --filter neon-demo dev",
     "build": "pnpm --recursive run build",
     "lint": "pnpm --recursive run lint",
     "test": "pnpm --recursive run test",
