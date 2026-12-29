@@ -1,8 +1,25 @@
-import type { SystemRole, UserStatus } from '@identityhub/shared-types';
+import type {
+  ApplicationType,
+  DatabaseHealthSnapshot,
+  SuperAdminProfile,
+  SuperAdminRole,
+  SystemRole,
+  UserStatus,
+} from '@identityhub/shared-types';
+
+export type {
+  ApplicationType,
+  DatabaseHealthSnapshot,
+  SuperAdminProfile,
+  SuperAdminRole,
+  SystemRole,
+  UserStatus,
+};
 
 export interface AdminUser {
   id: string;
   email: string;
+  username?: string | null;
   firstName: string;
   lastName: string;
   role: SystemRole;
@@ -11,27 +28,6 @@ export interface AdminUser {
   totpEnabled: boolean;
   lastLoginAt: string | null;
   createdAt: string;
-}
-
-export interface DbHealthNode {
-  healthy: boolean;
-  configured: boolean;
-  latencyMs: number | null;
-  lastCheckedAt: string | null;
-  error?: string;
-}
-
-export interface SystemHealthResponse {
-  success: boolean;
-  service: string;
-  version: string;
-  status: 'healthy' | 'degraded' | 'down';
-  databases: {
-    postgres: DbHealthNode;
-    mongodb: DbHealthNode;
-  };
-  pendingSyncCount: number;
-  timestamp: string;
 }
 
 export interface AdminOrganization {
@@ -48,9 +44,22 @@ export interface AdminOrganization {
   clientCount: number;
 }
 
+export interface AdminApplicationItem {
+  id: string;
+  name: string;
+  slug: string;
+  applicationType: ApplicationType;
+  ownerUserId: string;
+  isActive: boolean;
+  clientCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface AdminOAuthClient {
   id: string;
   clientId: string;
+  appname?: string | null;
   name: string;
   clientType: string;
   redirectUris: string[];
@@ -59,6 +68,19 @@ export interface AdminOAuthClient {
   isFirstParty: boolean;
   organizationId: string | null;
   ownerUserId: string | null;
+  createdAt: string;
+}
+
+export interface AdminSessionItem {
+  id: string;
+  userId: string;
+  userEmail: string | null;
+  deviceName: string;
+  browser: string;
+  os: string;
+  ipAddress: string | null;
+  lastActiveAt: string;
+  expiresAt: string;
   createdAt: string;
 }
 
@@ -126,33 +148,62 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
 }
 
 export const adminApi = {
-  getMe: () => request<{ user: AdminUser }>('/auth/me'),
-  logout: () => request<{ message: string }>('/auth/logout', { method: 'POST' }),
-  getHealth: async (): Promise<SystemHealthResponse> => {
+  getMe: () =>
+    request<{ superAdmin: SuperAdminProfile; permissions: string[] }>('/admin/auth/me'),
+  login: (payload: { email: string; password: string }) =>
+    request<{ superAdmin: SuperAdminProfile; message: string }>('/admin/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  logout: () => request<{ message: string }>('/admin/auth/logout', { method: 'POST' }),
+  listSuperAdmins: () =>
+    request<{ superAdmins: SuperAdminProfile[] }>('/admin/superadmins'),
+  createSuperAdmin: (payload: {
+    email: string;
+    firstName: string;
+    lastName: string;
+    password: string;
+    role: SuperAdminRole;
+  }) =>
+    request<{ superAdmin: SuperAdminProfile; message: string }>('/admin/superadmins', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateSuperAdminRole: (id: string, role: SuperAdminRole) =>
+    request<{ superAdmin: SuperAdminProfile }>(`/admin/superadmins/${encodeURIComponent(id)}/role`, {
+      method: 'PATCH',
+      body: JSON.stringify({ role }),
+    }),
+  updateSuperAdminStatus: (id: string, status: UserStatus) =>
+    request<{ superAdmin: SuperAdminProfile }>(
+      `/admin/superadmins/${encodeURIComponent(id)}/status`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ status }),
+      }
+    ),
+  revokeSuperAdminSessions: (id: string) =>
+    request<{ revokedCount: number }>(
+      `/admin/superadmins/${encodeURIComponent(id)}/revoke-sessions`,
+      { method: 'POST' }
+    ),
+  deleteSuperAdmin: (id: string) =>
+    request<{ deleted: boolean }>(`/admin/superadmins/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  getHealth: async (): Promise<DatabaseHealthSnapshot> => {
     const res = await fetch('/api/idp/api/health', {
       credentials: 'include',
       cache: 'no-store',
     });
-    return (await res.json()) as SystemHealthResponse;
+    return (await res.json()) as DatabaseHealthSnapshot;
   },
+  triggerSyncReplay: () =>
+    request<{ replayed: number; failed: number; remaining: number }>('/admin/database/sync', {
+      method: 'POST',
+    }),
   getStats: () =>
     request<{ totalUsers: number; activeUsers: number; suspendedUsers: number }>('/admin/stats'),
-  listOrganizations: () =>
-    request<{ organizations: AdminOrganization[] }>('/admin/organizations'),
-  toggleOrganizationStatus: (orgId: string, isActive: boolean) =>
-    request<{ organization: AdminOrganization }>(`/admin/organizations/${orgId}/status`, {
-      method: 'PATCH',
-      body: JSON.stringify({ isActive }),
-    }),
-  listClients: () => request<{ clients: AdminOAuthClient[] }>('/admin/clients'),
-  toggleClientStatus: (clientId: string, isActive: boolean) =>
-    request<{ client: AdminOAuthClient }>(
-      `/admin/clients/${encodeURIComponent(clientId)}/status`,
-      {
-        method: 'PATCH',
-        body: JSON.stringify({ isActive }),
-      }
-    ),
   listUsers: (search = '') =>
     request<{ users: AdminUser[]; total: number }>(
       `/admin/users?limit=50${search ? `&search=${encodeURIComponent(search)}` : ''}`
@@ -171,8 +222,27 @@ export const adminApi = {
     request<{ revokedCount: number }>(`/admin/users/${userId}/revoke-sessions`, {
       method: 'POST',
     }),
+  listOrganizations: () =>
+    request<{ organizations: AdminOrganization[] }>('/admin/organizations'),
+  toggleOrganizationStatus: (orgId: string, isActive: boolean) =>
+    request<{ organization: AdminOrganization }>(`/admin/organizations/${orgId}/status`, {
+      method: 'PATCH',
+      body: JSON.stringify({ isActive }),
+    }),
+  listApplications: () =>
+    request<{ applications: AdminApplicationItem[] }>('/admin/applications'),
+  listClients: () => request<{ clients: AdminOAuthClient[] }>('/admin/clients'),
+  toggleClientStatus: (clientId: string, isActive: boolean) =>
+    request<{ client: AdminOAuthClient }>(
+      `/admin/clients/${encodeURIComponent(clientId)}/status`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ isActive }),
+      }
+    ),
+  listSessions: () => request<{ sessions: AdminSessionItem[] }>('/admin/sessions'),
   getAuditLogs: (action = '') =>
     request<{ logs: AdminAuditLog[]; total: number }>(
-      `/admin/audit-logs?limit=50${action ? `&action=${encodeURIComponent(action)}` : ''}`
+      `/admin/audit-logs?limit=60${action ? `&action=${encodeURIComponent(action)}` : ''}`
     ),
 };

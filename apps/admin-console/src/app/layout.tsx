@@ -1,10 +1,12 @@
 import type { Metadata } from 'next';
+import '@identityhub/ui/src/tokens.css';
 import './globals.css';
+import { ToastProvider } from '@identityhub/ui';
 
 export const metadata: Metadata = {
-  title: 'EnterpriseIAM — Platform Super-Admin Console',
+  title: 'IdentityHub — Administrative Console',
   description:
-    'Restricted Super-Admin console for Dual-Database health, global organizations, OAuth clients, users, and audit logs.',
+    'Platform governance for users, organizations, applications, security telemetry, and dual-database resilience.',
 };
 
 export default function RootLayout({
@@ -14,8 +16,8 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en">
-      <body className="min-h-screen bg-[#F8FAFC] text-slate-900 font-sans antialiased">
-        {children}
+      <body className="min-h-screen bg-[#F6F6F6] text-[#18181B] font-sans antialiased">
+        <ToastProvider>{children}</ToastProvider>
       </body>
     </html>
   );

@@ -1,6 +1,6 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
-  transpilePackages: ['@identityhub/shared-types'],
+  transpilePackages: ['@identityhub/shared-types', '@identityhub/ui'],
   async rewrites() {
     const idpTarget = (process.env.IDENTITY_SERVER_URL || 'http://localhost:5000').replace(/\/$/, '');
     return [

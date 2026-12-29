@@ -1,83 +1,135 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useRouter } from 'next/navigation';
 import {
   Activity,
-  AlertTriangle,
   AppWindow,
-  ArrowRight,
+  Boxes,
   Building2,
   CheckCircle2,
   Database,
+  ExternalLink,
   History,
   KeyRound,
+  Laptop,
+  LayoutDashboard,
   Loader2,
   LogOut,
+  Menu,
   RefreshCw,
   Search,
+  Settings,
   Shield,
   ShieldAlert,
+  ShieldCheck,
   Users,
-  XCircle,
+  X,
 } from 'lucide-react';
+import { Skeleton, useToast } from '@identityhub/ui';
 import {
   adminApi,
+  type AdminApplicationItem,
   type AdminAuditLog,
   type AdminOAuthClient,
   type AdminOrganization,
+  type AdminSessionItem,
   type AdminUser,
-  type SystemHealthResponse,
+  type DatabaseHealthSnapshot,
+  type SuperAdminProfile,
 } from '@/lib/api';
+import { SuperAdminDirectorySection } from '@/components/SuperAdminDirectorySection';
 
-type RegistryTab = 'organizations' | 'clients' | 'users' | 'audit';
+type AdminSection =
+  | 'overview'
+  | 'superadmins'
+  | 'users'
+  | 'organizations'
+  | 'applications'
+  | 'clients'
+  | 'sessions'
+  | 'logs'
+  | 'security'
+  | 'health'
+  | 'settings';
 
-const WEB_URL = (process.env.NEXT_PUBLIC_WEB_URL || 'http://localhost:3001').replace(/\/$/, '');
-const DASHBOARD_URL = (process.env.NEXT_PUBLIC_DASHBOARD_URL || 'http://localhost:3002').replace(
+const DASHBOARD_URL = (process.env.NEXT_PUBLIC_DASHBOARD_URL || 'http://localhost:3002/apps').replace(
   /\/$/,
   ''
 );
 
+const NAV_ITEMS: Array<{
+  id: AdminSection;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+}> = [
+  { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+  { id: 'superadmins', label: 'Superadmin directory', icon: ShieldAlert },
+  { id: 'users', label: 'Platform users', icon: Users },
+  { id: 'organizations', label: 'Organizations', icon: Building2 },
+  { id: 'applications', label: 'Applications', icon: Boxes },
+  { id: 'clients', label: 'OAuth clients', icon: KeyRound },
+  { id: 'sessions', label: 'Sessions', icon: Laptop },
+  { id: 'logs', label: 'Authentication logs', icon: History },
+  { id: 'security', label: 'Security', icon: ShieldCheck },
+  { id: 'health', label: 'Database health', icon: Database },
+  { id: 'settings', label: 'Platform settings', icon: Settings },
+];
+
 export default function AdminConsolePage() {
-  const [currentUser, setCurrentUser] = useState<AdminUser | null>(null);
+  const router = useRouter();
+  const { notify } = useToast();
+
+  const [currentAdmin, setCurrentAdmin] = useState<SuperAdminProfile | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
 
-  const [tab, setTab] = useState<RegistryTab>('organizations');
-  const [health, setHealth] = useState<SystemHealthResponse | null>(null);
+  const [section, setSection] = useState<AdminSection>('overview');
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const [loadingData, setLoadingData] = useState(false);
+  const [syncingDb, setSyncingDb] = useState(false);
+
+  const [health, setHealth] = useState<DatabaseHealthSnapshot | null>(null);
   const [stats, setStats] = useState<{
     totalUsers: number;
     activeUsers: number;
     suspendedUsers: number;
   } | null>(null);
-  const [organizations, setOrganizations] = useState<AdminOrganization[]>([]);
-  const [clients, setClients] = useState<AdminOAuthClient[]>([]);
+  const [superAdmins, setSuperAdmins] = useState<SuperAdminProfile[]>([]);
   const [users, setUsers] = useState<AdminUser[]>([]);
+  const [organizations, setOrganizations] = useState<AdminOrganization[]>([]);
+  const [applications, setApplications] = useState<AdminApplicationItem[]>([]);
+  const [clients, setClients] = useState<AdminOAuthClient[]>([]);
+  const [sessions, setSessions] = useState<AdminSessionItem[]>([]);
   const [auditLogs, setAuditLogs] = useState<AdminAuditLog[]>([]);
   const [userSearch, setUserSearch] = useState('');
-  const [auditActionFilter, setAuditActionFilter] = useState('');
+  const [logActionFilter, setLogActionFilter] = useState('');
 
-  const [isLoadingData, setIsLoadingData] = useState(false);
-  const [banner, setBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
-
-  const loadConsoleData = useCallback(async (search = '', action = '') => {
-    setIsLoadingData(true);
+  const loadConsoleData = useCallback(async (search = '', actionFilter = '') => {
+    setLoadingData(true);
     try {
-      const [hRes, sRes, oRes, cRes, uRes, aRes] = await Promise.allSettled([
+      const [hRes, sRes, saRes, uRes, oRes, aRes, cRes, sessRes, logRes] = await Promise.allSettled([
         adminApi.getHealth(),
         adminApi.getStats(),
-        adminApi.listOrganizations(),
-        adminApi.listClients(),
+        adminApi.listSuperAdmins(),
         adminApi.listUsers(search),
-        adminApi.getAuditLogs(action),
+        adminApi.listOrganizations(),
+        adminApi.listApplications(),
+        adminApi.listClients(),
+        adminApi.listSessions(),
+        adminApi.getAuditLogs(actionFilter),
       ]);
 
       if (hRes.status === 'fulfilled') setHealth(hRes.value);
       if (sRes.status === 'fulfilled') setStats(sRes.value);
-      if (oRes.status === 'fulfilled') setOrganizations(oRes.value.organizations || []);
-      if (cRes.status === 'fulfilled') setClients(cRes.value.clients || []);
+      if (saRes.status === 'fulfilled') setSuperAdmins(saRes.value.superAdmins || []);
       if (uRes.status === 'fulfilled') setUsers(uRes.value.users || []);
-      if (aRes.status === 'fulfilled') setAuditLogs(aRes.value.logs || []);
+      if (oRes.status === 'fulfilled') setOrganizations(oRes.value.organizations || []);
+      if (aRes.status === 'fulfilled') setApplications(aRes.value.applications || []);
+      if (cRes.status === 'fulfilled') setClients(cRes.value.clients || []);
+      if (sessRes.status === 'fulfilled') setSessions(sessRes.value.sessions || []);
+      if (logRes.status === 'fulfilled') setAuditLogs(logRes.value.logs || []);
     } finally {
-      setIsLoadingData(false);
+      setLoadingData(false);
     }
   }, []);
 
@@ -87,576 +139,754 @@ export default function AdminConsolePage() {
       .getMe()
       .then((res) => {
         if (cancelled) return;
-        setCurrentUser(res.user);
+        setCurrentAdmin(res.superAdmin);
         setAuthChecked(true);
-        if (res.user.role === 'ADMIN') {
-          void loadConsoleData();
-        }
+        void loadConsoleData();
       })
       .catch(() => {
         if (cancelled) return;
-        const returnTo =
-          typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
-        window.location.href = `${WEB_URL}/login?return_to=${encodeURIComponent(returnTo)}`;
+        router.replace('/login');
       });
 
     return () => {
       cancelled = true;
     };
-  }, [loadConsoleData]);
+  }, [loadConsoleData, router]);
 
-  const handleLogout = async () => {
+  const securityLogs = useMemo(
+    () =>
+      auditLogs.filter(
+        (l) =>
+          l.status === 'FAILURE' ||
+          l.action.includes('REVOKED') ||
+          l.action.includes('DENIED') ||
+          l.action.includes('SUSPENDED') ||
+          l.action.includes('SUPERADMIN') ||
+          l.action.includes('TOTP')
+      ),
+    [auditLogs]
+  );
+
+  const handleSignOut = async () => {
     await adminApi.logout().catch(() => {});
-    window.location.href = `${WEB_URL}/login`;
+    setCurrentAdmin(null);
+    router.replace('/login');
   };
 
-  const handleToggleOrg = async (org: AdminOrganization) => {
-    try {
-      await adminApi.toggleOrganizationStatus(org.id, !org.isActive);
-      setOrganizations((prev) =>
-        prev.map((o) => (o.id === org.id ? { ...o, isActive: !org.isActive } : o))
-      );
-      setBanner({
-        type: 'ok',
-        text: `${org.name} is now ${!org.isActive ? 'active' : 'disabled'}.`,
-      });
-    } catch (err) {
-      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Update failed' });
-    }
-  };
-
-  const handleToggleClient = async (client: AdminOAuthClient) => {
-    try {
-      await adminApi.toggleClientStatus(client.clientId, !client.isActive);
-      setClients((prev) =>
-        prev.map((c) => (c.clientId === client.clientId ? { ...c, isActive: !c.isActive } : c))
-      );
-      setBanner({
-        type: 'ok',
-        text: `Client ${client.clientId} is now ${!client.isActive ? 'active' : 'disabled'}.`,
-      });
-    } catch (err) {
-      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Update failed' });
-    }
-  };
-
-  const handleToggleUserStatus = async (user: AdminUser) => {
-    const nextStatus = user.status === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE';
-    try {
-      await adminApi.updateUserStatus(user.id, nextStatus);
-      setUsers((prev) => prev.map((u) => (u.id === user.id ? { ...u, status: nextStatus } : u)));
-      setBanner({ type: 'ok', text: `${user.email} status updated to ${nextStatus}.` });
-    } catch (err) {
-      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Update failed' });
-    }
-  };
-
-  const handleToggleUserRole = async (user: AdminUser) => {
-    const nextRole = user.role === 'ADMIN' ? 'USER' : 'ADMIN';
-    try {
-      await adminApi.updateUserRole(user.id, nextRole);
-      setUsers((prev) => prev.map((u) => (u.id === user.id ? { ...u, role: nextRole } : u)));
-      setBanner({ type: 'ok', text: `${user.email} system role updated to ${nextRole}.` });
-    } catch (err) {
-      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Role update failed' });
-    }
-  };
-
-  const handleRevokeSessions = async (user: AdminUser) => {
-    try {
-      const res = await adminApi.revokeUserSessions(user.id);
-      setBanner({
-        type: 'ok',
-        text: `Revoked ${res.revokedCount} active session(s) for ${user.email}.`,
-      });
-    } catch (err) {
-      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Failed to revoke' });
-    }
-  };
-
-  if (!authChecked || !currentUser) {
+  if (!authChecked || !currentAdmin) {
     return (
-      <div className="min-h-screen flex flex-col items-center justify-center gap-3 bg-[#F8FAFC]">
-        <Loader2 className="w-6 h-6 animate-spin text-slate-900" />
-        <p className="text-xs font-medium text-slate-500">
-          Checking Super-Admin authorization on IdentityHub...
-        </p>
+      <div className="min-h-screen bg-[#F6F6F6] flex">
+        <aside className="hidden lg:flex w-[264px] shrink-0 border-r border-[#E4E4E7] p-4 flex-col gap-3">
+          <Skeleton className="h-8 w-40" />
+          <Skeleton className="h-8 w-full" />
+          <Skeleton className="h-64 w-full" />
+        </aside>
+        <main className="flex-1 p-8 space-y-4">
+          <Skeleton className="h-8 w-56" />
+          <Skeleton className="h-64 w-full rounded-[14px]" />
+        </main>
       </div>
     );
   }
 
-  if (currentUser.role !== 'ADMIN') {
-    return (
-      <div className="min-h-screen flex items-center justify-center px-4 bg-[#F8FAFC]">
-        <div className="max-w-md w-full bg-white border border-red-200 rounded-2xl shadow-card p-8 text-center space-y-4">
-          <div className="mx-auto w-12 h-12 rounded-2xl bg-red-50 text-red-600 flex items-center justify-center border border-red-200">
-            <ShieldAlert className="w-6 h-6" />
-          </div>
-          <div className="space-y-1.5">
-            <h1 className="text-lg font-semibold text-slate-900">
-              Access Denied: Super-Admin Only
-            </h1>
-            <p className="text-xs text-slate-600 leading-relaxed">
-              Signed in as <span className="font-mono font-medium">{currentUser.email}</span> (role:{' '}
-              <span className="font-mono">{currentUser.role}</span>). Platform registry and database
-              controls require <span className="font-mono font-semibold">ADMIN</span> privileges.
-            </p>
-          </div>
-          <div className="pt-2 flex flex-col sm:flex-row gap-2 justify-center">
-            <a
-              href={DASHBOARD_URL}
-              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition"
-            >
-              <span>Go to Developer Dashboard</span>
-              <ArrowRight className="w-3.5 h-3.5" />
-            </a>
-            <button
-              type="button"
-              onClick={handleLogout}
-              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              <span>Sign Out</span>
-            </button>
-          </div>
-        </div>
-      </div>
-    );
-  }
+  const canManageOperations =
+    currentAdmin.role === 'MANAGER' || currentAdmin.role === 'SUPERADMIN';
+  const dashboardHref = DASHBOARD_URL.endsWith('/apps') ? DASHBOARD_URL : `${DASHBOARD_URL}/apps`;
+  const activeNav = NAV_ITEMS.find((n) => n.id === section)!;
+  const initials =
+    `${currentAdmin.firstName?.[0] || ''}${currentAdmin.lastName?.[0] || ''}`.toUpperCase() ||
+    currentAdmin.email[0]?.toUpperCase() ||
+    'S';
 
-  return (
-    <div className="min-h-screen bg-[#F8FAFC] text-slate-900">
-      <header className="sticky top-0 z-20 bg-white/90 backdrop-blur border-b border-slate-200/80">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <div className="w-8 h-8 rounded-lg bg-slate-900 text-white flex items-center justify-center shadow-sm">
+  const sidebarContent = (
+    <div className="flex flex-col h-full justify-between p-4 overflow-y-auto">
+      <div className="space-y-5">
+        <div className="flex items-center justify-between px-1">
+          <div className="flex items-center gap-2.5">
+            <div className="w-7 h-7 rounded-lg bg-[#6C47FF] text-white flex items-center justify-center">
               <Shield className="w-4 h-4" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
-                <span className="text-sm font-semibold tracking-tight text-slate-900">
-                  EnterpriseIAM Admin Console
-                </span>
-                <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
-                  Super-Admin · Port 3000
-                </span>
-              </div>
-              <p className="text-[11px] text-slate-500">
-                Global dual-database telemetry, tenants, OAuth registry &amp; audit stream
+              <p className="text-xs font-semibold text-[#18181B] leading-tight">IdentityHub</p>
+              <p className="text-[10px] text-[#71717A] leading-tight">Administrative Console</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setMobileOpen(false)}
+            className="lg:hidden p-1 text-[#71717A]"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <nav className="space-y-0.5">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const active = section === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setSection(item.id);
+                  setMobileOpen(false);
+                }}
+                className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-colors duration-150 ${
+                  active
+                    ? 'bg-white text-[#18181B] border border-[#E4E4E7] shadow-2xs'
+                    : 'text-[#71717A] hover:text-[#18181B] hover:bg-[#EFEFEF]'
+                }`}
+              >
+                <Icon className={`w-3.5 h-3.5 ${active ? 'text-[#6C47FF]' : 'text-[#71717A]'}`} />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+      </div>
+
+      <div className="space-y-3 pt-4 mt-4 border-t border-[#E4E4E7]">
+        <a
+          href={dashboardHref}
+          target="_blank"
+          rel="noreferrer"
+          className="flex items-center justify-between px-3 py-2 rounded-xl border border-[#E4E4E7] bg-white hover:bg-[#EFEFEF]/60 text-xs font-medium text-[#18181B] transition-colors"
+        >
+          <span className="flex items-center gap-2">
+            <AppWindow className="w-3.5 h-3.5 text-[#6C47FF]" />
+            <span>Developer Portal (:3002)</span>
+          </span>
+          <ExternalLink className="w-3 h-3 text-[#71717A]" />
+        </a>
+
+        <div className="rounded-xl border border-[#E4E4E7] bg-white p-3 space-y-2.5">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-7 h-7 rounded-full bg-[#6C47FF] text-white text-[11px] font-semibold flex items-center justify-center shrink-0">
+              {initials}
+            </div>
+            <div className="min-w-0 flex-1 leading-tight">
+              <p className="text-xs font-semibold text-[#18181B] truncate">
+                {currentAdmin.firstName} {currentAdmin.lastName}
               </p>
+              <p className="text-[11px] text-[#71717A] truncate">{currentAdmin.email}</p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            <a
-              href={DASHBOARD_URL}
-              className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700"
-            >
-              <span>Developer Dashboard</span>
-              <ArrowRight className="w-3 h-3 text-slate-400" />
-            </a>
+          <div className="flex items-center justify-between gap-2 pt-1 border-t border-[#E4E4E7]">
+            <span className="px-2 py-0.5 rounded bg-[#6C47FF]/10 text-[#6C47FF] font-mono text-[10px] font-semibold">
+              {currentAdmin.role}
+            </span>
             <button
               type="button"
-              disabled={isLoadingData}
-              onClick={() => void loadConsoleData(userSearch, auditActionFilter)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 disabled:opacity-50"
+              onClick={handleSignOut}
+              className="inline-flex items-center gap-1 text-[11px] font-medium text-[#DC2626] hover:underline"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${isLoadingData ? 'animate-spin' : ''}`} />
-              <span>Refresh</span>
-            </button>
-            <button
-              type="button"
-              onClick={handleLogout}
-              title="Sign out"
-              className="p-2 rounded-lg text-slate-500 hover:text-red-600 hover:bg-red-50 transition"
-            >
-              <LogOut className="w-4 h-4" />
+              <LogOut className="w-3 h-3" />
+              <span>Sign out</span>
             </button>
           </div>
         </div>
-      </header>
+      </div>
+    </div>
+  );
 
-      <main className="max-w-7xl mx-auto px-4 sm:px-6 py-7 space-y-6">
-        {banner && (
-          <div
-            className={`p-3 rounded-xl border flex items-center justify-between text-xs ${
-              banner.type === 'ok'
-                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                : 'bg-red-50 border-red-200 text-red-800'
-            }`}
-          >
-            <div className="flex items-center gap-2">
-              {banner.type === 'ok' ? (
-                <CheckCircle2 className="w-4 h-4 shrink-0" />
-              ) : (
-                <AlertTriangle className="w-4 h-4 shrink-0" />
-              )}
-              <span>{banner.text}</span>
-            </div>
+  return (
+    <div className="min-h-screen bg-[#F6F6F6] text-[#18181B] flex">
+      <aside className="hidden lg:block w-[264px] shrink-0 bg-[#F6F6F6] border-r border-[#E4E4E7] sticky top-0 h-screen">
+        {sidebarContent}
+      </aside>
+
+      {mobileOpen && (
+        <div className="fixed inset-0 z-40 lg:hidden flex">
+          <div className="w-[264px] bg-[#F6F6F6] border-r border-[#E4E4E7] h-full shadow-lg">
+            {sidebarContent}
+          </div>
+          <div className="flex-1 bg-zinc-900/20" onClick={() => setMobileOpen(false)} />
+        </div>
+      )}
+
+      <div className="flex-1 min-w-0 flex flex-col">
+        <header className="h-14 border-b border-[#E4E4E7] bg-[#F6F6F6] px-6 sm:px-8 flex items-center justify-between gap-4 sticky top-0 z-20">
+          <div className="flex items-center gap-3">
             <button
               type="button"
-              onClick={() => setBanner(null)}
-              className="text-[11px] font-medium underline"
+              onClick={() => setMobileOpen(true)}
+              className="lg:hidden p-1.5 rounded-lg border border-[#E4E4E7] bg-white"
             >
-              Dismiss
+              <Menu className="w-4 h-4" />
+            </button>
+            <h1 className="text-base font-semibold text-[#18181B]">{activeNav.label}</h1>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span className="hidden sm:inline-flex items-center px-2.5 py-1 rounded-lg border border-[#E4E4E7] bg-white text-[11px] font-medium text-[#71717A]">
+              Role:{' '}
+              <strong className="ml-1 font-mono text-[#18181B]">{currentAdmin.role}</strong>
+              {!canManageOperations && ' · Read-only'}
+            </span>
+            <button
+              type="button"
+              disabled={loadingData}
+              onClick={() => loadConsoleData(userSearch, logActionFilter)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#E4E4E7] bg-white hover:bg-[#EFEFEF] text-xs font-medium"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingData ? 'animate-spin' : ''}`} />
+              <span>Refresh</span>
             </button>
           </div>
-        )}
+        </header>
 
-        {/* Dual-Database Health Monitor */}
-        <section className="grid grid-cols-1 md:grid-cols-4 gap-4">
-          {[
-            { label: 'Supabase PostgreSQL (Primary)', node: health?.databases.postgres },
-            { label: 'MongoDB Failover Store', node: health?.databases.mongodb },
-          ].map(({ label, node }) => (
-            <div
-              key={label}
-              className="p-4 rounded-xl border border-slate-200/80 bg-white shadow-sm space-y-2"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <Database className="w-4 h-4 text-slate-700 shrink-0" />
-                  <span className="text-xs font-semibold text-slate-900 truncate">{label}</span>
-                </div>
-                <span
-                  className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border shrink-0 ${
-                    node?.healthy
-                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                      : 'bg-red-50 text-red-700 border-red-200'
-                  }`}
-                >
-                  {node?.healthy ? 'Healthy' : 'Degraded'}
-                </span>
+        <main className="flex-1 p-6 sm:p-8 max-w-6xl w-full mx-auto space-y-6">
+          {section === 'overview' && (
+            <>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+                {[
+                  { label: 'Total users', value: stats?.totalUsers ?? users.length },
+                  { label: 'Active users', value: stats?.activeUsers ?? 0 },
+                  { label: 'Organizations', value: organizations.length },
+                  { label: 'Applications', value: applications.length },
+                ].map((m) => (
+                  <div
+                    key={m.label}
+                    className="bg-white border border-[#E4E4E7] rounded-[14px] p-4 space-y-1 shadow-2xs"
+                  >
+                    <p className="text-[11px] font-medium text-[#71717A]">{m.label}</p>
+                    <p className="text-2xl font-semibold text-[#18181B]">{m.value}</p>
+                  </div>
+                ))}
               </div>
-              <div className="flex items-center justify-between text-[11px] text-slate-500">
-                <span>
-                  Latency:{' '}
-                  <strong className="font-mono text-slate-800">
-                    {node?.latencyMs !== null && node?.latencyMs !== undefined
-                      ? `${node.latencyMs}ms`
-                      : '—'}
-                  </strong>
-                </span>
-                <span>{node?.configured ? 'Configured' : 'Not Configured'}</span>
-              </div>
-              {node?.error && (
-                <p className="text-[10px] text-red-600 font-mono truncate">{node.error}</p>
-              )}
-            </div>
-          ))}
 
-          <div className="p-4 rounded-xl border border-slate-200/80 bg-white shadow-sm space-y-1.5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-900">Failover Sync Queue</span>
-              <Activity className="w-4 h-4 text-slate-500" />
-            </div>
-            <p className="text-2xl font-bold text-slate-900">{health?.pendingSyncCount ?? 0}</p>
-            <p className="text-[11px] text-slate-500">
-              Pending background Postgres reconciliation writes
-            </p>
-          </div>
-
-          <div className="p-4 rounded-xl border border-slate-200/80 bg-white shadow-sm space-y-1.5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-900">Platform Totals</span>
-              <Users className="w-4 h-4 text-slate-500" />
-            </div>
-            <p className="text-2xl font-bold text-slate-900">{stats?.totalUsers ?? '—'}</p>
-            <p className="text-[11px] text-slate-500">
-              {organizations.length} orgs · {clients.length} OAuth clients ·{' '}
-              {stats?.suspendedUsers ?? 0} suspended
-            </p>
-          </div>
-        </section>
-
-        {/* Global Registry */}
-        <section className="rounded-2xl border border-slate-200/80 bg-white shadow-card overflow-hidden">
-          <div className="px-5 pt-4 border-b border-slate-200/80 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-1">
-              {(
-                [
-                  { id: 'organizations', label: `Organizations (${organizations.length})`, icon: Building2 },
-                  { id: 'clients', label: `OAuth Clients (${clients.length})`, icon: AppWindow },
-                  { id: 'users', label: `Users (${users.length})`, icon: Users },
-                  { id: 'audit', label: `Audit Logs (${auditLogs.length})`, icon: History },
-                ] as const
-              ).map(({ id, label, icon: Icon }) => (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => setTab(id)}
-                  className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold border-b-2 transition-colors ${
-                    tab === id
-                      ? 'border-slate-900 text-slate-900'
-                      : 'border-transparent text-slate-500 hover:text-slate-800'
-                  }`}
-                >
-                  <Icon className="w-3.5 h-3.5" />
-                  <span>{label}</span>
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {tab === 'organizations' && (
-            <div className="divide-y divide-slate-100">
-              {organizations.map((org) => (
-                <div
-                  key={org.id}
-                  className="px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
-                >
-                  <div className="flex items-center gap-3">
-                    <span
-                      className="w-9 h-9 rounded-lg text-white text-xs font-bold flex items-center justify-center shrink-0"
-                      style={{ backgroundColor: org.primaryColor || '#0F172A' }}
-                    >
-                      {org.name.slice(0, 2).toUpperCase()}
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <div className="bg-white border border-[#E4E4E7] rounded-[14px] p-5 space-y-3 shadow-2xs">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-[#18181B]">
+                      Dual-Database Resilience
                     </span>
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="text-sm font-semibold text-slate-900">{org.name}</span>
-                        <span className="font-mono text-[11px] text-slate-500">/{org.slug}</span>
-                        {org.requireMfa && (
-                          <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-50 text-amber-700 border border-amber-200">
-                            MFA Enforced
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-xs text-slate-500 mt-0.5">
-                        {org.memberCount} member(s) · {org.clientCount} linked service(s) · Created{' '}
-                        {new Date(org.createdAt).toLocaleDateString()}
+                    <button
+                      type="button"
+                      onClick={() => setSection('health')}
+                      className="text-xs font-medium text-[#6C47FF] hover:underline"
+                    >
+                      Details
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3 text-xs">
+                    <div className="p-3 rounded-xl bg-[#F6F6F6] border border-[#E4E4E7]">
+                      <p className="text-[#71717A]">PostgreSQL (Supabase)</p>
+                      <p className="font-semibold mt-0.5">
+                        {health?.databases.postgres.healthy ? 'Connected' : 'Unavailable'}{' '}
+                        {health?.databases.postgres.latencyMs !== null &&
+                        health?.databases.postgres.latencyMs !== undefined
+                          ? `(${health.databases.postgres.latencyMs}ms)`
+                          : ''}
+                      </p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-[#F6F6F6] border border-[#E4E4E7]">
+                      <p className="text-[#71717A]">MongoDB Failover</p>
+                      <p className="font-semibold mt-0.5">
+                        {health?.databases.mongodb.healthy ? 'Connected' : 'Unavailable'}{' '}
+                        {health?.databases.mongodb.latencyMs !== null &&
+                        health?.databases.mongodb.latencyMs !== undefined
+                          ? `(${health.databases.mongodb.latencyMs}ms)`
+                          : ''}
                       </p>
                     </div>
                   </div>
-
-                  <button
-                    type="button"
-                    onClick={() => handleToggleOrg(org)}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold border ${
-                      org.isActive
-                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
-                        : 'bg-slate-100 text-slate-600 border-slate-200 hover:bg-slate-200'
-                    }`}
-                  >
-                    {org.isActive ? 'Active' : 'Disabled'}
-                  </button>
                 </div>
-              ))}
-              {organizations.length === 0 && (
-                <div className="p-8 text-center text-xs text-slate-500">
-                  No organizations registered yet.
-                </div>
-              )}
-            </div>
-          )}
 
-          {tab === 'clients' && (
-            <div className="divide-y divide-slate-100">
-              {clients.map((c) => (
-                <div
-                  key={c.clientId}
-                  className="px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
-                >
-                  <div className="space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-sm font-semibold text-slate-900">{c.name}</span>
-                      <span className="px-2 py-0.5 rounded bg-slate-100 font-mono text-[11px] text-slate-700">
-                        {c.clientId}
-                      </span>
-                      <span
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
-                          c.isFirstParty
-                            ? 'bg-cyan-50 text-cyan-800 border-cyan-200'
-                            : 'bg-slate-100 text-slate-600 border-slate-200'
-                        }`}
-                      >
-                        {c.isFirstParty ? 'B2B / First-Party' : 'Third-Party / Personal'}
-                      </span>
-                      <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-slate-50 border border-slate-200 text-slate-600">
-                        {c.clientType}
-                      </span>
-                    </div>
-                    <p className="text-[11px] font-mono text-slate-500">
-                      Redirects: {c.redirectUris.join(', ')}
-                    </p>
-                    <p className="text-[11px] text-slate-400">
-                      Scopes: {c.allowedScopes.join(' ')}
-                    </p>
+                <div className="bg-white border border-[#E4E4E7] rounded-[14px] p-5 space-y-3 shadow-2xs">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-[#18181B]">
+                      Recent Platform Events
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setSection('logs')}
+                      className="text-xs font-medium text-[#6C47FF] hover:underline"
+                    >
+                      View logs
+                    </button>
                   </div>
-
-                  <button
-                    type="button"
-                    onClick={() => handleToggleClient(c)}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold border shrink-0 ${
-                      c.isActive
-                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
-                        : 'bg-slate-100 text-slate-600 border-slate-200 hover:bg-slate-200'
-                    }`}
-                  >
-                    {c.isActive ? 'Active' : 'Disabled'}
-                  </button>
+                  <div className="divide-y divide-[#E4E4E7] text-xs">
+                    {auditLogs.slice(0, 4).map((l) => (
+                      <div key={l.id} className="py-2 flex items-center justify-between gap-2">
+                        <span className="font-mono font-medium truncate">{l.action}</span>
+                        <span className="text-[#71717A] shrink-0">
+                          {new Date(l.timestamp).toLocaleTimeString()}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
-              ))}
-            </div>
+              </div>
+            </>
           )}
 
-          {tab === 'users' && (
-            <div>
-              <div className="p-4 border-b border-slate-100 flex items-center gap-2">
-                <Search className="w-4 h-4 text-slate-400" />
-                <input
-                  type="text"
-                  value={userSearch}
-                  onChange={(e) => setUserSearch(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') void loadConsoleData(userSearch, auditActionFilter);
-                  }}
-                  placeholder="Search user email or name and press Enter..."
-                  className="flex-1 text-xs bg-transparent focus:outline-none text-slate-800"
-                />
+          {section === 'superadmins' && (
+            <SuperAdminDirectorySection
+              currentAdmin={currentAdmin}
+              superAdmins={superAdmins}
+              onReload={() => loadConsoleData(userSearch, logActionFilter)}
+            />
+          )}
+
+          {section === 'users' && (
+            <div className="space-y-4">
+              <div className="flex items-center gap-2">
+                <div className="relative flex-1 max-w-sm">
+                  <Search className="w-3.5 h-3.5 text-[#71717A] absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={userSearch}
+                    onChange={(e) => setUserSearch(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && loadConsoleData(userSearch, logActionFilter)}
+                    placeholder="Search platform users..."
+                    className="w-full pl-8 pr-3 py-2 rounded-lg border border-[#E4E4E7] bg-white text-xs"
+                  />
+                </div>
                 <button
                   type="button"
-                  onClick={() => void loadConsoleData(userSearch, auditActionFilter)}
-                  className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-medium text-slate-700"
+                  onClick={() => loadConsoleData(userSearch, logActionFilter)}
+                  className="px-3.5 py-2 rounded-lg border border-[#E4E4E7] bg-white text-xs font-medium"
                 >
                   Search
                 </button>
               </div>
-              <div className="divide-y divide-slate-100">
-                {users.map((u) => (
-                  <div
-                    key={u.id}
-                    className="px-5 py-3.5 flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs"
-                  >
-                    <div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-semibold text-slate-900">
-                          {u.firstName} {u.lastName}
-                        </span>
-                        <span className="font-mono text-slate-500">{u.email}</span>
-                        <span
-                          className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
-                            u.role === 'ADMIN'
-                              ? 'bg-amber-50 text-amber-800 border-amber-200'
-                              : 'bg-slate-100 text-slate-700 border-slate-200'
-                          }`}
-                        >
-                          {u.role}
-                        </span>
-                        <span
-                          className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
-                            u.status === 'ACTIVE'
-                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                              : 'bg-red-50 text-red-700 border-red-200'
-                          }`}
-                        >
-                          {u.status}
-                        </span>
-                        {u.totpEnabled && (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] bg-indigo-50 text-indigo-700 border border-indigo-200">
-                            <KeyRound className="w-2.5 h-2.5" /> TOTP
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-[11px] text-slate-400 mt-0.5">
-                        Joined {new Date(u.createdAt).toLocaleDateString()} · Last login:{' '}
-                        {u.lastLoginAt ? new Date(u.lastLoginAt).toLocaleString() : 'Never'}
-                      </p>
-                    </div>
 
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => handleToggleUserRole(u)}
-                        className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-medium text-slate-700"
-                      >
-                        {u.role === 'ADMIN' ? 'Demote to USER' : 'Make ADMIN'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleRevokeSessions(u)}
-                        className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-medium text-slate-700"
-                      >
-                        Revoke Sessions
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleToggleUserStatus(u)}
-                        className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border ${
-                          u.status === 'ACTIVE'
-                            ? 'border-red-200 text-red-700 hover:bg-red-50'
-                            : 'border-emerald-200 text-emerald-700 hover:bg-emerald-50'
-                        }`}
-                      >
-                        {u.status === 'ACTIVE' ? 'Suspend' : 'Activate'}
-                      </button>
-                    </div>
-                  </div>
-                ))}
+              <div className="bg-white border border-[#E4E4E7] rounded-[14px] overflow-x-auto shadow-2xs">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-[#E4E4E7] bg-[#FAFAFA] text-[11px] font-semibold uppercase text-[#71717A]">
+                      <th className="py-3 px-4">User</th>
+                      <th className="py-3 px-4">Platform Role</th>
+                      <th className="py-3 px-4">Status</th>
+                      <th className="py-3 px-4">MFA</th>
+                      <th className="py-3 px-4 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#E4E4E7]">
+                    {users.map((u) => (
+                      <tr key={u.id} className="hover:bg-[#FAFAFA]">
+                        <td className="py-3 px-4">
+                          <p className="font-semibold text-[#18181B]">
+                            {u.firstName} {u.lastName}
+                          </p>
+                          <p className="text-[11px] text-[#71717A]">{u.email}</p>
+                        </td>
+                        <td className="py-3 px-4">
+                          {canManageOperations ? (
+                            <select
+                              value={u.role}
+                              onChange={async (e) => {
+                                try {
+                                  await adminApi.updateUserRole(
+                                    u.id,
+                                    e.target.value as 'USER' | 'ADMIN'
+                                  );
+                                  notify('User flag updated.', 'success');
+                                  await loadConsoleData(userSearch, logActionFilter);
+                                } catch (err) {
+                                  notify(err instanceof Error ? err.message : 'Failed', 'error');
+                                }
+                              }}
+                              className="px-2 py-1 rounded border border-[#E4E4E7] bg-white text-xs"
+                            >
+                              <option value="USER">USER</option>
+                              <option value="ADMIN">ADMIN</option>
+                            </select>
+                          ) : (
+                            <span className="font-mono text-[#71717A]">{u.role}</span>
+                          )}
+                        </td>
+                        <td className="py-3 px-4">
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${
+                              u.status === 'ACTIVE'
+                                ? 'bg-emerald-50 text-[#16A34A] border-emerald-200'
+                                : 'bg-red-50 text-[#DC2626] border-red-200'
+                            }`}
+                          >
+                            {u.status}
+                          </span>
+                        </td>
+                        <td className="py-3 px-4 text-[#71717A]">
+                          {u.totpEnabled ? 'TOTP Active' : 'None'}
+                        </td>
+                        <td className="py-3 px-4 text-right space-x-2">
+                          {canManageOperations ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await adminApi.updateUserStatus(
+                                    u.id,
+                                    u.status === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE'
+                                  );
+                                  notify('User status updated.', 'success');
+                                  await loadConsoleData(userSearch, logActionFilter);
+                                }}
+                                className="px-2.5 py-1 rounded border border-[#E4E4E7] bg-white hover:bg-[#EFEFEF] text-[11px] font-medium"
+                              >
+                                {u.status === 'ACTIVE' ? 'Suspend' : 'Restore'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const r = await adminApi.revokeUserSessions(u.id);
+                                  notify(`Revoked ${r.revokedCount} session(s).`, 'success');
+                                }}
+                                className="px-2.5 py-1 rounded border border-red-200 text-[#DC2626] hover:bg-red-50 text-[11px] font-medium"
+                              >
+                                Revoke sessions
+                              </button>
+                            </>
+                          ) : (
+                            <span className="text-[11px] text-[#71717A]">Read-only</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             </div>
           )}
 
-          {tab === 'audit' && (
-            <div>
-              <div className="p-4 border-b border-slate-100 flex items-center gap-2">
-                <Search className="w-4 h-4 text-slate-400" />
+          {section === 'organizations' && (
+            <div className="bg-white border border-[#E4E4E7] rounded-[14px] divide-y divide-[#E4E4E7] shadow-2xs text-xs">
+              {organizations.map((org) => (
+                <div key={org.id} className="p-4 sm:px-5 flex flex-wrap items-center justify-between gap-4">
+                  <div>
+                    <p className="font-semibold text-sm text-[#18181B]">{org.name}</p>
+                    <p className="text-[11px] text-[#71717A] font-mono">
+                      slug: {org.slug} · {org.memberCount} member(s) · {org.clientCount} client(s)
+                    </p>
+                  </div>
+                  {canManageOperations ? (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await adminApi.toggleOrganizationStatus(org.id, !org.isActive);
+                        notify('Organization status updated.', 'success');
+                        await loadConsoleData(userSearch, logActionFilter);
+                      }}
+                      className={`px-3 py-1.5 rounded-lg border font-medium ${
+                        org.isActive
+                          ? 'border-red-200 text-[#DC2626] hover:bg-red-50'
+                          : 'border-emerald-200 text-[#16A34A] hover:bg-emerald-50'
+                      }`}
+                    >
+                      {org.isActive ? 'Suspend organization' : 'Restore organization'}
+                    </button>
+                  ) : (
+                    <span className="px-2.5 py-1 rounded bg-[#F6F6F6] border border-[#E4E4E7] text-[11px] text-[#71717A]">
+                      {org.isActive ? 'Active' : 'Suspended'}
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {section === 'applications' && (
+            <div className="bg-white border border-[#E4E4E7] rounded-[14px] overflow-x-auto shadow-2xs text-xs">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-[#E4E4E7] bg-[#FAFAFA] text-[11px] font-semibold uppercase text-[#71717A]">
+                    <th className="py-3 px-4">Application</th>
+                    <th className="py-3 px-4">Type</th>
+                    <th className="py-3 px-4">Clients</th>
+                    <th className="py-3 px-4">Status</th>
+                    <th className="py-3 px-4">Updated</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#E4E4E7]">
+                  {applications.map((app) => (
+                    <tr key={app.id}>
+                      <td className="py-3 px-4">
+                        <p className="font-semibold text-[#18181B]">{app.name}</p>
+                        <p className="font-mono text-[11px] text-[#71717A]">{app.slug}</p>
+                      </td>
+                      <td className="py-3 px-4">{app.applicationType}</td>
+                      <td className="py-3 px-4">{app.clientCount}</td>
+                      <td className="py-3 px-4">{app.isActive ? 'Active' : 'Suspended'}</td>
+                      <td className="py-3 px-4 text-[#71717A]">
+                        {new Date(app.updatedAt).toLocaleDateString()}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {section === 'clients' && (
+            <div className="bg-white border border-[#E4E4E7] rounded-[14px] divide-y divide-[#E4E4E7] shadow-2xs text-xs">
+              {clients.map((cl) => (
+                <div key={cl.id} className="p-4 sm:px-5 flex flex-wrap items-center justify-between gap-4">
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-2">
+                      <p className="font-semibold text-[#18181B]">{cl.name}</p>
+                      {cl.appname && (
+                        <span className="px-2 py-0.5 rounded bg-[#F6F6F6] border border-[#E4E4E7] font-mono text-[10px]">
+                          {cl.appname}
+                        </span>
+                      )}
+                      <span className="px-2 py-0.5 rounded bg-[#F6F6F6] border border-[#E4E4E7] text-[10px]">
+                        {cl.clientType}
+                      </span>
+                    </div>
+                    <p className="font-mono text-[11px] text-[#71717A]">{cl.clientId}</p>
+                  </div>
+                  {canManageOperations ? (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await adminApi.toggleClientStatus(cl.clientId, !cl.isActive);
+                        notify('OAuth client status updated.', 'success');
+                        await loadConsoleData(userSearch, logActionFilter);
+                      }}
+                      className={`px-3 py-1.5 rounded-lg border font-medium ${
+                        cl.isActive
+                          ? 'border-red-200 text-[#DC2626] hover:bg-red-50'
+                          : 'border-emerald-200 text-[#16A34A] hover:bg-emerald-50'
+                      }`}
+                    >
+                      {cl.isActive ? 'Disable client' : 'Enable client'}
+                    </button>
+                  ) : (
+                    <span className="px-2.5 py-1 rounded bg-[#F6F6F6] border border-[#E4E4E7] text-[11px] text-[#71717A]">
+                      {cl.isActive ? 'Enabled' : 'Disabled'}
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {section === 'sessions' && (
+            <div className="bg-white border border-[#E4E4E7] rounded-[14px] divide-y divide-[#E4E4E7] shadow-2xs text-xs">
+              {sessions.length === 0 ? (
+                <div className="p-10 text-center text-[#71717A]">No active central sessions.</div>
+              ) : (
+                sessions.map((s) => (
+                  <div key={s.id} className="p-4 sm:px-5 flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <p className="font-semibold text-[#18181B]">
+                        {s.userEmail || s.userId} · {s.browser} ({s.os})
+                      </p>
+                      <p className="text-[11px] text-[#71717A]">
+                        IP: {s.ipAddress || '—'} · Last active{' '}
+                        {new Date(s.lastActiveAt).toLocaleString()} · Expires{' '}
+                        {new Date(s.expiresAt).toLocaleDateString()}
+                      </p>
+                    </div>
+                    {canManageOperations && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await adminApi.revokeUserSessions(s.userId);
+                          notify('User sessions revoked.', 'success');
+                          await loadConsoleData(userSearch, logActionFilter);
+                        }}
+                        className="px-3 py-1.5 rounded-lg border border-red-200 text-[#DC2626] hover:bg-red-50 font-medium"
+                      >
+                        Revoke user sessions
+                      </button>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+
+          {section === 'logs' && (
+            <div className="space-y-4">
+              <div className="flex gap-2">
                 <input
                   type="text"
-                  value={auditActionFilter}
-                  onChange={(e) => setAuditActionFilter(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') void loadConsoleData(userSearch, auditActionFilter);
-                  }}
-                  placeholder="Filter by exact action (e.g. LOGIN_SUCCESS, CONSENT_REVOKED)..."
-                  className="flex-1 text-xs bg-transparent focus:outline-none text-slate-800"
+                  value={logActionFilter}
+                  onChange={(e) => setLogActionFilter(e.target.value)}
+                  placeholder="Filter action (e.g. LOGIN, TOKEN, CONSENT)..."
+                  className="px-3 py-2 rounded-lg border border-[#E4E4E7] bg-white text-xs w-72"
                 />
                 <button
                   type="button"
-                  onClick={() => void loadConsoleData(userSearch, auditActionFilter)}
-                  className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-medium text-slate-700"
+                  onClick={() => loadConsoleData(userSearch, logActionFilter)}
+                  className="px-3.5 py-2 rounded-lg border border-[#E4E4E7] bg-white text-xs font-medium"
                 >
-                  Filter
+                  Apply filter
                 </button>
               </div>
-              <div className="divide-y divide-slate-100 max-h-[520px] overflow-auto">
-                {auditLogs.map((log) => (
-                  <div
-                    key={log.id}
-                    className="px-5 py-3 flex items-center justify-between gap-3 text-xs"
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      {log.status === 'SUCCESS' ? (
-                        <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
-                      ) : (
-                        <XCircle className="w-4 h-4 text-red-500 shrink-0" />
-                      )}
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-mono font-semibold text-slate-800">
-                            {log.action}
-                          </span>
-                          <span className="text-slate-500">
-                            {log.resourceType}
-                            {log.resourceId ? `:${log.resourceId}` : ''}
-                          </span>
-                        </div>
-                        <p className="text-[11px] text-slate-400 truncate">
-                          Actor: {log.actor?.email || log.actorUserId || 'System'} · IP:{' '}
-                          {log.ipAddress || '—'}
-                        </p>
+              <div className="bg-white border border-[#E4E4E7] rounded-[14px] divide-y divide-[#E4E4E7] shadow-2xs text-xs">
+                {auditLogs.map((l) => (
+                  <div key={l.id} className="p-4 flex flex-wrap items-center justify-between gap-3">
+                    <div className="space-y-0.5">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${
+                            l.status === 'SUCCESS'
+                              ? 'bg-emerald-50 text-[#16A34A] border-emerald-200'
+                              : 'bg-red-50 text-[#DC2626] border-red-200'
+                          }`}
+                        >
+                          {l.status}
+                        </span>
+                        <span className="font-mono font-semibold text-[#18181B]">{l.action}</span>
                       </div>
+                      <p className="text-[11px] text-[#71717A]">
+                        Actor: {l.actor?.email || l.actorUserId || 'System'} · IP:{' '}
+                        {l.ipAddress || '—'}
+                      </p>
                     </div>
-                    <span className="text-[11px] text-slate-400 whitespace-nowrap">
-                      {new Date(log.timestamp).toLocaleString()}
+                    <span className="text-[#71717A]">
+                      {new Date(l.timestamp).toLocaleString()}
                     </span>
                   </div>
                 ))}
               </div>
             </div>
           )}
-        </section>
-      </main>
+
+          {section === 'security' && (
+            <div className="bg-white border border-[#E4E4E7] rounded-[14px] divide-y divide-[#E4E4E7] shadow-2xs text-xs">
+              {securityLogs.length === 0 ? (
+                <div className="p-10 text-center text-[#71717A]">No recent security alerts.</div>
+              ) : (
+                securityLogs.map((l) => (
+                  <div key={l.id} className="p-4 flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5">
+                      <Activity className="w-4 h-4 text-[#DC2626]" />
+                      <div>
+                        <p className="font-mono font-semibold">{l.action}</p>
+                        <p className="text-[11px] text-[#71717A]">
+                          {l.actor?.email || l.actorUserId || 'System'} · IP: {l.ipAddress || '—'}
+                        </p>
+                      </div>
+                    </div>
+                    <span className="text-[#71717A]">{new Date(l.timestamp).toLocaleString()}</span>
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+
+          {section === 'health' && (
+            <div className="space-y-4">
+              <div className="bg-white border border-[#E4E4E7] rounded-[14px] overflow-hidden shadow-2xs">
+                <div className="px-5 py-3.5 border-b border-[#E4E4E7] flex items-center justify-between">
+                  <span className="text-xs font-semibold text-[#18181B]">
+                    Dual-Database Health &amp; Synchronization Telemetry
+                  </span>
+                  {canManageOperations && (
+                    <button
+                      type="button"
+                      disabled={syncingDb}
+                      onClick={async () => {
+                        setSyncingDb(true);
+                        try {
+                          const r = await adminApi.triggerSyncReplay();
+                          notify(
+                            `Sync replay finished: ${r.replayed} replayed, ${r.remaining} remaining.`,
+                            'success'
+                          );
+                          await loadConsoleData(userSearch, logActionFilter);
+                        } catch (err) {
+                          notify(err instanceof Error ? err.message : 'Sync failed.', 'error');
+                        } finally {
+                          setSyncingDb(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#6C47FF] hover:bg-[#5935E8] text-white text-xs font-semibold"
+                    >
+                      {syncingDb && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      <span>Replay pending sync</span>
+                    </button>
+                  )}
+                </div>
+
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-[#E4E4E7] bg-[#FAFAFA] text-[11px] font-semibold uppercase text-[#71717A]">
+                      <th className="py-3 px-5">Metric</th>
+                      <th className="py-3 px-5">Live Status / Measured Value</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#E4E4E7]">
+                    {[
+                      {
+                        metric: 'PostgreSQL',
+                        val: health?.databases.postgres.healthy ? 'Connected' : 'Unavailable',
+                      },
+                      {
+                        metric: 'MongoDB',
+                        val: health?.databases.mongodb.healthy ? 'Connected' : 'Unavailable',
+                      },
+                      {
+                        metric: 'Current primary',
+                        val:
+                          health?.currentPrimary === 'mongodb' ? 'MongoDB (Failover)' : 'PostgreSQL',
+                      },
+                      {
+                        metric: 'Failover mode',
+                        val: health?.failoverMode ? 'Active' : 'Inactive',
+                      },
+                      {
+                        metric: 'Pending synchronization',
+                        val: String(health?.pendingSyncCount ?? 0),
+                      },
+                      {
+                        metric: 'Last synchronization',
+                        val: health?.lastSyncAt
+                          ? new Date(health.lastSyncAt).toLocaleString()
+                          : 'No pending recovery replay yet',
+                      },
+                      {
+                        metric: 'PostgreSQL latency',
+                        val:
+                          health?.databases.postgres.latencyMs !== null &&
+                          health?.databases.postgres.latencyMs !== undefined
+                            ? `${health.databases.postgres.latencyMs} ms`
+                            : 'N/A',
+                      },
+                      {
+                        metric: 'MongoDB latency',
+                        val:
+                          health?.databases.mongodb.latencyMs !== null &&
+                          health?.databases.mongodb.latencyMs !== undefined
+                            ? `${health.databases.mongodb.latencyMs} ms`
+                            : 'N/A',
+                      },
+                    ].map((row) => (
+                      <tr key={row.metric}>
+                        <td className="py-3 px-5 font-medium text-[#18181B]">{row.metric}</td>
+                        <td className="py-3 px-5 font-mono text-[#71717A]">{row.val}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {section === 'settings' && (
+            <div className="bg-white border border-[#E4E4E7] rounded-[14px] p-6 space-y-4 shadow-2xs text-xs max-w-2xl">
+              <div className="flex items-center gap-2 text-sm font-semibold text-[#18181B]">
+                <CheckCircle2 className="w-4 h-4 text-[#16A34A]" />
+                <span>Platform Security Invariants</span>
+              </div>
+              <ul className="space-y-2 text-[#71717A]">
+                <li>• Password hashing: Argon2id with parameterized memory &amp; time cost</li>
+                <li>• OIDC Token Signing: Asymmetric RS256 with JWKS discovery</li>
+                <li>• OAuth Flow: Authorization Code + Mandatory PKCE (S256)</li>
+                <li>• Administrator Secret Isolation: Raw passwords, MFA secrets &amp; raw API keys are never displayed</li>
+                <li>• Tenant Isolation: Platform ADMINs cannot implicitly bypass private organization service ACLs</li>
+              </ul>
+            </div>
+          )}
+        </main>
+      </div>
     </div>
   );
 }
