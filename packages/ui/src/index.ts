@@ -23,3 +23,5 @@ export type {
   TotpEnrollmentData,
   OrganizationSetupPreviewCardProps,
 } from './components/HostedAuthCard';
+
+export { toSafeImageSrc, toSafeLinkHref } from './lib/safeUrl';

@@ -11,7 +11,7 @@
     "dev:dashboard": "pnpm --filter dashboard dev",
     "dev:neon": "pnpm --filter neon-demo dev",
     "build": "pnpm --recursive run build",
-    "lint": "pnpm --recursive run lint",
+    "lint": "pnpm --filter @identityhub/node build && pnpm --filter @identityhub/react build && pnpm --recursive run lint",
     "test": "pnpm --recursive run test",
     "typecheck": "pnpm --filter @identityhub/node build && pnpm --filter @identityhub/react build && pnpm --recursive run typecheck",
     "db:generate": "pnpm --filter identity-server db:generate",

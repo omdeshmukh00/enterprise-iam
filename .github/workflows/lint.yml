@@ -30,6 +30,12 @@ jobs:
       - name: Install dependencies
         run: pnpm install --no-frozen-lockfile
 
+      - name: Generate Prisma Client & Build Workspace SDKs
+        run: |
+          pnpm db:generate
+          pnpm --filter @identityhub/node build
+          pnpm --filter @identityhub/react build
+
       - name: Run linter
         run: |
           if grep -q '"lint":' package.json 2>/dev/null; then

@@ -1,9 +1,14 @@
 'use client';
 
 import React, { useState } from 'react';
-import type { AuthenticationConfiguration, OrgBranding } from '@identityhub/shared-types';
+import type {
+  ApplicationAccessMode,
+  AuthenticationConfiguration,
+  OrgBranding,
+} from '@identityhub/shared-types';
 import { IdentityHubMark } from './IdentityHubLogo';
 import { GoogleLogoIcon } from './GoogleIcon';
+import { toSafeImageSrc, toSafeLinkHref } from '../lib/safeUrl';
 import {
   AlertCircle,
   CheckCircle2,
@@ -71,6 +76,7 @@ export interface HostedAuthCardProps {
   buttonColor?: string;
   borderRadius?: string;
   authConfig?: AuthenticationConfiguration;
+  accessMode?: ApplicationAccessMode;
   allowSignup?: boolean;
   allowForgotPassword?: boolean;
   signupHref?: string;
@@ -105,6 +111,7 @@ export function HostedAuthCard({
   buttonColor,
   borderRadius = '14px',
   authConfig = DEFAULT_CFG,
+  accessMode,
   allowSignup = true,
   allowForgotPassword = true,
   signupHref = '/signup',
@@ -122,10 +129,13 @@ export function HostedAuthCard({
   const resolvedTitle = title || branding?.loginTitle || `Sign in to ${resolvedName}`;
   const resolvedSubtitle =
     subtitle || branding?.loginSubtitle || 'Welcome back! Please sign in to continue';
-  const resolvedLogo = logoUrl ?? branding?.logoUrl ?? null;
+  const resolvedLogo = toSafeImageSrc(logoUrl ?? branding?.logoUrl ?? null);
+  const safeSignupHref = toSafeLinkHref(signupHref, '/signup');
+  const safeForgotPasswordHref = toSafeLinkHref(forgotPasswordHref, '/forgot-password');
   const resolvedPrimary = primaryColor || branding?.primaryColor || '#6C47FF';
   const resolvedButton = buttonColor || branding?.buttonColor || resolvedPrimary || '#18181B';
   const resolvedRadius = borderRadius || branding?.borderRadius || '14px';
+  const resolvedAccessMode = accessMode || branding?.accessMode || 'OPEN';
 
   const initialMode: ActiveMethod = cfg.methods.password
     ? 'password'
@@ -149,6 +159,7 @@ export function HostedAuthCard({
 
   // Required MFA Setup state
   const [mfaSetup, setMfaSetup] = useState<TotpEnrollmentData | null>(null);
+  const safeMfaQrSrc = toSafeImageSrc(mfaSetup?.qrCodeDataUrl);
   const [setupCode, setSetupCode] = useState('');
   const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
 
@@ -378,12 +389,14 @@ export function HostedAuthCard({
             ) : (
               <form onSubmit={handleConfirmSetup} className="space-y-4">
                 <div className="p-3 rounded-xl bg-[#F6F6F6] border border-[#E4E4E7] flex flex-col items-center gap-2">
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img
-                    src={mfaSetup.qrCodeDataUrl}
-                    alt="MFA QR Code"
-                    className="w-36 h-36 rounded-lg bg-white p-1.5 border border-[#E4E4E7]"
-                  />
+                  {safeMfaQrSrc && (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img
+                      src={safeMfaQrSrc}
+                      alt="MFA QR Code"
+                      className="w-36 h-36 rounded-lg bg-white p-1.5 border border-[#E4E4E7]"
+                    />
+                  )}
                   <code className="text-[11px] font-mono text-[#71717A] break-all">
                     {mfaSetup.secret}
                   </code>
@@ -492,7 +505,7 @@ export function HostedAuthCard({
                       <label className="block text-xs font-medium text-[#18181B]">Password</label>
                       {allowForgotPassword && (
                         <a
-                          href={isPreview ? '#preview' : forgotPasswordHref}
+                          href={isPreview ? '#preview' : safeForgotPasswordHref}
                           onClick={(e) => isPreview && e.preventDefault()}
                           className="text-[11px] font-medium hover:underline"
                           style={{ color: resolvedPrimary }}
@@ -696,18 +709,36 @@ export function HostedAuthCard({
           )}
         </div>
 
-        {/* Sign up row */}
+        {/* Sign up / Access mode row */}
         {allowSignup && !mfaToken && !mfaSetup && (
           <div className="px-6 py-3.5 border-t border-[#E4E4E7] bg-[#FAFAFA] text-center text-xs text-[#71717A]">
-            Don&apos;t have an account?{' '}
-            <a
-              href={isPreview ? '#preview' : signupHref}
-              onClick={(e) => isPreview && e.preventDefault()}
-              className="font-semibold hover:underline"
-              style={{ color: resolvedPrimary }}
-            >
-              Sign up
-            </a>
+            {resolvedAccessMode === 'WAITLIST' ? (
+              <>
+                Sign-ups are waitlist only.{' '}
+                <a
+                  href={isPreview ? '#preview' : safeSignupHref}
+                  onClick={(e) => isPreview && e.preventDefault()}
+                  className="font-semibold hover:underline"
+                  style={{ color: resolvedPrimary }}
+                >
+                  Join waitlist
+                </a>
+              </>
+            ) : resolvedAccessMode === 'INVITE_ONLY' ? (
+              <span>Invite-only access — only invited users can join.</span>
+            ) : (
+              <>
+                Don&apos;t have an account?{' '}
+                <a
+                  href={isPreview ? '#preview' : safeSignupHref}
+                  onClick={(e) => isPreview && e.preventDefault()}
+                  className="font-semibold hover:underline"
+                  style={{ color: resolvedPrimary }}
+                >
+                  Sign up
+                </a>
+              </>
+            )}
           </div>
         )}
 
@@ -745,6 +776,7 @@ export function OrganizationSetupPreviewCard({
   onOrgNameChange,
   onLogoUpload,
 }: OrganizationSetupPreviewCardProps) {
+  const safeOrgLogoSrc = toSafeImageSrc(logoUrl);
   const handleFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !onLogoUpload) return;
@@ -772,9 +804,9 @@ export function OrganizationSetupPreviewCard({
             <label className="block text-xs font-medium text-[#18181B]">Logo</label>
             <div className="flex items-center gap-3">
               <div className="w-14 h-14 rounded-xl border border-dashed border-[#D4D4D8] bg-[#F6F6F6] flex items-center justify-center overflow-hidden shrink-0">
-                {logoUrl ? (
+                {safeOrgLogoSrc ? (
                   // eslint-disable-next-line @next/next/no-img-element
-                  <img src={logoUrl} alt="Org logo" className="w-full h-full object-cover" />
+                  <img src={safeOrgLogoSrc} alt="Org logo" className="w-full h-full object-cover" />
                 ) : (
                   <Upload className="w-4 h-4 text-[#71717A]" />
                 )}

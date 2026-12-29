@@ -29,6 +29,45 @@ export interface SuperAdminProfile {
   updatedAt: string;
 }
 
+export type ApplicationAccessMode = 'OPEN' | 'INVITE_ONLY' | 'WAITLIST';
+export type SsoProviderId = 'google';
+
+export interface AccessModeConfig {
+  accessMode: ApplicationAccessMode;
+  allowlistEnabled: boolean;
+  allowlistIdentifiers: string[];
+}
+
+export interface WaitlistEntryItem {
+  id: string;
+  applicationId: string;
+  email: string;
+  firstName: string | null;
+  lastName: string | null;
+  status: 'PENDING' | 'APPROVED' | 'INVITED' | string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SsoConnectionItem {
+  id: string;
+  applicationId: string;
+  provider: SsoProviderId | string;
+  type: 'SOCIAL' | 'ENTERPRISE' | string;
+  enabled: boolean;
+  useCustomCredentials: boolean;
+  customClientId: string | null;
+  hasCustomClientSecret: boolean;
+  customClientSecretMask: string | null;
+  customAppName: string | null;
+  allowedDomains: string[];
+  scopes: string[];
+  alwaysSelectAccount: boolean;
+  linkEmailToExisting: boolean;
+  authorizedRedirectUri: string;
+  updatedAt: string;
+}
+
 export interface AuthenticationConfiguration {
   identifiers: {
     email: boolean;
@@ -82,6 +121,9 @@ export interface OrgBranding {
   allowSignup?: boolean;
   allowForgotPassword?: boolean;
   authConfig?: AuthenticationConfiguration;
+  accessMode?: ApplicationAccessMode;
+  allowlistEnabled?: boolean;
+  googleUseCustomCredentials?: boolean;
   clientId?: string | null;
   appname?: string | null;
   clientName?: string | null;
@@ -196,6 +238,8 @@ export interface ApplicationSummary {
   memberCount: number;
   hasProductionEnvironment: boolean;
   authConfig: AuthenticationConfiguration;
+  accessPolicy: AccessModeConfig;
+  ssoConnections: SsoConnectionItem[];
   branding: ApplicationBrandingConfig;
   updatedAt: string;
   createdAt: string;
