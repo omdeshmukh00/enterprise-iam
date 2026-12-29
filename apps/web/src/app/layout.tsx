@@ -1,17 +1,22 @@
 import type { Metadata } from 'next';
+import '@identityhub/ui/src/tokens.css';
 import './globals.css';
 import { AuthProvider } from '@/context/AuthContext';
+import { ToastProvider } from '@identityhub/ui';
 
 export const metadata: Metadata = {
-  title: 'IdentityHub — Enterprise IAM & Single Sign-On',
-  description: 'Hosted white-label authentication, connected apps, and multi-tenant RBAC console.',
+  title: 'IdentityHub — Authentication for Every Application',
+  description:
+    'Build secure authentication, manage organizations, and connect applications with a centralized identity platform.',
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en">
-      <body>
-        <AuthProvider>{children}</AuthProvider>
+      <body className="min-h-screen bg-[#F6F6F6] text-[#18181B] font-sans antialiased">
+        <ToastProvider>
+          <AuthProvider>{children}</AuthProvider>
+        </ToastProvider>
       </body>
     </html>
   );

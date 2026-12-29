@@ -1,26 +1,25 @@
 'use client';
 
-import React from 'react';
+import React, { useState } from 'react';
 import Link from 'next/link';
-import { useAuth } from '@/context/AuthContext';
 import {
   ArrowRight,
   Building2,
-  Database,
-  ExternalLink,
+  Check,
+  Code2,
+  Copy,
   KeyRound,
-  Layers,
+  Laptop,
   Lock,
+  Palette,
   Shield,
   ShieldCheck,
-  Sparkles,
+  Terminal,
 } from 'lucide-react';
+import { AccountDropdown, HostedAuthCard } from '@identityhub/ui';
+import { useAuth } from '@/context/AuthContext';
 
-const DASHBOARD_URL = (process.env.NEXT_PUBLIC_DASHBOARD_URL || 'http://localhost:3002').replace(
-  /\/$/,
-  ''
-);
-const ADMIN_URL = (process.env.NEXT_PUBLIC_ADMIN_URL || 'http://localhost:3000').replace(
+const DASHBOARD_URL = (process.env.NEXT_PUBLIC_DASHBOARD_URL || 'http://localhost:3002/apps').replace(
   /\/$/,
   ''
 );
@@ -29,77 +28,118 @@ const NEON_MAIN_URL = (process.env.NEXT_PUBLIC_NEON_MAIN_URL || 'http://localhos
   ''
 );
 
+const FEATURES = [
+  {
+    title: 'Authentication',
+    description: 'Password, Email OTP, Username identifiers, Authenticator TOTP, and Google OAuth.',
+    icon: KeyRound,
+  },
+  {
+    title: 'Single Sign-On',
+    description: 'Centralized OAuth 2.0 + OIDC Authorization Code Flow with mandatory PKCE S256.',
+    icon: Lock,
+  },
+  {
+    title: 'Organizations',
+    description: 'Isolated B2B workspaces supporting employee invitations and tenant roles.',
+    icon: Building2,
+  },
+  {
+    title: 'Multi-Factor Authentication',
+    description: 'Encrypted TOTP enrollment, replay protection, and 8 hashed recovery codes.',
+    icon: ShieldCheck,
+  },
+  {
+    title: 'Session management',
+    description: 'Independent per-application sessions with isolated logout and global revocation.',
+    icon: Laptop,
+  },
+  {
+    title: 'Role-based access control',
+    description: 'Server-enforced platform roles separated cleanly from department service permissions.',
+    icon: Shield,
+  },
+  {
+    title: 'White-label authentication',
+    description: 'Sanitized per-application colors, logos, subtitles, and method toggles.',
+    icon: Palette,
+  },
+  {
+    title: 'Developer SDK',
+    description: 'Drop-in @identityhub/node and @identityhub/react packages powered by two env vars.',
+    icon: Code2,
+  },
+];
+
 export default function LandingPage() {
-  const { user, isLoading, isAdmin, logout } = useAuth();
+  const { user, isLoading, logout } = useAuth();
+  const [copiedEnv, setCopiedEnv] = useState(false);
+
+  const dashboardHref = DASHBOARD_URL.endsWith('/apps') ? DASHBOARD_URL : `${DASHBOARD_URL}/apps`;
+  const envSample = `IAM_SECRET_KEY=ih_sk_test_<your_service_secret>\nIAM_IDENTITY_URL=http://localhost:5000/oauth/authorize?appname=NEON-MAIN`;
 
   return (
-    <div className="min-h-screen bg-[#F8FAFC] text-slate-900">
-      {/* Header */}
-      <header className="sticky top-0 z-20 bg-white/90 backdrop-blur border-b border-slate-200/80">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
-          <Link href="/" className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-slate-900 text-white flex items-center justify-center shadow-sm">
-              <Shield className="w-4 h-4" />
-            </div>
-            <div>
-              <span className="text-sm font-semibold tracking-tight text-slate-900">
-                EnterpriseIAM
+    <div className="min-h-screen bg-[#F6F6F6] text-[#18181B]">
+      {/* Sticky Minimal Navbar */}
+      <header className="sticky top-0 z-30 bg-[#F6F6F6]/90 backdrop-blur border-b border-[#E4E4E7]">
+        <div className="max-w-6xl mx-auto px-5 sm:px-6 h-16 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-7">
+            <Link href="/" className="flex items-center gap-2.5">
+              <div className="w-7 h-7 rounded-lg bg-[#6C47FF] text-white flex items-center justify-center shadow-2xs">
+                <Shield className="w-4 h-4" />
+              </div>
+              <span className="text-sm font-semibold tracking-tight text-[#18181B]">
+                IdentityHub
               </span>
-              <span className="ml-2 px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-100 text-slate-600 border border-slate-200">
-                Port 3001
-              </span>
-            </div>
-          </Link>
+            </Link>
+
+            <nav className="hidden md:flex items-center gap-6 text-xs font-medium text-[#71717A]">
+              <a href="#product" className="hover:text-[#18181B] transition-colors">
+                Product
+              </a>
+              <a href="#features" className="hover:text-[#18181B] transition-colors">
+                Features
+              </a>
+              <Link href="/docs" className="hover:text-[#18181B] transition-colors">
+                Documentation
+              </Link>
+              <a href="#developers" className="hover:text-[#18181B] transition-colors">
+                Developers
+              </a>
+            </nav>
+          </div>
 
           <div className="flex items-center gap-2.5">
-            <a
-              href={NEON_MAIN_URL}
-              target="_blank"
-              rel="noreferrer"
-              className="hidden md:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700"
-            >
-              <span>NEON-ORG Live Demo (:5173)</span>
-              <ExternalLink className="w-3 h-3 text-slate-400" />
-            </a>
-
             {!isLoading && user ? (
               <>
-                {isAdmin && (
-                  <a
-                    href={ADMIN_URL}
-                    className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 text-xs font-semibold text-amber-800"
-                  >
-                    <span>Admin Console</span>
-                  </a>
-                )}
                 <a
-                  href={DASHBOARD_URL}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold shadow-sm transition"
+                  href={dashboardHref}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#6C47FF] hover:bg-[#5935E8] text-white text-xs font-semibold transition-colors"
                 >
-                  <span>Open Dashboard</span>
+                  <span>Dashboard</span>
                   <ArrowRight className="w-3.5 h-3.5" />
                 </a>
-                <button
-                  type="button"
-                  onClick={logout}
-                  className="px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-600"
-                >
-                  Sign Out
-                </button>
+                <div className="w-44">
+                  <AccountDropdown
+                    user={user}
+                    dashboardUrl={dashboardHref}
+                    onSignOut={logout}
+                  />
+                </div>
               </>
             ) : (
               <>
                 <Link
                   href="/login"
-                  className="px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700"
+                  className="px-3.5 py-2 rounded-lg border border-[#E4E4E7] bg-white hover:bg-[#EFEFEF] text-xs font-medium text-[#18181B] transition-colors"
                 >
-                  Sign In
+                  Sign in
                 </Link>
                 <Link
                   href="/signup"
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold shadow-sm transition"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#6C47FF] hover:bg-[#5935E8] text-white text-xs font-semibold transition-colors"
                 >
-                  <span>Get Started</span>
+                  <span>Get started</span>
                   <ArrowRight className="w-3.5 h-3.5" />
                 </Link>
               </>
@@ -108,184 +148,145 @@ export default function LandingPage() {
         </div>
       </header>
 
-      {/* Hero */}
-      <main className="max-w-6xl mx-auto px-4 sm:px-6 py-16 space-y-16">
-        <section className="text-center max-w-3xl mx-auto space-y-6">
-          <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-cyan-50 border border-cyan-200 text-cyan-800 text-xs font-medium">
-            <Sparkles className="w-3.5 h-3.5" />
-            <span>OAuth 2.0 + OIDC · White-Label B2B SSO · Dual-DB Failover</span>
-          </div>
+      {/* Hero Section */}
+      <section id="product" className="border-b border-[#E4E4E7]">
+        <div className="max-w-6xl mx-auto px-5 sm:px-6 py-14 sm:py-20 grid grid-cols-1 lg:grid-cols-12 gap-10 items-center">
+          <div className="lg:col-span-6 space-y-6">
+            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white border border-[#E4E4E7] text-[11px] font-medium text-[#71717A]">
+              <span className="w-1.5 h-1.5 rounded-full bg-[#16A34A]" />
+              <span>Multi-tenant OIDC · Dual-DB Resilient · TypeScript SDKs</span>
+            </div>
 
-          <h1 className="text-4xl sm:text-5xl font-bold tracking-tight text-slate-900 leading-[1.1]">
-            Central Identity Engine for Multi-Tenant Suites &amp; OAuth Apps
-          </h1>
+            <h1 className="text-4xl sm:text-5xl font-semibold tracking-tight text-[#18181B] leading-[1.1]">
+              Authentication for every application.
+            </h1>
 
-          <p className="text-base text-slate-600 leading-relaxed max-w-2xl mx-auto">
-            Launch white-labeled B2B organization suites with service-scoped auto-SSO, issue
-            self-serve OAuth 2.0 + PKCE credentials for personal apps, and stay resilient with
-            Supabase PostgreSQL + MongoDB live failover.
-          </p>
+            <p className="text-base text-[#71717A] leading-relaxed max-w-xl">
+              Build secure authentication, manage users and connect multiple applications with a
+              single identity platform.
+            </p>
 
-          <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
-            {user ? (
+            <div className="flex flex-wrap items-center gap-3 pt-1">
               <a
-                href={DASHBOARD_URL}
-                className="inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold shadow-sm transition"
+                href={user ? dashboardHref : '/signup'}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#6C47FF] hover:bg-[#5935E8] text-white text-xs font-semibold transition-colors shadow-2xs"
               >
-                <span>Open Developer Dashboard</span>
-                <ArrowRight className="w-4 h-4" />
+                <span>Start building</span>
+                <ArrowRight className="w-3.5 h-3.5" />
               </a>
-            ) : (
               <Link
-                href="/signup"
-                className="inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold shadow-sm transition"
+                href="/docs"
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg border border-[#E4E4E7] bg-white hover:bg-[#EFEFEF] text-xs font-semibold text-[#18181B] transition-colors"
               >
-                <span>Get Started Free</span>
-                <ArrowRight className="w-4 h-4" />
+                <span>Read documentation</span>
               </Link>
-            )}
-
-            <Link
-              href="/sso/login?org=neon-org"
-              className="inline-flex items-center gap-2 px-5 py-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 text-sm font-semibold transition"
-            >
-              <span>Preview NEON-ORG White-Label Login</span>
-            </Link>
-
-            <a
-              href={NEON_MAIN_URL}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-2 px-4 py-3 rounded-xl border border-cyan-200 bg-cyan-50/70 hover:bg-cyan-100/70 text-cyan-900 text-sm font-semibold transition"
-            >
-              <span>Launch NEON-ORG Suite (:5173)</span>
-              <ExternalLink className="w-4 h-4" />
-            </a>
-          </div>
-
-          {user && (
-            <p className="text-xs text-emerald-700 font-medium">
-              Signed in via central SSO as <span className="font-mono">{user.email}</span> (
-              {user.role})
-            </p>
-          )}
-        </section>
-
-        {/* Architecture Pillars */}
-        <section className="grid grid-cols-1 md:grid-cols-3 gap-5">
-          <div className="p-6 rounded-2xl border border-slate-200/80 bg-white shadow-card space-y-3">
-            <div className="w-10 h-10 rounded-xl bg-cyan-50 text-cyan-700 border border-cyan-200 flex items-center justify-center">
-              <Building2 className="w-5 h-5" />
-            </div>
-            <h2 className="text-base font-semibold text-slate-900">
-              1. B2B Organization Suites
-            </h2>
-            <p className="text-xs text-slate-600 leading-relaxed">
-              Create an org like <strong>NEON-ORG</strong>, customize its hosted{' '}
-              <code className="font-mono">/sso/login</code> theme, connect Main (:5173), HRM
-              (:5174), and Finance (:5175), and grant per-employee service checkboxes with zero
-              password re-prompts.
-            </p>
-          </div>
-
-          <div className="p-6 rounded-2xl border border-slate-200/80 bg-white shadow-card space-y-3">
-            <div className="w-10 h-10 rounded-xl bg-slate-900 text-white flex items-center justify-center">
-              <KeyRound className="w-5 h-5" />
-            </div>
-            <h2 className="text-base font-semibold text-slate-900">
-              2. Self-Serve OAuth &amp; Consent
-            </h2>
-            <p className="text-xs text-slate-600 leading-relaxed">
-              Register standalone personal projects in <strong>Dashboard (:3002)</strong> to get
-              Client ID, one-time Client Secret, and <code className="font-mono">.env</code>{' '}
-              quickstart, plus full Consent &amp; Connected Applications revocation.
-            </p>
-          </div>
-
-          <div className="p-6 rounded-2xl border border-slate-200/80 bg-white shadow-card space-y-3">
-            <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200 flex items-center justify-center">
-              <Database className="w-5 h-5" />
-            </div>
-            <h2 className="text-base font-semibold text-slate-900">
-              3. Dual-DB Failover &amp; MFA
-            </h2>
-            <p className="text-xs text-slate-600 leading-relaxed">
-              Password, Email OTP, and RFC 6238 TOTP work consistently across all login paths,
-              backed by PostgreSQL + automatic MongoDB failover and non-blocking audit logs.
-            </p>
-          </div>
-        </section>
-
-        {/* System Port Topology */}
-        <section className="p-6 rounded-2xl border border-slate-200/80 bg-white shadow-card space-y-4">
-          <div className="flex items-center gap-2">
-            <Layers className="w-4 h-4 text-slate-700" />
-            <h3 className="text-sm font-semibold text-slate-900">
-              Live Multi-Port Platform Topology
-            </h3>
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
-            {[
-              {
-                port: 'Port 5000',
-                name: 'Identity Server',
-                desc: 'JSON OAuth 2.0 / OIDC + Dual-DB Engine',
-                href: 'http://localhost:5000/api/health',
-              },
-              {
-                port: 'Port 3001',
-                name: 'Web & Hosted SSO',
-                desc: 'Landing, Login, Signup, /sso/login, /sso/consent',
-                href: '/',
-              },
-              {
-                port: 'Port 3002',
-                name: 'User & Dev Dashboard',
-                desc: 'Create Apps, White-Label Studio, Connected Apps',
-                href: DASHBOARD_URL,
-              },
-              {
-                port: 'Port 3000',
-                name: 'Super-Admin Console',
-                desc: 'Restricted ADMIN registry & Dual-DB health',
-                href: ADMIN_URL,
-              },
-              {
-                port: 'Ports 5173–5175',
-                name: 'NEON-ORG Suite',
-                desc: 'Main (:5173), HRM (:5174), Finance (:5175)',
-                href: NEON_MAIN_URL,
-              },
-            ].map((node) => (
               <a
-                key={node.port}
-                href={node.href}
-                className="p-3.5 rounded-xl border border-slate-200/80 hover:border-slate-300 bg-slate-50/60 transition block space-y-1"
+                href={NEON_MAIN_URL}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg text-xs font-medium text-[#71717A] hover:text-[#18181B]"
               >
-                <span className="font-mono text-[11px] font-semibold text-cyan-700">
-                  {node.port}
-                </span>
-                <p className="font-semibold text-slate-900">{node.name}</p>
-                <p className="text-[11px] text-slate-500">{node.desc}</p>
+                <span>Explore Neon SSO Demo</span>
+                <ArrowRight className="w-3 h-3" />
               </a>
-            ))}
+            </div>
           </div>
-          <div className="pt-1 flex items-center gap-2 text-[11px] text-slate-500">
-            <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
-            <span>
-              Shared <code className="font-mono">identityhub_sso_session</code> HttpOnly cookie
-              proxied via <code className="font-mono">/api/idp/*</code> rewrites — zero duplicate
-              session stores.
-            </span>
-          </div>
-        </section>
-      </main>
 
-      <footer className="border-t border-slate-200/80 py-6 text-center text-xs text-slate-400">
-        <div className="inline-flex items-center gap-1.5">
-          <Lock className="w-3.5 h-3.5" />
-          <span>EnterpriseIAM · Central OIDC Identity Server</span>
+          {/* Realistic Product Preview */}
+          <div className="lg:col-span-6 application-grid-background border border-[#E4E4E7] rounded-2xl p-6 sm:p-8 flex items-center justify-center">
+            <HostedAuthCard
+              isPreview
+              appName="Neon Employee Portal"
+              title="Sign in to Neon"
+              subtitle="Welcome back! Please sign in to continue."
+            />
+          </div>
         </div>
+      </section>
+
+      {/* Feature Grid */}
+      <section id="features" className="max-w-6xl mx-auto px-5 sm:px-6 py-16 space-y-8">
+        <div className="space-y-2 max-w-2xl">
+          <p className="text-xs font-semibold uppercase tracking-wider text-[#6C47FF]">
+            Platform capabilities
+          </p>
+          <h2 className="text-2xl font-semibold tracking-tight text-[#18181B]">
+            Complete identity infrastructure for Consumer &amp; B2B apps
+          </h2>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          {FEATURES.map((feat) => {
+            const Icon = feat.icon;
+            return (
+              <div
+                key={feat.title}
+                className="bg-white border border-[#E4E4E7] rounded-[14px] p-5 space-y-2.5 shadow-2xs"
+              >
+                <div className="w-8 h-8 rounded-lg bg-[#6C47FF]/10 text-[#6C47FF] flex items-center justify-center">
+                  <Icon className="w-4 h-4" />
+                </div>
+                <h3 className="text-sm font-semibold text-[#18181B]">{feat.title}</h3>
+                <p className="text-xs text-[#71717A] leading-relaxed">{feat.description}</p>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Developer Two-Var Section */}
+      <section id="developers" className="border-t border-[#E4E4E7] bg-white">
+        <div className="max-w-6xl mx-auto px-5 sm:px-6 py-16 grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
+          <div className="lg:col-span-5 space-y-3">
+            <p className="text-xs font-semibold uppercase tracking-wider text-[#6C47FF]">
+              Developers
+            </p>
+            <h2 className="text-2xl font-semibold tracking-tight text-[#18181B]">
+              Two environment variables. Full OIDC security.
+            </h2>
+            <p className="text-xs text-[#71717A] leading-relaxed">
+              Each service receives an isolated credential hash and appname identifier resolved
+              against PKCE S256, exact redirect URIs, and tenant service permissions.
+            </p>
+          </div>
+
+          <div className="lg:col-span-7 space-y-3">
+            <div className="rounded-[14px] border border-[#E4E4E7] bg-[#F6F6F6] p-4 space-y-3">
+              <div className="flex items-center justify-between text-xs text-[#71717A]">
+                <span className="flex items-center gap-1.5 font-mono">
+                  <Terminal className="w-3.5 h-3.5" />
+                  <span>.env</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await navigator.clipboard.writeText(envSample);
+                    setCopiedEnv(true);
+                    setTimeout(() => setCopiedEnv(false), 2000);
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white border border-[#E4E4E7] text-[11px] font-medium text-[#18181B]"
+                >
+                  {copiedEnv ? (
+                    <>
+                      <Check className="w-3 h-3 text-[#16A34A]" />
+                      <span>Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3 h-3" />
+                      <span>Copy</span>
+                    </>
+                  )}
+                </button>
+              </div>
+              <pre className="font-mono text-xs text-[#18181B] overflow-x-auto">{envSample}</pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <footer className="border-t border-[#E4E4E7] py-6 text-center text-xs text-[#71717A]">
+        IdentityHub Multi-Tenant IAM Platform · OpenID Connect · OAuth 2.0 + PKCE S256
       </footer>
     </div>
   );

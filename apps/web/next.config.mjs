@@ -6,6 +6,7 @@ const IDENTITY_SERVER_URL =
 
 const nextConfig = {
   reactStrictMode: true,
+  transpilePackages: ['@identityhub/shared-types', '@identityhub/ui'],
   async rewrites() {
     return [
       {
