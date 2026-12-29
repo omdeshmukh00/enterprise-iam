@@ -1,36 +1,14 @@
-import crypto from 'crypto';
 import dotenv from 'dotenv';
 import express, { Request, Response } from 'express';
 import cookieParser from 'cookie-parser';
-import type { OidcClaims } from '@identityhub/shared-types';
-import {
-  EXTERNAL_DEMO_APPS,
-  NEON_SERVICES,
-  type NeonServiceConfig,
-  type NeonSessionPayload,
-  renderPage,
-} from './render.js';
+import { IdentityHub } from '@identityhub/node';
+import { DEMO_APPS, type DemoAppConfig, type DemoSessionPayload, renderPage } from './render.js';
 
 dotenv.config();
 
 const IDP_URL = (process.env.IDENTITY_SERVER_URL || 'http://localhost:5000').replace(/\/$/, '');
 const WEB_URL = (process.env.WEB_URL || 'http://localhost:3001').replace(/\/$/, '');
 const DASHBOARD_URL = (process.env.DASHBOARD_URL || 'http://localhost:3002').replace(/\/$/, '');
-
-function toBase64Url(buf: Buffer): string {
-  return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
-}
-
-function decodeJwtPayload(jwt: string): OidcClaims | null {
-  try {
-    const parts = jwt.split('.');
-    if (parts.length < 2) return null;
-    const json = Buffer.from(parts[1], 'base64url').toString('utf8');
-    return JSON.parse(json) as OidcClaims;
-  } catch {
-    return null;
-  }
-}
 
 function readJsonCookie<T>(req: Request, name: string): T | null {
   const raw = req.cookies?.[name];
@@ -42,52 +20,49 @@ function readJsonCookie<T>(req: Request, name: string): T | null {
   }
 }
 
-function createServiceServer(service: NeonServiceConfig) {
+function buildSdkInstance(service: DemoAppConfig): IdentityHub {
+  const secretKey = (process.env[service.secretEnvKey] || '').trim();
+  const identityUrl = (
+    process.env[service.identityUrlEnvKey] || service.defaultIdentityUrl
+  ).trim();
+  return new IdentityHub({
+    secretKey,
+    identityUrl,
+    clientId: service.clientId,
+    appname: service.appname,
+  });
+}
+
+function createServiceServer(service: DemoAppConfig) {
   const app = express();
   app.use(cookieParser());
   app.use(express.urlencoded({ extended: true }));
 
   const origin = `http://localhost:${service.port}`;
+  const sdk = buildSdkInstance(service);
 
   app.get('/api/auth/login', (req: Request, res: Response) => {
-    const requestedClientId =
-      typeof req.query.client_id === 'string' ? req.query.client_id.trim() : service.clientId;
-    const externalApp = EXTERNAL_DEMO_APPS.find((e) => e.clientId === requestedClientId);
-    const targetClientId = externalApp ? externalApp.clientId : service.clientId;
-    const scope = externalApp ? externalApp.scopes : 'openid profile email';
-    const prompt = typeof req.query.prompt === 'string' ? req.query.prompt.trim() : '';
+    const promptParam =
+      typeof req.query.prompt === 'string' &&
+      (req.query.prompt === 'none' || req.query.prompt === 'login' || req.query.prompt === 'consent')
+        ? req.query.prompt
+        : undefined;
 
-    const codeVerifier = toBase64Url(crypto.randomBytes(32));
-    const codeChallenge = toBase64Url(crypto.createHash('sha256').update(codeVerifier).digest());
-    const state = toBase64Url(crypto.randomBytes(16));
+    const { url, state, nonce, codeVerifier } = sdk.createAuthorizationUrl({
+      redirectUri: `${origin}/api/auth/callback`,
+      scope: service.kind === 'CONSUMER' ? 'openid profile email offline_access' : 'openid profile email',
+      ...(service.kind === 'B2B_SERVICE' ? { org: 'neon' } : {}),
+      ...(promptParam ? { prompt: promptParam } : {}),
+    });
 
-    const authorizeUrl = new URL(`${IDP_URL}/oauth/authorize`);
-    authorizeUrl.searchParams.set('client_id', targetClientId);
-    authorizeUrl.searchParams.set('redirect_uri', `${origin}/api/auth/callback`);
-    authorizeUrl.searchParams.set('response_type', 'code');
-    authorizeUrl.searchParams.set('scope', scope);
-    authorizeUrl.searchParams.set('state', state);
-    authorizeUrl.searchParams.set('code_challenge', codeChallenge);
-    authorizeUrl.searchParams.set('code_challenge_method', 'S256');
-    if (!externalApp) {
-      authorizeUrl.searchParams.set('org', 'neon-org');
-    }
-    if (prompt) {
-      authorizeUrl.searchParams.set('prompt', prompt);
-    }
+    res.cookie(service.pkceCookie, JSON.stringify({ state, nonce, codeVerifier }), {
+      httpOnly: true,
+      sameSite: 'lax',
+      path: '/',
+      maxAge: 600_000,
+    });
 
-    res.cookie(
-      service.pkceCookie,
-      JSON.stringify({ state, codeVerifier, clientId: targetClientId, isExternal: Boolean(externalApp) }),
-      {
-        httpOnly: true,
-        sameSite: 'lax',
-        path: '/',
-        maxAge: 600_000,
-      }
-    );
-
-    return res.redirect(authorizeUrl.toString());
+    return res.redirect(url);
   });
 
   app.get('/api/auth/callback', async (req: Request, res: Response) => {
@@ -100,119 +75,153 @@ function createServiceServer(service: NeonServiceConfig) {
 
     const code = typeof req.query.code === 'string' ? req.query.code : '';
     const state = typeof req.query.state === 'string' ? req.query.state : '';
-    const pkce = readJsonCookie<{
-      state: string;
-      codeVerifier: string;
-      clientId: string;
-      isExternal: boolean;
-    }>(req, service.pkceCookie);
+    const pkce = readJsonCookie<{ state: string; nonce: string; codeVerifier: string }>(
+      req,
+      service.pkceCookie
+    );
+    res.clearCookie(service.pkceCookie, { path: '/' });
 
-    if (!code || !state || !pkce || pkce.state !== state) {
-      return res.redirect('/?error=Invalid+or+expired+PKCE+state');
+    if (!code || !pkce) {
+      return res.redirect('/?error=Invalid+or+expired+OAuth+session+state.');
     }
 
     try {
-      const tokenRes = await fetch(`${IDP_URL}/oauth/token`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({
-          grant_type: 'authorization_code',
-          client_id: pkce.clientId,
-          code,
-          redirect_uri: `${origin}/api/auth/callback`,
-          code_verifier: pkce.codeVerifier,
-        }),
+      const result = await sdk.handleCallback({
+        code,
+        codeVerifier: pkce.codeVerifier,
+        redirectUri: `${origin}/api/auth/callback`,
+        state,
+        expectedState: pkce.state,
+        expectedNonce: pkce.nonce,
       });
 
-      const tokenJson = (await tokenRes.json()) as {
-        access_token?: string;
-        id_token?: string;
-        scope?: string;
-        message?: string;
-        error?: string;
-      };
-
-      if (!tokenRes.ok || !tokenJson.access_token) {
+      if (
+        service.kind === 'B2B_SERVICE' &&
+        !sdk.hasPermission(result.claims, service.serviceKey)
+      ) {
         return res.redirect(
-          `/?error=${encodeURIComponent(tokenJson.message || tokenJson.error || 'Token exchange failed')}`
+          `/?denied=${encodeURIComponent(
+            `You don't have permission to access ${service.title}. Contact your organization administrator to request access.`
+          )}`
         );
       }
 
-      const claims =
-        (tokenJson.id_token ? decodeJwtPayload(tokenJson.id_token) : null) ||
-        ({ sub: 'unknown' } as OidcClaims);
-
-      const sessionData: NeonSessionPayload = {
-        clientId: pkce.clientId,
-        claims,
-        scope: tokenJson.scope || 'openid profile email',
+      const payload: DemoSessionPayload = {
+        clientId: service.clientId,
+        accessToken: result.accessToken,
+        claims: result.claims,
         loggedInAt: new Date().toISOString(),
       };
 
-      const cookieName = pkce.isExternal
-        ? `neon_ext_${pkce.clientId.replace(/[^a-zA-Z0-9_-]/g, '_')}`
-        : service.sessionCookie;
-
-      res.clearCookie(service.pkceCookie, { path: '/' });
-      res.cookie(cookieName, JSON.stringify(sessionData), {
+      res.cookie(service.sessionCookie, JSON.stringify(payload), {
         httpOnly: true,
         sameSite: 'lax',
         path: '/',
-        maxAge: 24 * 60 * 60 * 1000,
+        maxAge: 7 * 24 * 60 * 60 * 1000,
       });
 
-      return res.redirect('/?sso=ok');
+      return res.redirect('/');
     } catch (err) {
       return res.redirect(
-        `/?error=${encodeURIComponent(err instanceof Error ? err.message : 'OAuth callback error')}`
+        `/?error=${encodeURIComponent(err instanceof Error ? err.message : 'Callback verification failed.')}`
       );
     }
   });
 
-  app.post('/api/auth/logout', (_req: Request, res: Response) => {
+  app.post('/api/auth/logout', async (req: Request, res: Response) => {
+    const session = readJsonCookie<DemoSessionPayload>(req, service.sessionCookie);
+    if (session?.claims?.sub) {
+      await sdk.logout({ userId: session.claims.sub }).catch(() => {});
+    }
     res.clearCookie(service.sessionCookie, { path: '/' });
-    res.clearCookie(service.pkceCookie, { path: '/' });
-    return res.redirect('/?signed_out=1');
+    return res.redirect('/?logged_out=1');
   });
 
-  app.get(['/', '/external'], (req: Request, res: Response) => {
-    const error = typeof req.query.error === 'string' ? req.query.error : undefined;
-    const signedOut = req.query.signed_out === '1';
-    const session = readJsonCookie<NeonSessionPayload>(req, service.sessionCookie);
+  app.post('/api/auth/logout-all', async (req: Request, res: Response) => {
+    const session = readJsonCookie<DemoSessionPayload>(req, service.sessionCookie);
+    const cookieHeader = req.headers.cookie || '';
+    if (cookieHeader) {
+      await fetch(`${IDP_URL}/auth/logout-all`, {
+        method: 'POST',
+        headers: {
+          Cookie: cookieHeader,
+          'X-IdentityHub-Client': 'true',
+        },
+      }).catch(() => {});
+    }
+    if (session?.claims?.sub) {
+      await sdk.logout({ userId: session.claims.sub }).catch(() => {});
+    }
+    res.clearCookie(service.sessionCookie, { path: '/' });
+    return res.redirect('/?logged_out=1');
+  });
 
-    // Silent auto-SSO trigger on HRM (:5174) and Finance (:5175) when visiting directly
-    if (service.autoSsoOnVisit && !session && !error && !signedOut) {
+  app.get('/', async (req: Request, res: Response) => {
+    const session = readJsonCookie<DemoSessionPayload>(req, service.sessionCookie);
+    const errorMsg = typeof req.query.error === 'string' ? req.query.error : undefined;
+    const deniedMsg = typeof req.query.denied === 'string' ? req.query.denied : undefined;
+    const loggedOut = req.query.logged_out === '1';
+
+    if (deniedMsg) {
+      return res.status(403).send(
+        renderPage({
+          service,
+          session: null,
+          accessDeniedReason: deniedMsg,
+          dashboardUrl: DASHBOARD_URL,
+          webUrl: WEB_URL,
+        })
+      );
+    }
+
+    // Live server-side permission & session check on every visit (Section 15 revocation enforcement)
+    if (session?.claims?.sub && process.env[service.secretEnvKey]) {
+      const liveCheck = await sdk
+        .verifyLiveAccess({
+          userId: session.claims.sub,
+          accessToken: session.accessToken,
+          ...(service.kind === 'B2B_SERVICE' ? { serviceKey: service.serviceKey } : {}),
+        })
+        .catch(() => null);
+
+      if (liveCheck && !liveCheck.active) {
+        res.clearCookie(service.sessionCookie, { path: '/' });
+        return res.status(403).send(
+          renderPage({
+            service,
+            session: null,
+            accessDeniedReason:
+              liveCheck.error ||
+              `You don't have permission to access ${service.title}. Contact your organization administrator to request access.`,
+            dashboardUrl: DASHBOARD_URL,
+            webUrl: WEB_URL,
+          })
+        );
+      }
+    }
+
+    // Seamless silent SSO on visit for Neon HRM (:5174) and Neon Finance (:5175)
+    if (!session && service.autoSsoOnVisit && !errorMsg && !loggedOut) {
       return res.redirect('/api/auth/login');
     }
 
-    const externalSessions: Record<string, NeonSessionPayload> = {};
-    for (const ext of EXTERNAL_DEMO_APPS) {
-      const s = readJsonCookie<NeonSessionPayload>(
-        req,
-        `neon_ext_${ext.clientId.replace(/[^a-zA-Z0-9_-]/g, '_')}`
-      );
-      if (s) externalSessions[ext.clientId] = s;
-    }
-
-    const html = renderPage({
-      service,
-      session,
-      externalSessions,
-      error,
-      signedOut,
-      dashboardUrl: DASHBOARD_URL,
-      webUrl: WEB_URL,
-      idpPublicUrl: IDP_URL,
-    });
-
-    res.status(200).type('html').send(html);
+    return res.send(
+      renderPage({
+        service,
+        session,
+        errorMsg,
+        dashboardUrl: DASHBOARD_URL,
+        webUrl: WEB_URL,
+        loggedOut,
+      })
+    );
   });
 
   app.listen(service.port, () => {
-    console.log(`[NEON-ORG] ${service.title} listening on http://localhost:${service.port}`);
+    console.log(`[neon-demo] ${service.title} (${service.appname}) listening on http://localhost:${service.port}`);
   });
 }
 
-for (const svc of NEON_SERVICES) {
+for (const svc of DEMO_APPS) {
   createServiceServer(svc);
 }
