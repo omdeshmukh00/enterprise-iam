@@ -13,13 +13,15 @@
     "build": "pnpm --recursive run build",
     "lint": "pnpm --recursive run lint",
     "test": "pnpm --recursive run test",
-    "typecheck": "pnpm --recursive run typecheck",
+    "typecheck": "pnpm --filter @identityhub/node build && pnpm --filter @identityhub/react build && pnpm --recursive run typecheck",
     "db:generate": "pnpm --filter identity-server db:generate",
     "db:push": "pnpm --filter identity-server db:push",
+    "db:migrate": "tsx scripts/apply-schema.ts",
     "seed:admin": "tsx scripts/seed-database.ts",
     "seed": "tsx scripts/seed-database.ts"
   },
   "devDependencies": {
+    "playwright": "^1.66.1",
     "tsx": "^4.10.5",
     "typescript": "^5.4.5"
   },
