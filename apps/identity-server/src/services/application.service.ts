@@ -621,14 +621,37 @@ export class ApplicationService {
     userAgent?: string
   ) {
     const app = await this.assertManageApplication(user, appId);
+    const now = new Date();
     const updated = await ResilientStore.applications.upsert({
       ...app,
       name: patch.name !== undefined ? patch.name.trim() : app.name,
       logoUrl: patch.logoUrl !== undefined ? patch.logoUrl : app.logoUrl,
       isActive: patch.isActive !== undefined ? patch.isActive : app.isActive,
       version: (app.version ?? 1) + 1,
-      updatedAt: new Date(),
+      updatedAt: now,
     });
+
+    if (patch.logoUrl !== undefined) {
+      const existingBranding = await ResilientStore.brandings.findByApplicationId(app.id);
+      if (existingBranding) {
+        await ResilientStore.brandings.upsert({
+          ...existingBranding,
+          logoUrl: patch.logoUrl,
+          version: (existingBranding.version ?? 1) + 1,
+          updatedAt: now,
+        });
+      }
+      const currentSummary = await this.buildSummary(updated);
+      if (currentSummary.organizationId) {
+        await OrganizationService.updateOrganization(
+          currentSummary.organizationId,
+          user.id,
+          { logoUrl: patch.logoUrl },
+          ipAddress,
+          userAgent
+        );
+      }
+    }
 
     await AuditService.logEvent({
       actorUserId: user.id,
@@ -700,6 +723,7 @@ export class ApplicationService {
 
     // Propagate mfaRequired to B2B org if linked
     const summary = await this.buildSummary(app);
+
     if (summary.organizationId) {
       await OrganizationService.updateOrganization(
         summary.organizationId,
@@ -770,6 +794,15 @@ export class ApplicationService {
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     });
+
+    if (data.logoUrl !== undefined) {
+      await ResilientStore.applications.upsert({
+        ...app,
+        logoUrl: data.logoUrl,
+        version: (app.version ?? 1) + 1,
+        updatedAt: now,
+      });
+    }
 
     if (summary.organizationId) {
       await OrganizationService.updateOrganization(

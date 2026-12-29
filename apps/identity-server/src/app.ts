@@ -72,9 +72,9 @@ app.use(
 // Cookie parsing
 app.use(cookieParser());
 
-// Body parsing with size limiting
-app.use(express.json({ limit: '1mb' }));
-app.use(express.urlencoded({ extended: true, limit: '1mb' }));
+// Body parsing with size limiting (permits base64 raster brand logo uploads)
+app.use(express.json({ limit: '4mb' }));
+app.use(express.urlencoded({ extended: true, limit: '4mb' }));
 
 // Request logging middleware
 app.use((req: Request, res: Response, next: NextFunction) => {

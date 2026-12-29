@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { Loader2, Settings, Trash2 } from 'lucide-react';
+import { Loader2, Settings, Trash2, Upload, X } from 'lucide-react';
 import { ConfirmDialog, ToggleSwitch, useToast } from '@identityhub/ui';
 import { useApplication } from '@/context/ApplicationContext';
 import { dashboardApi } from '@/lib/api';
@@ -13,6 +13,7 @@ export default function ApplicationSettingsPage() {
   const { notify } = useToast();
 
   const [name, setName] = useState('');
+  const [logoUrl, setLogoUrl] = useState<string | null>(null);
   const [isActive, setIsActive] = useState(true);
   const [saving, setSaving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -21,11 +22,32 @@ export default function ApplicationSettingsPage() {
   useEffect(() => {
     if (application) {
       setName(application.name);
+      setLogoUrl(application.logoUrl ?? null);
       setIsActive(application.isActive);
     }
   }, [application]);
 
   if (!application) return null;
+
+  const handleLogoFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.type.includes('svg')) {
+      notify('SVG uploads are disallowed for branding safety; use PNG, JPEG, or WebP.', 'error');
+      return;
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      notify('Please choose an image smaller than 2 MB.', 'error');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setLogoUrl(reader.result);
+      }
+    };
+    reader.readAsDataURL(file);
+  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -33,6 +55,7 @@ export default function ApplicationSettingsPage() {
     try {
       await dashboardApi.applications.update(applicationId, {
         name: name.trim(),
+        logoUrl: logoUrl && logoUrl.trim() ? logoUrl.trim() : null,
         isActive,
       });
       notify('Application settings saved.', 'success');
@@ -73,6 +96,58 @@ export default function ApplicationSettingsPage() {
         <div className="flex items-center gap-2 text-sm font-semibold text-[#18181B]">
           <Settings className="w-4 h-4 text-[#6C47FF]" />
           <span>General settings</span>
+        </div>
+
+        <div className="space-y-2 pb-1 border-b border-[#E4E4E7]">
+          <label className="block text-xs font-medium text-[#18181B]">Application logo</label>
+          <div className="flex flex-wrap items-center gap-4 pb-3">
+            {logoUrl ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src={logoUrl}
+                alt={name || application.name}
+                className="w-12 h-12 rounded-xl object-cover border border-[#E4E4E7] shrink-0"
+              />
+            ) : (
+              <div className="w-12 h-12 rounded-xl bg-[#6C47FF] text-white text-base font-semibold flex items-center justify-center shrink-0">
+                {((name || application.name)?.[0] || 'A').toUpperCase()}
+              </div>
+            )}
+            <div className="space-y-1.5 min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#E4E4E7] bg-white hover:bg-[#EFEFEF] text-xs font-medium text-[#18181B] cursor-pointer">
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>Upload logo</span>
+                  <input
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    onChange={handleLogoFile}
+                    className="hidden"
+                  />
+                </label>
+                {logoUrl && (
+                  <button
+                    type="button"
+                    onClick={() => setLogoUrl(null)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E4E4E7] text-xs text-[#71717A] hover:text-[#DC2626] hover:bg-red-50"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>Reset to default</span>
+                  </button>
+                )}
+              </div>
+              <input
+                type="url"
+                value={logoUrl && !logoUrl.startsWith('data:') ? logoUrl : ''}
+                onChange={(e) => setLogoUrl(e.target.value || null)}
+                placeholder="Or paste https://... image URL (PNG, JPEG, WebP up to 2 MB)"
+                className="w-full px-3 py-1.5 rounded-lg border border-[#E4E4E7] text-xs"
+              />
+              <p className="text-[11px] text-[#71717A]">
+                Shown in the app switcher avatar and hosted login cards (login cards keep the IdentityHub mark when unset).
+              </p>
+            </div>
+          </div>
         </div>
 
         <div className="space-y-1.5">

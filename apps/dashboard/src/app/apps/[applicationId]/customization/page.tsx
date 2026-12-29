@@ -153,6 +153,15 @@ export default function ApplicationCustomizationPage() {
                   className="hidden"
                 />
               </label>
+              {logoUrl && (
+                <button
+                  type="button"
+                  onClick={() => setLogoUrl('')}
+                  className="px-2.5 py-2 rounded-lg border border-[#E4E4E7] bg-white hover:bg-red-50 text-xs text-[#71717A] hover:text-[#DC2626]"
+                >
+                  Clear
+                </button>
+              )}
             </div>
           </div>
 
