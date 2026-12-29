@@ -4,6 +4,8 @@ export type { ToggleSwitchProps } from './components/ToggleSwitch';
 export { IdentityHubMark, IdentityHubWordmark } from './components/IdentityHubLogo';
 export type { IdentityHubBrandProps } from './components/IdentityHubLogo';
 
+export { GoogleLogoIcon } from './components/GoogleIcon';
+
 export { Skeleton, AppCardSkeleton } from './components/Skeleton';
 
 export { ConfirmDialog } from './components/ConfirmDialog';

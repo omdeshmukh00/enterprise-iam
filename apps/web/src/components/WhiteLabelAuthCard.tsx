@@ -52,17 +52,12 @@ export function WhiteLabelAuthCard() {
   const returnTo = searchParams.get('return_to');
 
   const [branding, setBranding] = useState<OrgBranding>(DEFAULT_BRANDING);
-  const [loadingBranding, setLoadingBranding] = useState(
-    Boolean(clientId || appname || orgSlug || appId)
-  );
+  const [loadingBranding, setLoadingBranding] = useState(true);
+
+  const initialError = searchParams.get('error');
+  const initialMfaToken = searchParams.get('mfa_token');
 
   useEffect(() => {
-    if (!clientId && !appname && !orgSlug && !appId) {
-      setBranding(DEFAULT_BRANDING);
-      setLoadingBranding(false);
-      return;
-    }
-
     let cancelled = false;
     setLoadingBranding(true);
 
@@ -144,6 +139,8 @@ export function WhiteLabelAuthCard() {
         forgotPasswordHref="/forgot-password"
         clientId={clientId || undefined}
         appname={appname || undefined}
+        initialError={initialError}
+        initialMfaToken={initialMfaToken}
         callbacks={{
           onPasswordLogin: async (payload) => {
             const res = await api.auth.login({
@@ -194,6 +191,10 @@ export function WhiteLabelAuthCard() {
             if (returnTo && isSafeReturnTo(returnTo)) q.set('return_to', returnTo);
             if (clientId) q.set('client_id', clientId);
             if (appname) q.set('appname', appname);
+            if (orgSlug) q.set('org', orgSlug);
+            if (typeof window !== 'undefined' && window.location.pathname === '/sso/login') {
+              q.set('login_path', '/sso/login');
+            }
             window.location.href = `/api/idp/auth/google${q.toString() ? `?${q.toString()}` : ''}`;
           },
           onSuccess: finishSignIn,

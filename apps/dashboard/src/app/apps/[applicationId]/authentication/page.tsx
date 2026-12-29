@@ -3,7 +3,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { AlertCircle, KeyRound, Loader2, Mail, Smartphone, User } from 'lucide-react';
 import type { AuthenticationConfiguration } from '@identityhub/shared-types';
-import { HostedAuthCard, ToggleSwitch, useToast } from '@identityhub/ui';
+import { GoogleLogoIcon, HostedAuthCard, ToggleSwitch, useToast } from '@identityhub/ui';
 import { useApplication } from '@/context/ApplicationContext';
 import { dashboardApi } from '@/lib/api';
 
@@ -161,7 +161,7 @@ export default function ApplicationAuthenticationPage() {
                 <ToggleSwitch
                   label="Continue with Google"
                   checked={config.methods.google}
-                  icon={<span className="text-xs font-bold text-[#4285F4]">G</span>}
+                  icon={<GoogleLogoIcon />}
                   onChange={(val) =>
                     setConfig((c) => (c ? { ...c, methods: { ...c.methods, google: val } } : c))
                   }

@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import type { ApplicationType, AuthenticationConfiguration } from '@identityhub/shared-types';
 import {
+  GoogleLogoIcon,
   HostedAuthCard,
   OrganizationSetupPreviewCard,
   ToggleSwitch,
@@ -437,7 +438,7 @@ export default function NewApplicationOnboardingPage() {
                           <ToggleSwitch
                             label="Continue with Google"
                             checked={authConfig.methods.google}
-                            icon={<span className="text-xs font-bold text-[#4285F4]">G</span>}
+                            icon={<GoogleLogoIcon />}
                             onChange={(val) =>
                               setAuthConfig((c) => ({
                                 ...c,
