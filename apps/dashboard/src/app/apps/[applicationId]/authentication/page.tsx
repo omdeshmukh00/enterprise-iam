@@ -1,7 +1,8 @@
 'use client';
 
 import React, { useEffect, useMemo, useState } from 'react';
-import { AlertCircle, KeyRound, Loader2, Mail, Smartphone, User } from 'lucide-react';
+import Link from 'next/link';
+import { AlertCircle, ArrowUpRight, KeyRound, Loader2, Mail, Smartphone, User } from 'lucide-react';
 import type { AuthenticationConfiguration } from '@identityhub/shared-types';
 import { GoogleLogoIcon, HostedAuthCard, ToggleSwitch, useToast } from '@identityhub/ui';
 import { useApplication } from '@/context/ApplicationContext';
@@ -157,7 +158,7 @@ export default function ApplicationAuthenticationPage() {
                   }
                 />
               </div>
-              <div className="px-4 py-3">
+              <div className="px-4 py-3 space-y-2">
                 <ToggleSwitch
                   label="Continue with Google"
                   checked={config.methods.google}
@@ -166,6 +167,22 @@ export default function ApplicationAuthenticationPage() {
                     setConfig((c) => (c ? { ...c, methods: { ...c.methods, google: val } } : c))
                   }
                 />
+                {config.methods.google && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pl-6 pt-1 text-[11px]">
+                    <span className="text-[#71717A]">
+                      {application.ssoConnections?.find((s) => s.provider === 'google')?.useCustomCredentials
+                        ? 'Using custom Google Cloud Console credentials'
+                        : 'Using shared IdentityHub credentials'}
+                    </span>
+                    <Link
+                      href={`/apps/${applicationId}/sso-connections/google`}
+                      className="inline-flex items-center gap-1 font-medium text-[#6C47FF] hover:underline"
+                    >
+                      <span>Configure SSO connection &amp; custom credentials</span>
+                      <ArrowUpRight className="w-3 h-3" />
+                    </Link>
+                  </div>
+                )}
               </div>
             </div>
           </div>

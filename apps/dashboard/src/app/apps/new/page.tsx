@@ -26,6 +26,7 @@ import {
 } from '@identityhub/ui';
 import { useAuth } from '@/context/AuthContext';
 import { dashboardApi } from '@/lib/api';
+import { setOneTimeCreatedSecret } from '@/lib/ephemeralSecretStore';
 
 const WEB_URL = (process.env.NEXT_PUBLIC_WEB_URL || 'http://localhost:3001').replace(/\/$/, '');
 
@@ -158,19 +159,12 @@ export default function NewApplicationOnboardingPage() {
           : {}),
       });
 
-      // Flash one-time raw secret strictly in ephemeral sessionStorage for immediate Overview setup card
-      if (typeof window !== 'undefined' && res.iamSecretKey) {
-        try {
-          window.sessionStorage.setItem(
-            `ih_flash_secret_${res.application.id}`,
-            JSON.stringify({
-              iamSecretKey: res.iamSecretKey,
-              iamIdentityUrl: res.iamIdentityUrl,
-            })
-          );
-        } catch {
-          // Non-fatal
-        }
+      // Store one-time raw secret strictly in ephemeral memory for immediate Overview setup card
+      if (res.iamSecretKey) {
+        setOneTimeCreatedSecret(res.application.id, {
+          iamSecretKey: res.iamSecretKey,
+          iamIdentityUrl: res.iamIdentityUrl,
+        });
       }
 
       notify(`Created ${res.application.name}.`, 'success');

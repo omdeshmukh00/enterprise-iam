@@ -10,11 +10,13 @@ import {
   ChevronDown,
   Code2,
   ExternalLink,
+  Globe,
   KeyRound,
   Laptop,
   Layers,
   LayoutDashboard,
   Link2,
+  Lock,
   Menu,
   Palette,
   PanelLeftClose,
@@ -26,7 +28,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { AccountDropdown, IdentityHubWordmark, Skeleton } from '@identityhub/ui';
+import { AccountDropdown, IdentityHubWordmark, Skeleton, toSafeImageSrc } from '@identityhub/ui';
 import { useAuth } from '@/context/AuthContext';
 import { useApplication } from '@/context/ApplicationContext';
 import { dashboardApi, type ApplicationSummary } from '@/lib/api';
@@ -52,6 +54,8 @@ const APP_NAV_ENTRIES: NavEntry[] = [
   { segment: 'sessions', label: 'Active sessions', icon: Laptop, group: 'Monitoring' },
 
   { segment: 'authentication', label: 'Authentication', icon: Sliders, group: 'Configure' },
+  { segment: 'sso-connections', label: 'SSO connections', icon: Globe, group: 'Configure' },
+  { segment: 'access-mode', label: 'Access mode', icon: Lock, group: 'Configure' },
   { segment: 'developer', label: 'Developer', icon: Code2, group: 'Configure' },
   { segment: 'credentials', label: 'API credentials', icon: KeyRound, group: 'Configure' },
   { segment: 'customization', label: 'Customization', icon: Palette, group: 'Configure' },
@@ -166,11 +170,11 @@ export function AppWorkspaceShell({ children }: { children: React.ReactNode }) {
             className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl border border-[#E4E4E7] bg-white hover:bg-[#EFEFEF]/60 transition-colors duration-150"
           >
             <div className="flex items-center gap-2.5 min-w-0">
-              {application?.logoUrl ? (
+              {toSafeImageSrc(application?.logoUrl) ? (
                 // eslint-disable-next-line @next/next/no-img-element
                 <img
-                  src={application.logoUrl}
-                  alt={application.name}
+                  src={toSafeImageSrc(application?.logoUrl)!}
+                  alt={application?.name || 'Application'}
                   className="w-6 h-6 rounded-md object-cover border border-[#E4E4E7] shrink-0"
                 />
               ) : (
@@ -205,10 +209,10 @@ export function AppWorkspaceShell({ children }: { children: React.ReactNode }) {
                   }`}
                 >
                   <span className="flex items-center gap-2 min-w-0">
-                    {appItem.logoUrl ? (
+                    {toSafeImageSrc(appItem.logoUrl) ? (
                       // eslint-disable-next-line @next/next/no-img-element
                       <img
-                        src={appItem.logoUrl}
+                        src={toSafeImageSrc(appItem.logoUrl)!}
                         alt={appItem.name}
                         className="w-5 h-5 rounded object-cover border border-[#E4E4E7] shrink-0"
                       />

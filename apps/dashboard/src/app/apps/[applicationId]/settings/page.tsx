@@ -3,7 +3,7 @@
 import React, { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { Loader2, Settings, Trash2, Upload, X } from 'lucide-react';
-import { ConfirmDialog, ToggleSwitch, useToast } from '@identityhub/ui';
+import { ConfirmDialog, toSafeImageSrc, ToggleSwitch, useToast } from '@identityhub/ui';
 import { useApplication } from '@/context/ApplicationContext';
 import { dashboardApi } from '@/lib/api';
 
@@ -80,6 +80,8 @@ export default function ApplicationSettingsPage() {
     }
   };
 
+  const safePreviewLogo = toSafeImageSrc(logoUrl);
+
   return (
     <div className="space-y-6 max-w-2xl">
       <div>
@@ -101,10 +103,10 @@ export default function ApplicationSettingsPage() {
         <div className="space-y-2 pb-1 border-b border-[#E4E4E7]">
           <label className="block text-xs font-medium text-[#18181B]">Application logo</label>
           <div className="flex flex-wrap items-center gap-4 pb-3">
-            {logoUrl ? (
+            {safePreviewLogo ? (
               // eslint-disable-next-line @next/next/no-img-element
               <img
-                src={logoUrl}
+                src={safePreviewLogo}
                 alt={name || application.name}
                 className="w-12 h-12 rounded-xl object-cover border border-[#E4E4E7] shrink-0"
               />

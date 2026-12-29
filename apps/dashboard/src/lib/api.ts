@@ -88,6 +88,30 @@ export interface OrganizationSummary {
 }
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+let cachedCsrfToken: string | null = null;
+let csrfPromise: Promise<string | null> | null = null;
+
+async function getCsrfToken(forceRefresh = false): Promise<string | null> {
+  if (cachedCsrfToken && !forceRefresh) return cachedCsrfToken;
+  if (!forceRefresh && csrfPromise) return csrfPromise;
+  csrfPromise = fetch('/api/idp/api/public/csrf-token', {
+    method: 'GET',
+    credentials: 'include',
+    cache: 'no-store',
+  })
+    .then(async (res) => {
+      if (!res.ok) return null;
+      const body = await res.json().catch(() => null);
+      const token = (body?.data?.csrfToken as string) || null;
+      cachedCsrfToken = token;
+      return token;
+    })
+    .catch(() => null)
+    .finally(() => {
+      csrfPromise = null;
+    });
+  return csrfPromise;
+}
 
 export class ApiError extends Error {
   public readonly status: number;
@@ -100,7 +124,7 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
+async function request<T>(endpoint: string, options: RequestInit = {}, retriedCsrf = false): Promise<T> {
   const method = (options.method || 'GET').toUpperCase();
   const headers = new Headers(options.headers || {});
   headers.set('Accept', 'application/json');
@@ -109,6 +133,10 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
   }
   if (MUTATING_METHODS.has(method)) {
     headers.set('X-IdentityHub-Client', 'true');
+    if (!headers.has('X-CSRF-Token')) {
+      const csrf = await getCsrfToken(false);
+      if (csrf) headers.set('X-CSRF-Token', csrf);
+    }
   }
 
   const res = await fetch(`/api/idp${endpoint}`, {
@@ -120,6 +148,13 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
   });
 
   const payload = await res.json().catch(() => null);
+  if (res.status === 403 && payload?.error?.code === 'CSRF_INVALID_TOKEN' && !retriedCsrf) {
+    const fresh = await getCsrfToken(true);
+    if (fresh) {
+      headers.set('X-CSRF-Token', fresh);
+      return request<T>(endpoint, { ...options, headers }, true);
+    }
+  }
   if (!payload || !res.ok || payload.success === false) {
     throw new ApiError(
       payload?.error?.message || payload?.message || `HTTP ${res.status}`,
@@ -383,10 +418,62 @@ export const dashboardApi = {
         `/api/applications/${encodeURIComponent(applicationId)}/users/${encodeURIComponent(userId)}`,
         { method: 'DELETE' }
       ),
-    revokeAppSession: (applicationId: string, sessionId: string) =>
+  revokeAppSession: (applicationId: string, sessionId: string) =>
       request<{ message: string }>(
         `/api/applications/${encodeURIComponent(applicationId)}/sessions/${encodeURIComponent(sessionId)}`,
         { method: 'DELETE' }
+      ),
+    getAccessMode: (applicationId: string) =>
+      request<{
+        accessPolicy: import('@identityhub/shared-types').AccessModeConfig;
+        waitlistEntries: import('@identityhub/shared-types').WaitlistEntryItem[];
+      }>(`/api/applications/${encodeURIComponent(applicationId)}/access-mode`),
+    updateAccessMode: (
+      applicationId: string,
+      payload: import('@identityhub/shared-types').AccessModeConfig
+    ) =>
+      request<{ accessPolicy: import('@identityhub/shared-types').AccessModeConfig }>(
+        `/api/applications/${encodeURIComponent(applicationId)}/access-mode`,
+        {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        }
+      ),
+    approveWaitlistEntry: (applicationId: string, entryId: string) =>
+      request<{ entry: import('@identityhub/shared-types').WaitlistEntryItem }>(
+        `/api/applications/${encodeURIComponent(applicationId)}/waitlist/${encodeURIComponent(entryId)}/approve`,
+        { method: 'POST' }
+      ),
+    deleteWaitlistEntry: (applicationId: string, entryId: string) =>
+      request<{ deleted: boolean }>(
+        `/api/applications/${encodeURIComponent(applicationId)}/waitlist/${encodeURIComponent(entryId)}`,
+        { method: 'DELETE' }
+      ),
+    getSsoConnections: (applicationId: string) =>
+      request<{
+        ssoConnections: import('@identityhub/shared-types').SsoConnectionItem[];
+        authorizedRedirectUri: string;
+      }>(`/api/applications/${encodeURIComponent(applicationId)}/sso-connections`),
+    updateGoogleSso: (
+      applicationId: string,
+      payload: {
+        enabled: boolean;
+        useCustomCredentials: boolean;
+        customClientId?: string | null;
+        customClientSecret?: string | null;
+        customAppName?: string | null;
+        allowedDomains?: string[];
+        scopes?: string[];
+        alwaysSelectAccount?: boolean;
+        linkEmailToExisting?: boolean;
+      }
+    ) =>
+      request<{ connection: import('@identityhub/shared-types').SsoConnectionItem }>(
+        `/api/applications/${encodeURIComponent(applicationId)}/sso-connections/google`,
+        {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        }
       ),
   },
 

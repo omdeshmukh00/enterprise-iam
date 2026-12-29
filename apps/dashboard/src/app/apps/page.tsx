@@ -14,7 +14,7 @@ import {
   Sliders,
   Trash2,
 } from 'lucide-react';
-import { AppCardSkeleton, ConfirmDialog, useToast } from '@identityhub/ui';
+import { AppCardSkeleton, ConfirmDialog, toSafeImageSrc, useToast } from '@identityhub/ui';
 import { DeveloperShell } from '@/components/DeveloperShell';
 import { dashboardApi, type ApplicationSummary } from '@/lib/api';
 
@@ -162,10 +162,10 @@ export default function ApplicationsGridPage() {
                 {/* Top row: Icon + Hostname + Menu */}
                 <div className="flex items-start justify-between gap-2 pt-1">
                   <div className="flex items-center gap-2.5 min-w-0">
-                    {app.logoUrl ? (
+                    {toSafeImageSrc(app.logoUrl) ? (
                       // eslint-disable-next-line @next/next/no-img-element
                       <img
-                        src={app.logoUrl}
+                        src={toSafeImageSrc(app.logoUrl)!}
                         alt={app.name}
                         className="w-8 h-8 rounded-full object-cover border border-[#E4E4E7] shrink-0"
                       />

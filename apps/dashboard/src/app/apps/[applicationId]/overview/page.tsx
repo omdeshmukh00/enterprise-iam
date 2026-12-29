@@ -16,6 +16,10 @@ import {
 } from 'lucide-react';
 import { useToast } from '@identityhub/ui';
 import { useApplication } from '@/context/ApplicationContext';
+import {
+  clearOneTimeCreatedSecret,
+  getOneTimeCreatedSecret,
+} from '@/lib/ephemeralSecretStore';
 
 type FrameworkId = 'nextjs' | 'react' | 'nodejs' | 'javascript' | 'express';
 
@@ -46,23 +50,15 @@ export default function ApplicationOverviewPage() {
 
   useEffect(() => {
     if (!application) return;
-    try {
-      const raw = window.sessionStorage.getItem(`ih_flash_secret_${application.id}`);
-      if (raw) {
-        setFlashSecret(JSON.parse(raw));
-      }
-    } catch {
-      // Ignore storage failures
+    const oneTime = getOneTimeCreatedSecret(application.id);
+    if (oneTime) {
+      setFlashSecret(oneTime);
     }
   }, [application]);
 
   const dismissFlash = () => {
     if (!application) return;
-    try {
-      window.sessionStorage.removeItem(`ih_flash_secret_${application.id}`);
-    } catch {
-      // Ignore
-    }
+    clearOneTimeCreatedSecret(application.id);
     setFlashSecret(null);
   };
 
