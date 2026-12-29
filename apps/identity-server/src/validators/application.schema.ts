@@ -180,3 +180,52 @@ export const updateEmployeePermissionsSchema = z.object({
   department: z.string().trim().max(60).optional().nullable(),
   allowedServices: z.array(z.string().trim().toLowerCase()),
 });
+
+export const updateAccessModeSchema = z.object({
+  accessMode: z.enum(['OPEN', 'INVITE_ONLY', 'WAITLIST']),
+  allowlistEnabled: z.boolean(),
+  allowlistIdentifiers: z
+    .array(
+      z
+        .string()
+        .trim()
+        .toLowerCase()
+        .min(2, 'Identifier must be at least 2 characters')
+        .max(160)
+    )
+    .max(200, 'Maximum of 200 allowlist entries')
+    .optional()
+    .default([]),
+});
+
+export const updateGoogleSsoSchema = z
+  .object({
+    enabled: z.boolean(),
+    useCustomCredentials: z.boolean(),
+    customClientId: z.string().trim().max(300).optional().nullable(),
+    customClientSecret: z.string().trim().max(500).optional().nullable(),
+    customAppName: z.string().trim().max(100).optional().nullable(),
+    allowedDomains: z
+      .array(
+        z
+          .string()
+          .trim()
+          .toLowerCase()
+          .regex(/^[a-z0-9.-]+\.[a-z]{2,}$/, 'Invalid email domain (e.g. acme.com)')
+      )
+      .max(10, 'You can add up to 10 allowed domains')
+      .optional()
+      .default([]),
+    scopes: z.array(z.string().trim().min(1).max(200)).min(1).max(20).optional(),
+    alwaysSelectAccount: z.boolean().optional().default(false),
+    linkEmailToExisting: z.boolean().optional().default(true),
+  })
+  .superRefine((val, ctx) => {
+    if (val.enabled && val.useCustomCredentials && !val.customClientId?.trim()) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Google Client ID is required when using custom credentials.',
+        path: ['customClientId'],
+      });
+    }
+  });

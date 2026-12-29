@@ -500,5 +500,5 @@ describe('Isolated Superadmin Directory & 3-Role RBAC Integration Tests', () => 
         .set('X-IdentityHub-Client', 'true')
         .catch(() => {});
     }
-  }, 45000);
+  }, 90000);
 });

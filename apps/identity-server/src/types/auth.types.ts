@@ -15,6 +15,9 @@ export interface RegisterDTO {
   confirmPassword: string;
   setupTotp?: boolean;
   inviteToken?: string;
+  clientId?: string;
+  appname?: string;
+  appId?: string;
 }
 
 export interface LoginDTO {
@@ -43,12 +46,16 @@ export interface VerifyEmailDTO {
 export interface SendOtpDTO {
   email: string;
   clientId?: string;
+  appname?: string;
+  appId?: string;
 }
 
 export interface VerifyOtpDTO {
   email: string;
   code: string;
   clientId?: string;
+  appname?: string;
+  appId?: string;
 }
 
 export interface AuthenticatedUserContext {

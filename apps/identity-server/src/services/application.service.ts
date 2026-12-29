@@ -5,6 +5,7 @@ import {
   ApplicationBranding,
   ApplicationCredential,
   ApplicationEnvironment,
+  ApplicationSsoConnection,
   OAuthClient,
   Service,
   TenantRole,
@@ -16,6 +17,8 @@ import { OrganizationService } from './organization.service.js';
 import { AuditService } from './audit.service.js';
 import { SessionService } from './session.service.js';
 import { EmailService } from './email.service.js';
+import { DEFAULT_GOOGLE_SCOPES, normalizeDomain } from './accessPolicy.service.js';
+import { encryptSecret } from '../crypto/encryption.js';
 import { env } from '../config/env.js';
 import { generateSecureToken, hashToken } from '../utils/tokens.js';
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from '../utils/errors.js';
@@ -24,8 +27,9 @@ function slugify(input: string, fallback = 'app'): string {
   const s = input
     .toLowerCase()
     .trim()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '');
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean)
+    .join('-');
   return s || `${fallback}-${Date.now()}`;
 }
 
@@ -60,6 +64,80 @@ function toAuthConfigDto(cfg: ApplicationAuthenticationConfig | null) {
     },
     mfa: { enabled: cfg.mfaEnabled, required: cfg.mfaRequired },
   };
+}
+
+function toAccessPolicyDto(cfg: ApplicationAuthenticationConfig | null) {
+  return {
+    accessMode: ((cfg?.accessMode || 'OPEN').toUpperCase() as 'OPEN' | 'INVITE_ONLY' | 'WAITLIST'),
+    allowlistEnabled: Boolean(cfg?.allowlistEnabled),
+    allowlistIdentifiers: cfg?.allowlistIdentifiers ?? [],
+  };
+}
+
+function serializeSsoConnection(conn: ApplicationSsoConnection) {
+  return {
+    id: conn.id,
+    applicationId: conn.applicationId,
+    provider: conn.provider,
+    type: conn.type,
+    enabled: conn.enabled,
+    useCustomCredentials: conn.useCustomCredentials,
+    customClientId: conn.customClientId,
+    hasCustomClientSecret: Boolean(conn.customClientSecretEncrypted),
+    customClientSecretMask: conn.customClientSecretMask,
+    customAppName: conn.customAppName ?? null,
+    allowedDomains: conn.allowedDomains ?? [],
+    scopes: conn.scopes && conn.scopes.length > 0 ? conn.scopes : DEFAULT_GOOGLE_SCOPES,
+    alwaysSelectAccount: Boolean(conn.alwaysSelectAccount),
+    linkEmailToExisting: Boolean(conn.linkEmailToExisting),
+    authorizedRedirectUri: env.GOOGLE_REDIRECT_URI || 'http://localhost:5000/auth/google/callback',
+    updatedAt: conn.updatedAt,
+  };
+}
+
+function maskOAuthSecret(secret: string): string {
+  const trimmed = secret.trim();
+  if (trimmed.length <= 8) return '••••' + trimmed.slice(-2);
+  return `${trimmed.slice(0, 7)}••••${trimmed.slice(-4)}`;
+}
+
+async function ensureGoogleSsoConnection(
+  applicationId: string,
+  enabled: boolean
+): Promise<ApplicationSsoConnection> {
+  const existing = await ResilientStore.ssoConnections.findByApplicationAndProvider(
+    applicationId,
+    'google'
+  );
+  const now = new Date();
+  if (existing) {
+    if (existing.enabled === enabled) return existing;
+    return ResilientStore.ssoConnections.upsert({
+      ...existing,
+      enabled,
+      version: (existing.version ?? 1) + 1,
+      updatedAt: now,
+    });
+  }
+  return ResilientStore.ssoConnections.upsert({
+    id: crypto.randomUUID(),
+    applicationId,
+    provider: 'google',
+    type: 'SOCIAL',
+    enabled,
+    useCustomCredentials: false,
+    customClientId: null,
+    customClientSecretEncrypted: null,
+    customClientSecretMask: null,
+    customAppName: null,
+    allowedDomains: [],
+    scopes: DEFAULT_GOOGLE_SCOPES,
+    alwaysSelectAccount: false,
+    linkEmailToExisting: true,
+    version: 1,
+    createdAt: now,
+    updatedAt: now,
+  });
 }
 
 function serializeCred(c: ApplicationCredential) {
@@ -134,11 +212,12 @@ export class ApplicationService {
   }
 
   private static async buildSummary(app: Application) {
-    const [envs, authCfg, branding, clients] = await Promise.all([
+    const [envs, authCfg, branding, clients, ssoConnections] = await Promise.all([
       ResilientStore.applicationEnvironments.listByApplication(app.id),
       ResilientStore.authConfigs.findByApplicationId(app.id),
       ResilientStore.brandings.findByApplicationId(app.id),
       ResilientStore.oauthClients.findByApplicationId(app.id),
+      ResilientStore.ssoConnections.listByApplication(app.id),
     ]);
 
     const primaryClient = clients[0] || null;
@@ -165,6 +244,8 @@ export class ApplicationService {
       memberCount: members.length,
       hasProductionEnvironment: envs.some((e) => e.slug === 'prod' && e.isActive),
       authConfig: toAuthConfigDto(authCfg),
+      accessPolicy: toAccessPolicyDto(authCfg),
+      ssoConnections: ssoConnections.map(serializeSsoConnection),
       branding: {
         id: branding?.id ?? null,
         applicationId: app.id,
@@ -231,27 +312,28 @@ export class ApplicationService {
       updatedAt: now,
     });
 
-    const devEnv: ApplicationEnvironment = await ResilientStore.applicationEnvironments.upsert({
-      id: crypto.randomUUID(),
-      applicationId: app.id,
-      name: 'development',
-      slug: 'dev',
-      domain: `${appSlug}.identityhub.local`,
-      isActive: true,
-      createdAt: now,
-      updatedAt: now,
-    });
-
-    await ResilientStore.applicationEnvironments.upsert({
-      id: crypto.randomUUID(),
-      applicationId: app.id,
-      name: 'production',
-      slug: 'prod',
-      domain: null,
-      isActive: false,
-      createdAt: now,
-      updatedAt: now,
-    });
+    const [devEnv] = await Promise.all([
+      ResilientStore.applicationEnvironments.upsert({
+        id: crypto.randomUUID(),
+        applicationId: app.id,
+        name: 'development',
+        slug: 'dev',
+        domain: `${appSlug}.identityhub.local`,
+        isActive: true,
+        createdAt: now,
+        updatedAt: now,
+      }),
+      ResilientStore.applicationEnvironments.upsert({
+        id: crypto.randomUUID(),
+        applicationId: app.id,
+        name: 'production',
+        slug: 'prod',
+        domain: null,
+        isActive: false,
+        createdAt: now,
+        updatedAt: now,
+      }),
+    ]);
 
     const ac = input.authConfig || {
       identifiers: { email: true, username: false },
@@ -259,21 +341,27 @@ export class ApplicationService {
       mfa: { enabled: false, required: false },
     };
 
-    await ResilientStore.authConfigs.upsert({
-      id: crypto.randomUUID(),
-      applicationId: app.id,
-      identifiersEmail: ac.identifiers.email,
-      identifiersUsername: ac.identifiers.username,
-      methodPassword: ac.methods.password,
-      methodEmailOtp: ac.methods.emailOtp,
-      methodAuthenticator: ac.methods.authenticator,
-      methodGoogle: ac.methods.google,
-      mfaEnabled: ac.mfa.enabled,
-      mfaRequired: ac.mfa.required,
-      version: 1,
-      createdAt: now,
-      updatedAt: now,
-    });
+    await Promise.all([
+      ResilientStore.authConfigs.upsert({
+        id: crypto.randomUUID(),
+        applicationId: app.id,
+        identifiersEmail: ac.identifiers.email,
+        identifiersUsername: ac.identifiers.username,
+        methodPassword: ac.methods.password,
+        methodEmailOtp: ac.methods.emailOtp,
+        methodAuthenticator: ac.methods.authenticator,
+        methodGoogle: ac.methods.google,
+        mfaEnabled: ac.mfa.enabled,
+        mfaRequired: ac.mfa.required,
+        accessMode: 'OPEN',
+        allowlistEnabled: false,
+        allowlistIdentifiers: [],
+        version: 1,
+        createdAt: now,
+        updatedAt: now,
+      }),
+      ensureGoogleSsoConnection(app.id, ac.methods.google),
+    ]);
 
     const rawSecrets: Record<string, string> = {};
     const baseUrl = (env.APP_BASE_URL || 'http://localhost:5000').replace(/\/$/, '');
@@ -307,89 +395,91 @@ export class ApplicationService {
         userAgent
       );
 
-      await ResilientStore.brandings.upsert({
-        id: crypto.randomUUID(),
-        applicationId: app.id,
-        organizationId: createdOrg.id,
-        appName: app.name,
-        orgName: createdOrg.name,
-        logoUrl: createdOrg.logoUrl,
-        faviconUrl: null,
-        primaryColor: '#6C47FF',
-        buttonColor: '#6C47FF',
-        cardTitle: `Sign in to ${createdOrg.name}`,
-        cardSubtitle: 'Welcome back! Please sign in to continue.',
-        backgroundColor: '#F6F6F6',
-        borderRadius: '12px',
-        enabledMethods: ac as any,
-        allowSignup: true,
-        allowForgotPassword: true,
-        version: 1,
-        createdAt: now,
-        updatedAt: now,
-      });
-
       const clientId = `app_${crypto.randomBytes(6).toString('hex')}`;
       const { rawSecret, secretHash, secretPrefix, secretMask } = buildSecretPair();
       rawSecrets[clientId] = rawSecret;
 
-      const client: OAuthClient = await ResilientStore.oauthClients.upsert({
-        id: clientId,
-        clientId,
-        appname,
-        clientSecretHash: secretHash,
-        name: svcName,
-        clientType: 'CONFIDENTIAL',
-        redirectUris: [svcRedirect],
-        logoutUris: [svcAppUrl],
-        allowedScopes: ['openid', 'profile', 'email', 'offline_access'],
-        isActive: true,
-        isFirstParty: true,
-        organizationId: createdOrg.id,
-        applicationId: app.id,
-        environmentId: devEnv.id,
-        ownerUserId: user.id,
-        version: 1,
-        createdAt: now,
-        updatedAt: now,
-      });
+      const [, client] = await Promise.all([
+        ResilientStore.brandings.upsert({
+          id: crypto.randomUUID(),
+          applicationId: app.id,
+          organizationId: createdOrg.id,
+          appName: app.name,
+          orgName: createdOrg.name,
+          logoUrl: createdOrg.logoUrl,
+          faviconUrl: null,
+          primaryColor: '#6C47FF',
+          buttonColor: '#6C47FF',
+          cardTitle: `Sign in to ${createdOrg.name}`,
+          cardSubtitle: 'Welcome back! Please sign in to continue.',
+          backgroundColor: '#F6F6F6',
+          borderRadius: '12px',
+          enabledMethods: ac as any,
+          allowSignup: true,
+          allowForgotPassword: true,
+          version: 1,
+          createdAt: now,
+          updatedAt: now,
+        }),
+        ResilientStore.oauthClients.upsert({
+          id: clientId,
+          clientId,
+          appname,
+          clientSecretHash: secretHash,
+          name: svcName,
+          clientType: 'CONFIDENTIAL',
+          redirectUris: [svcRedirect],
+          logoutUris: [svcAppUrl],
+          allowedScopes: ['openid', 'profile', 'email', 'offline_access'],
+          isActive: true,
+          isFirstParty: true,
+          organizationId: createdOrg.id,
+          applicationId: app.id,
+          environmentId: devEnv.id,
+          ownerUserId: user.id,
+          version: 1,
+          createdAt: now,
+          updatedAt: now,
+        }),
+      ]);
 
-      await ResilientStore.credentials.upsert({
-        id: crypto.randomUUID(),
-        clientId: client.clientId,
-        environmentId: devEnv.id,
-        name: `${svcName} Secret`,
-        secretPrefix,
-        secretMask,
-        secretHash,
-        isActive: true,
-        lastUsedAt: null,
-        rotatedAt: null,
-        revokedAt: null,
-        createdByUserId: user.id,
-        createdAt: now,
-        updatedAt: now,
-      });
+      const [, service, creatorMem] = await Promise.all([
+        ResilientStore.credentials.upsert({
+          id: crypto.randomUUID(),
+          clientId: client.clientId,
+          environmentId: devEnv.id,
+          name: `${svcName} Secret`,
+          secretPrefix,
+          secretMask,
+          secretHash,
+          isActive: true,
+          lastUsedAt: null,
+          rotatedAt: null,
+          revokedAt: null,
+          createdByUserId: user.id,
+          createdAt: now,
+          updatedAt: now,
+        }),
+        ResilientStore.services.upsert({
+          id: crypto.randomUUID(),
+          organizationId: createdOrg.id,
+          applicationId: app.id,
+          oauthClientId: client.clientId,
+          name: svcName,
+          serviceKey: primaryKey,
+          appname,
+          appUrl: svcAppUrl,
+          logoutUrl: svcAppUrl,
+          logoUrl: createdOrg.logoUrl,
+          accessPolicy: 'RBAC',
+          isActive: true,
+          version: 1,
+          createdAt: now,
+          updatedAt: now,
+        }),
+        ResilientStore.memberships.findByUserAndOrg(user.id, createdOrg.id),
+      ]);
 
-      const service: Service = await ResilientStore.services.upsert({
-        id: crypto.randomUUID(),
-        organizationId: createdOrg.id,
-        applicationId: app.id,
-        oauthClientId: client.clientId,
-        name: svcName,
-        serviceKey: primaryKey,
-        appname,
-        appUrl: svcAppUrl,
-        logoutUrl: svcAppUrl,
-        logoUrl: createdOrg.logoUrl,
-        accessPolicy: 'RBAC',
-        isActive: true,
-        version: 1,
-        createdAt: now,
-        updatedAt: now,
-      });
-
-      const creatorMem = await ResilientStore.memberships.findByUserAndOrg(user.id, createdOrg.id);
       await ResilientStore.serviceAccesses.upsert({
         id: crypto.randomUUID(),
         serviceId: service.id,
@@ -424,53 +514,54 @@ export class ApplicationService {
     }
 
     // CONSUMER Application
-    await ResilientStore.brandings.upsert({
-      id: crypto.randomUUID(),
-      applicationId: app.id,
-      organizationId: null,
-      appName: app.name,
-      orgName: null,
-      logoUrl: app.logoUrl,
-      faviconUrl: null,
-      primaryColor: '#6C47FF',
-      buttonColor: '#6C47FF',
-      cardTitle: `Sign in to ${app.name}`,
-      cardSubtitle: 'Welcome back! Please sign in to continue.',
-      backgroundColor: '#F6F6F6',
-      borderRadius: '12px',
-      enabledMethods: ac as any,
-      allowSignup: true,
-      allowForgotPassword: true,
-      version: 1,
-      createdAt: now,
-      updatedAt: now,
-    });
-
     const clientId = `app_${crypto.randomBytes(6).toString('hex')}`;
     const { rawSecret, secretHash, secretPrefix, secretMask } = buildSecretPair();
     rawSecrets[clientId] = rawSecret;
     const redirectUri = input.redirectUri || 'http://localhost:4000/api/auth/callback';
 
-    const client = await ResilientStore.oauthClients.upsert({
-      id: clientId,
-      clientId,
-      appname: null,
-      clientSecretHash: secretHash,
-      name: app.name,
-      clientType: 'CONFIDENTIAL',
-      redirectUris: [redirectUri],
-      logoutUris: [new URL(redirectUri).origin],
-      allowedScopes: ['openid', 'profile', 'email', 'offline_access'],
-      isActive: true,
-      isFirstParty: false,
-      organizationId: null,
-      applicationId: app.id,
-      environmentId: devEnv.id,
-      ownerUserId: user.id,
-      version: 1,
-      createdAt: now,
-      updatedAt: now,
-    });
+    const [, client] = await Promise.all([
+      ResilientStore.brandings.upsert({
+        id: crypto.randomUUID(),
+        applicationId: app.id,
+        organizationId: null,
+        appName: app.name,
+        orgName: null,
+        logoUrl: app.logoUrl,
+        faviconUrl: null,
+        primaryColor: '#6C47FF',
+        buttonColor: '#6C47FF',
+        cardTitle: `Sign in to ${app.name}`,
+        cardSubtitle: 'Welcome back! Please sign in to continue.',
+        backgroundColor: '#F6F6F6',
+        borderRadius: '12px',
+        enabledMethods: ac as any,
+        allowSignup: true,
+        allowForgotPassword: true,
+        version: 1,
+        createdAt: now,
+        updatedAt: now,
+      }),
+      ResilientStore.oauthClients.upsert({
+        id: clientId,
+        clientId,
+        appname: null,
+        clientSecretHash: secretHash,
+        name: app.name,
+        clientType: 'CONFIDENTIAL',
+        redirectUris: [redirectUri],
+        logoutUris: [new URL(redirectUri).origin],
+        allowedScopes: ['openid', 'profile', 'email', 'offline_access'],
+        isActive: true,
+        isFirstParty: false,
+        organizationId: null,
+        applicationId: app.id,
+        environmentId: devEnv.id,
+        ownerUserId: user.id,
+        version: 1,
+        createdAt: now,
+        updatedAt: now,
+      }),
+    ]);
 
     await ResilientStore.credentials.upsert({
       id: crypto.randomUUID(),
@@ -716,10 +807,15 @@ export class ApplicationService {
       methodGoogle: cfg.methods.google,
       mfaEnabled: cfg.mfa.enabled,
       mfaRequired: cfg.mfa.required,
+      accessMode: existing?.accessMode ?? 'OPEN',
+      allowlistEnabled: existing?.allowlistEnabled ?? false,
+      allowlistIdentifiers: existing?.allowlistIdentifiers ?? [],
       version: (existing?.version ?? 0) + 1,
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     });
+
+    await ensureGoogleSsoConnection(app.id, cfg.methods.google);
 
     // Propagate mfaRequired to B2B org if linked
     const summary = await this.buildSummary(app);
@@ -1376,5 +1472,279 @@ export class ApplicationService {
       ipAddress,
       userAgent
     );
+  }
+
+  public static async getAccessMode(user: User, appId: string) {
+    const app = await this.assertManageApplication(user, appId);
+    const [cfg, waitlistEntries] = await Promise.all([
+      ResilientStore.authConfigs.findByApplicationId(app.id),
+      ResilientStore.waitlistEntries.listByApplication(app.id),
+    ]);
+    return {
+      accessPolicy: toAccessPolicyDto(cfg),
+      waitlistEntries,
+    };
+  }
+
+  public static async updateAccessMode(
+    user: User,
+    appId: string,
+    payload: {
+      accessMode: 'OPEN' | 'INVITE_ONLY' | 'WAITLIST';
+      allowlistEnabled: boolean;
+      allowlistIdentifiers: string[];
+    },
+    ipAddress?: string,
+    userAgent?: string
+  ) {
+    const app = await this.assertManageApplication(user, appId);
+    const existing = await ResilientStore.authConfigs.findByApplicationId(app.id);
+    const now = new Date();
+    const normalizedIdentifiers = Array.from(
+      new Set(
+        (payload.allowlistIdentifiers || [])
+          .map((item) => item.trim().toLowerCase())
+          .filter(Boolean)
+      )
+    );
+
+    const saved = await ResilientStore.authConfigs.upsert({
+      id: existing?.id ?? crypto.randomUUID(),
+      applicationId: app.id,
+      identifiersEmail: existing?.identifiersEmail ?? true,
+      identifiersUsername: existing?.identifiersUsername ?? false,
+      methodPassword: existing?.methodPassword ?? true,
+      methodEmailOtp: existing?.methodEmailOtp ?? true,
+      methodAuthenticator: existing?.methodAuthenticator ?? false,
+      methodGoogle: existing?.methodGoogle ?? false,
+      mfaEnabled: existing?.mfaEnabled ?? false,
+      mfaRequired: existing?.mfaRequired ?? false,
+      accessMode: payload.accessMode,
+      allowlistEnabled: payload.allowlistEnabled,
+      allowlistIdentifiers: normalizedIdentifiers,
+      version: (existing?.version ?? 0) + 1,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    });
+
+    await AuditService.logEvent({
+      actorUserId: user.id,
+      action: 'APPLICATION_ACCESS_MODE_UPDATED',
+      resourceType: 'APPLICATION',
+      resourceId: app.id,
+      status: 'SUCCESS',
+      ipAddress,
+      userAgent,
+      metadata: {
+        accessMode: saved.accessMode,
+        allowlistEnabled: saved.allowlistEnabled,
+        allowlistCount: saved.allowlistIdentifiers.length,
+      },
+    });
+
+    return { accessPolicy: toAccessPolicyDto(saved) };
+  }
+
+  public static async approveWaitlistEntry(
+    user: User,
+    appId: string,
+    entryId: string,
+    ipAddress?: string,
+    userAgent?: string
+  ) {
+    const app = await this.assertManageApplication(user, appId);
+    const entries = await ResilientStore.waitlistEntries.listByApplication(app.id);
+    const entry = entries.find((e) => e.id === entryId);
+    if (!entry) {
+      throw new NotFoundError('Waitlist entry not found.', 'WAITLIST_ENTRY_NOT_FOUND');
+    }
+
+    const now = new Date();
+    const updated = await ResilientStore.waitlistEntries.upsert({
+      ...entry,
+      status: 'APPROVED',
+      version: (entry.version ?? 1) + 1,
+      updatedAt: now,
+    });
+
+    // Also add approved email to allowlistIdentifiers so allowlisted flows succeed cleanly
+    const cfg = await ResilientStore.authConfigs.findByApplicationId(app.id);
+    if (cfg && !cfg.allowlistIdentifiers.includes(entry.email.toLowerCase())) {
+      await ResilientStore.authConfigs.upsert({
+        ...cfg,
+        allowlistIdentifiers: [...cfg.allowlistIdentifiers, entry.email.toLowerCase()],
+        version: (cfg.version ?? 1) + 1,
+        updatedAt: now,
+      });
+    }
+
+    await AuditService.logEvent({
+      actorUserId: user.id,
+      action: 'WAITLIST_ENTRY_APPROVED',
+      resourceType: 'APPLICATION',
+      resourceId: app.id,
+      status: 'SUCCESS',
+      ipAddress,
+      userAgent,
+      metadata: { email: entry.email },
+    });
+
+    return { entry: updated };
+  }
+
+  public static async deleteWaitlistEntry(user: User, appId: string, entryId: string) {
+    const app = await this.assertManageApplication(user, appId);
+    const entries = await ResilientStore.waitlistEntries.listByApplication(app.id);
+    const entry = entries.find((e) => e.id === entryId);
+    if (!entry) {
+      throw new NotFoundError('Waitlist entry not found.', 'WAITLIST_ENTRY_NOT_FOUND');
+    }
+    await ResilientStore.waitlistEntries.deleteById(entry.id);
+    return { deleted: true };
+  }
+
+  public static async getSsoConnections(user: User, appId: string) {
+    const app = await this.assertManageApplication(user, appId);
+    const authCfg = await ResilientStore.authConfigs.findByApplicationId(app.id);
+    await ensureGoogleSsoConnection(app.id, Boolean(authCfg?.methodGoogle));
+    const list = await ResilientStore.ssoConnections.listByApplication(app.id);
+    return {
+      ssoConnections: list.map(serializeSsoConnection),
+      authorizedRedirectUri: env.GOOGLE_REDIRECT_URI || 'http://localhost:5000/auth/google/callback',
+    };
+  }
+
+  public static async updateGoogleSsoConnection(
+    user: User,
+    appId: string,
+    payload: {
+      enabled: boolean;
+      useCustomCredentials: boolean;
+      customClientId?: string | null;
+      customClientSecret?: string | null;
+      customAppName?: string | null;
+      allowedDomains?: string[];
+      scopes?: string[];
+      alwaysSelectAccount?: boolean;
+      linkEmailToExisting?: boolean;
+    },
+    ipAddress?: string,
+    userAgent?: string
+  ) {
+    const app = await this.assertManageApplication(user, appId);
+    const existing = await ResilientStore.ssoConnections.findByApplicationAndProvider(
+      app.id,
+      'google'
+    );
+    const existingAuthCfg = await ResilientStore.authConfigs.findByApplicationId(app.id);
+
+    // Enforce anti-lockout guard when disabling Google as the sole enabled login method
+    if (!payload.enabled && existingAuthCfg) {
+      const otherMethod =
+        existingAuthCfg.methodPassword ||
+        existingAuthCfg.methodEmailOtp ||
+        existingAuthCfg.methodAuthenticator;
+      if (!otherMethod) {
+        throw new BadRequestError(
+          'At least one authentication method must remain enabled before disabling Google.',
+          'ANTI_LOCKOUT_VIOLATION'
+        );
+      }
+    }
+
+    const trimmedClientId = payload.customClientId?.trim() || existing?.customClientId || null;
+    const rawNewSecret = payload.customClientSecret?.trim() || '';
+
+    if (payload.enabled && payload.useCustomCredentials) {
+      if (!trimmedClientId) {
+        throw new BadRequestError(
+          'Google Client ID is required when using custom credentials.',
+          'GOOGLE_CLIENT_ID_REQUIRED'
+        );
+      }
+      if (!rawNewSecret && !existing?.customClientSecretEncrypted) {
+        throw new BadRequestError(
+          'Google Client Secret is required when enabling custom credentials.',
+          'GOOGLE_CLIENT_SECRET_REQUIRED'
+        );
+      }
+    }
+
+    let encryptedSecret = existing?.customClientSecretEncrypted ?? null;
+    let secretMask = existing?.customClientSecretMask ?? null;
+    if (rawNewSecret) {
+      encryptedSecret = encryptSecret(rawNewSecret);
+      secretMask = maskOAuthSecret(rawNewSecret);
+    }
+
+    const cleanedDomains = Array.from(
+      new Set((payload.allowedDomains || []).map((d) => normalizeDomain(d)).filter(Boolean))
+    ).slice(0, 10);
+
+    const cleanedScopes = Array.from(
+      new Set(
+        (payload.scopes && payload.scopes.length > 0 ? payload.scopes : DEFAULT_GOOGLE_SCOPES)
+          .map((s) => s.trim())
+          .filter(Boolean)
+      )
+    );
+
+    const now = new Date();
+    const saved = await ResilientStore.ssoConnections.upsert({
+      id: existing?.id ?? crypto.randomUUID(),
+      applicationId: app.id,
+      provider: 'google',
+      type: 'SOCIAL',
+      enabled: payload.enabled,
+      useCustomCredentials: payload.useCustomCredentials,
+      customClientId: trimmedClientId,
+      customClientSecretEncrypted: encryptedSecret,
+      customClientSecretMask: secretMask,
+      customAppName: payload.customAppName !== undefined ? sanitizeBrandingText(payload.customAppName) : existing?.customAppName ?? null,
+      allowedDomains: cleanedDomains,
+      scopes: cleanedScopes,
+      alwaysSelectAccount: Boolean(payload.alwaysSelectAccount),
+      linkEmailToExisting: payload.linkEmailToExisting ?? true,
+      version: (existing?.version ?? 0) + 1,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    });
+
+    await ResilientStore.authConfigs.upsert({
+      id: existingAuthCfg?.id ?? crypto.randomUUID(),
+      applicationId: app.id,
+      identifiersEmail: existingAuthCfg?.identifiersEmail ?? true,
+      identifiersUsername: existingAuthCfg?.identifiersUsername ?? false,
+      methodPassword: existingAuthCfg?.methodPassword ?? true,
+      methodEmailOtp: existingAuthCfg?.methodEmailOtp ?? true,
+      methodAuthenticator: existingAuthCfg?.methodAuthenticator ?? false,
+      methodGoogle: payload.enabled,
+      mfaEnabled: existingAuthCfg?.mfaEnabled ?? false,
+      mfaRequired: existingAuthCfg?.mfaRequired ?? false,
+      accessMode: existingAuthCfg?.accessMode ?? 'OPEN',
+      allowlistEnabled: existingAuthCfg?.allowlistEnabled ?? false,
+      allowlistIdentifiers: existingAuthCfg?.allowlistIdentifiers ?? [],
+      version: (existingAuthCfg?.version ?? 0) + 1,
+      createdAt: existingAuthCfg?.createdAt ?? now,
+      updatedAt: now,
+    });
+
+    await AuditService.logEvent({
+      actorUserId: user.id,
+      action: 'SSO_CONNECTION_UPDATED',
+      resourceType: 'APPLICATION',
+      resourceId: app.id,
+      status: 'SUCCESS',
+      ipAddress,
+      userAgent,
+      metadata: {
+        provider: 'google',
+        enabled: saved.enabled,
+        useCustomCredentials: saved.useCustomCredentials,
+        allowedDomainsCount: saved.allowedDomains.length,
+      },
+    });
+
+    return { connection: serializeSsoConnection(saved) };
   }
 }

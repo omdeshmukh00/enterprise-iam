@@ -1,9 +1,50 @@
+import crypto from 'crypto';
 import { Router, Request, Response, NextFunction } from 'express';
+import { z } from 'zod';
 import { getPendingSyncCount, ResilientStore } from '../db/resilientStore.js';
 import { ReadCache } from '../db/readCache.js';
+import { AuditService } from '../services/audit.service.js';
+import { CSRF_SID_COOKIE_NAME, generateCsrfToken } from '../middleware/csrf.js';
+import { apiRateLimiter } from '../middleware/rateLimiter.js';
+import { getClientIp, getUserAgent } from '../utils/helpers.js';
 import { env } from '../config/env.js';
 
 const router: Router = Router();
+router.use(apiRateLimiter);
+
+/**
+ * GET /api/public/csrf-token
+ * Issues a signed double-submit CSRF cookie + header token pair for browser SPAs.
+ */
+router.get('/csrf-token', (req: Request, res: Response) => {
+  let csrfSid = req.cookies?.[CSRF_SID_COOKIE_NAME];
+  if (typeof csrfSid !== 'string' || !csrfSid) {
+    csrfSid = crypto.randomUUID();
+    res.cookie(CSRF_SID_COOKIE_NAME, csrfSid, {
+      httpOnly: true,
+      secure: env.COOKIE_SECURE,
+      sameSite: env.COOKIE_SAME_SITE,
+      path: '/',
+      ...(env.COOKIE_DOMAIN ? { domain: env.COOKIE_DOMAIN } : {}),
+    });
+    req.cookies = { ...(req.cookies || {}), [CSRF_SID_COOKIE_NAME]: csrfSid };
+  }
+
+  const csrfToken = generateCsrfToken(req, res, { overwrite: false });
+  return res.status(200).json({
+    success: true,
+    data: { csrfToken },
+  });
+});
+
+const waitlistJoinSchema = z.object({
+  email: z.string().trim().email('Valid email address required').toLowerCase(),
+  firstName: z.string().trim().max(50).optional().nullable(),
+  lastName: z.string().trim().max(50).optional().nullable(),
+  clientId: z.string().trim().optional(),
+  appname: z.string().trim().optional(),
+  appId: z.string().trim().optional(),
+});
 
 /**
  * GET /api/public/branding?org=<slug>&client_id=<id>&appname=<appname>&app_id=<id>
@@ -39,11 +80,14 @@ router.get('/branding', async (req: Request, res: Response, next: NextFunction) 
     }
 
     const applicationId = appIdParam || client?.applicationId || organization?.applicationId || null;
-    const [application, appAuthCfg, appBranding, orgBranding] = await Promise.all([
+    const [application, appAuthCfg, appBranding, orgBranding, googleConn] = await Promise.all([
       applicationId ? ResilientStore.applications.findById(applicationId) : Promise.resolve(null),
       applicationId ? ResilientStore.authConfigs.findByApplicationId(applicationId) : Promise.resolve(null),
       applicationId ? ResilientStore.brandings.findByApplicationId(applicationId) : Promise.resolve(null),
       organization ? ResilientStore.brandings.findByOrganizationId(organization.id) : Promise.resolve(null),
+      applicationId
+        ? ResilientStore.ssoConnections.findByApplicationAndProvider(applicationId, 'google')
+        : Promise.resolve(null),
     ]);
 
     const brandingDoc = orgBranding || appBranding;
@@ -107,6 +151,11 @@ router.get('/branding', async (req: Request, res: Response, next: NextFunction) 
       allowSignup: brandingDoc?.allowSignup ?? true,
       allowForgotPassword: brandingDoc?.allowForgotPassword ?? true,
       authConfig,
+      accessMode: ((appAuthCfg?.accessMode || 'OPEN').toUpperCase() as 'OPEN' | 'INVITE_ONLY' | 'WAITLIST'),
+      allowlistEnabled: Boolean(appAuthCfg?.allowlistEnabled),
+      googleUseCustomCredentials: Boolean(
+        googleConn?.useCustomCredentials && googleConn.customClientId && googleConn.customClientSecretEncrypted
+      ),
       clientId: client?.clientId ?? null,
       appname: client?.appname ?? null,
       clientName: client?.name ?? null,
@@ -121,6 +170,92 @@ router.get('/branding', async (req: Request, res: Response, next: NextFunction) 
       success: true,
       data: {
         branding: brandingPayload,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/waitlist', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const parsed = waitlistJoinSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        success: false,
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: parsed.error.issues[0]?.message || 'Invalid waitlist request.',
+        },
+      });
+    }
+
+    const { email, firstName, lastName, clientId, appname, appId } = parsed.data;
+    const client =
+      clientId || appname
+        ? await ResilientStore.oauthClients.findByClientIdOrAppname(clientId || appname || '')
+        : null;
+    const resolvedAppId = appId || client?.applicationId || null;
+
+    if (!resolvedAppId) {
+      return res.status(400).json({
+        success: false,
+        error: { code: 'APPLICATION_REQUIRED', message: 'Application identifier is required to join the waitlist.' },
+      });
+    }
+
+    const [application, authCfg] = await Promise.all([
+      ResilientStore.applications.findById(resolvedAppId),
+      ResilientStore.authConfigs.findByApplicationId(resolvedAppId),
+    ]);
+
+    if (!application) {
+      return res.status(404).json({
+        success: false,
+        error: { code: 'APPLICATION_NOT_FOUND', message: 'Application not found.' },
+      });
+    }
+
+    if ((authCfg?.accessMode || 'OPEN').toUpperCase() !== 'WAITLIST') {
+      return res.status(400).json({
+        success: false,
+        error: { code: 'WAITLIST_NOT_ENABLED', message: 'Waitlist mode is not active for this application.' },
+      });
+    }
+
+    const existing = await ResilientStore.waitlistEntries.findByApplicationAndEmail(application.id, email);
+    const now = new Date();
+    const entry = await ResilientStore.waitlistEntries.upsert({
+      id: existing?.id ?? crypto.randomUUID(),
+      applicationId: application.id,
+      email,
+      firstName: firstName?.trim() || existing?.firstName || null,
+      lastName: lastName?.trim() || existing?.lastName || null,
+      status: existing?.status === 'APPROVED' ? 'APPROVED' : 'PENDING',
+      version: (existing?.version ?? 0) + 1,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    });
+
+    await AuditService.logEvent({
+      action: 'WAITLIST_JOINED',
+      resourceType: 'APPLICATION',
+      resourceId: application.id,
+      status: 'SUCCESS',
+      ipAddress: getClientIp(req),
+      userAgent: getUserAgent(req),
+      metadata: { email, status: entry.status },
+    });
+
+    return res.status(201).json({
+      success: true,
+      data: {
+        joined: true,
+        status: entry.status,
+        message:
+          entry.status === 'APPROVED'
+            ? `Your email (${email}) is already approved! You can sign up or sign in now.`
+            : `You have been added to the waitlist for ${application.name}.`,
       },
     });
   } catch (err) {

@@ -24,6 +24,9 @@ export const registerSchema = z
     confirmPassword: z.string(),
     setupTotp: z.boolean().optional().default(false),
     inviteToken: z.string().trim().optional(),
+    clientId: z.string().trim().optional(),
+    appname: z.string().trim().optional(),
+    appId: z.string().trim().optional(),
   })
   .refine((data) => data.password === data.confirmPassword, {
     message: 'Passwords do not match',
@@ -78,6 +81,8 @@ export const resendVerificationSchema = z.object({
 export const sendOtpSchema = z.object({
   email: z.string().trim().email('Invalid email address').toLowerCase(),
   clientId: z.string().trim().optional(),
+  appname: z.string().trim().optional(),
+  appId: z.string().trim().optional(),
 });
 
 export const verifyOtpSchema = z.object({
@@ -88,6 +93,8 @@ export const verifyOtpSchema = z.object({
     .length(6, 'Verification code must be exactly 6 digits')
     .regex(/^\d{6}$/, 'Verification code must contain only numbers'),
   clientId: z.string().trim().optional(),
+  appname: z.string().trim().optional(),
+  appId: z.string().trim().optional(),
 });
 
 const totpCodeField = z
@@ -136,4 +143,5 @@ export const googleMockAuthSchema = z.object({
   lastName: z.string().trim().default('User'),
   emailVerified: z.boolean().default(true),
   clientId: z.string().trim().optional(),
+  appId: z.string().trim().optional(),
 });

@@ -1,5 +1,6 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { authenticate } from '../middleware/authenticate.js';
+import { apiRateLimiter } from '../middleware/rateLimiter.js';
 import { validate } from '../middleware/validate.js';
 import { ApplicationService } from '../services/application.service.js';
 import { ResilientStore } from '../db/resilientStore.js';
@@ -9,14 +10,17 @@ import {
   createApplicationSchema,
   createServiceSchema,
   inviteEmployeeSchema,
+  updateAccessModeSchema,
   updateApplicationSchema,
   updateBrandingSchema,
   updateEmployeePermissionsSchema,
+  updateGoogleSsoSchema,
   updateRedirectsSchema,
 } from '../validators/application.schema.js';
 import { getClientIp, getUserAgent } from '../utils/helpers.js';
 
 const router: Router = Router();
+router.use(apiRateLimiter);
 router.use(authenticate);
 
 router.get('/', async (req: Request, res: Response, next: NextFunction) => {
@@ -274,6 +278,78 @@ router.delete('/:id/sessions/:sessionId', async (req: Request, res: Response, ne
     await ApplicationService.getApplicationDetails(req.user!, req.params.id);
     await SessionService.revokeSessionById(req.params.sessionId);
     res.status(200).json({ success: true, data: { revoked: true } });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/:id/access-mode', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const data = await ApplicationService.getAccessMode(req.user!, req.params.id);
+    res.status(200).json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.put('/:id/access-mode', validate(updateAccessModeSchema), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const data = await ApplicationService.updateAccessMode(
+      req.user!,
+      req.params.id,
+      req.body,
+      getClientIp(req),
+      getUserAgent(req)
+    );
+    res.status(200).json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/:id/waitlist/:entryId/approve', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const data = await ApplicationService.approveWaitlistEntry(
+      req.user!,
+      req.params.id,
+      req.params.entryId,
+      getClientIp(req),
+      getUserAgent(req)
+    );
+    res.status(200).json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.delete('/:id/waitlist/:entryId', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const data = await ApplicationService.deleteWaitlistEntry(req.user!, req.params.id, req.params.entryId);
+    res.status(200).json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/:id/sso-connections', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const data = await ApplicationService.getSsoConnections(req.user!, req.params.id);
+    res.status(200).json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.put('/:id/sso-connections/google', validate(updateGoogleSsoSchema), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const data = await ApplicationService.updateGoogleSsoConnection(
+      req.user!,
+      req.params.id,
+      req.body,
+      getClientIp(req),
+      getUserAgent(req)
+    );
+    res.status(200).json({ success: true, data });
   } catch (err) {
     next(err);
   }

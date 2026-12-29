@@ -262,14 +262,16 @@ model Application {
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
 
-  owner         User                              @relation("OwnedApplications", fields: [ownerUserId], references: [id], onDelete: Cascade)
-  environments  ApplicationEnvironment[]
-  authConfig    ApplicationAuthenticationConfig?
-  branding      ApplicationBranding?
-  organizations Organization[]
-  services      Service[]
-  oauthClients  OAuthClient[]
-  appSessions   ApplicationSession[]
+  owner           User                              @relation("OwnedApplications", fields: [ownerUserId], references: [id], onDelete: Cascade)
+  environments    ApplicationEnvironment[]
+  authConfig      ApplicationAuthenticationConfig?
+  branding        ApplicationBranding?
+  ssoConnections  ApplicationSsoConnection[]
+  waitlistEntries ApplicationWaitlistEntry[]
+  organizations   Organization[]
+  services        Service[]
+  oauthClients    OAuthClient[]
+  appSessions     ApplicationSession[]
 
   @@index([ownerUserId])
   @@map("applications")
@@ -294,23 +296,70 @@ model ApplicationEnvironment {
 }
 
 model ApplicationAuthenticationConfig {
-  id                  String   @id @default(uuid())
-  applicationId       String   @unique
-  identifiersEmail    Boolean  @default(true)
-  identifiersUsername Boolean  @default(false)
-  methodPassword      Boolean  @default(true)
-  methodEmailOtp      Boolean  @default(true)
-  methodAuthenticator Boolean  @default(false)
-  methodGoogle        Boolean  @default(false)
-  mfaEnabled          Boolean  @default(false)
-  mfaRequired         Boolean  @default(false)
-  version             Int      @default(1)
-  createdAt           DateTime @default(now())
-  updatedAt           DateTime @updatedAt
+  id                   String   @id @default(uuid())
+  applicationId        String   @unique
+  identifiersEmail     Boolean  @default(true)
+  identifiersUsername  Boolean  @default(false)
+  methodPassword       Boolean  @default(true)
+  methodEmailOtp       Boolean  @default(true)
+  methodAuthenticator  Boolean  @default(false)
+  methodGoogle         Boolean  @default(false)
+  mfaEnabled           Boolean  @default(false)
+  mfaRequired          Boolean  @default(false)
+  accessMode           String   @default("OPEN")
+  allowlistEnabled     Boolean  @default(false)
+  allowlistIdentifiers String[] @default([])
+  version              Int      @default(1)
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
 
   application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
 
   @@map("application_authentication_configs")
+}
+
+model ApplicationSsoConnection {
+  id                          String   @id @default(uuid())
+  applicationId               String
+  provider                    String
+  type                        String   @default("SOCIAL")
+  enabled                     Boolean  @default(true)
+  useCustomCredentials        Boolean  @default(false)
+  customClientId              String?
+  customClientSecretEncrypted String?
+  customClientSecretMask      String?
+  customAppName               String?
+  allowedDomains              String[] @default([])
+  scopes                      String[] @default(["openid", "https://www.googleapis.com/auth/userinfo.email", "https://www.googleapis.com/auth/userinfo.profile"])
+  alwaysSelectAccount         Boolean  @default(false)
+  linkEmailToExisting         Boolean  @default(true)
+  version                     Int      @default(1)
+  createdAt                   DateTime @default(now())
+  updatedAt                   DateTime @updatedAt
+
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+
+  @@unique([applicationId, provider])
+  @@index([applicationId])
+  @@map("application_sso_connections")
+}
+
+model ApplicationWaitlistEntry {
+  id            String   @id @default(uuid())
+  applicationId String
+  email         String
+  firstName     String?
+  lastName      String?
+  status        String   @default("PENDING")
+  version       Int      @default(1)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+
+  @@unique([applicationId, email])
+  @@index([applicationId])
+  @@map("application_waitlist_entries")
 }
 
 model ApplicationBranding {

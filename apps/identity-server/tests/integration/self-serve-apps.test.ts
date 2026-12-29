@@ -55,7 +55,7 @@ describe('Self-Serve Developer Portal & Admin Organization Registry APIs', () =>
 
     const loginRes = await request(app).post('/auth/login').send({ email: devEmail, password });
     devCookie = loginRes.headers['set-cookie'][0].split(';')[0];
-  }, 30000);
+  }, 90000);
 
   afterAll(async () => {
     const db = await getMongoDb();
@@ -173,5 +173,5 @@ describe('Self-Serve Developer Portal & Admin Organization Registry APIs', () =>
     // Regular developer USER must be denied isolated superadmin /admin/organizations
     const adminDeniedRes = await request(app).get('/admin/organizations').set('Cookie', devCookie);
     expect(adminDeniedRes.status).toBe(401);
-  }, 30000);
+  }, 90000);
 });

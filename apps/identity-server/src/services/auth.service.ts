@@ -9,6 +9,7 @@ import { VerificationService } from './verification.service.js';
 import { AuditService } from './audit.service.js';
 import { EmailService } from './email.service.js';
 import { TotpService, TotpSetupPayload } from './totp.service.js';
+import { AccessPolicyService } from './accessPolicy.service.js';
 import {
   BadRequestError,
   ConflictError,
@@ -68,6 +69,34 @@ export class AuthService {
       }
     }
 
+    let validInvite = data.inviteToken
+      ? await ResilientStore.invitations.findByTokenHash(hashToken(data.inviteToken))
+      : null;
+    if (
+      validInvite &&
+      (validInvite.status !== 'PENDING' ||
+        new Date(validInvite.expiresAt) <= new Date() ||
+        validInvite.email.toLowerCase() !== emailLower)
+    ) {
+      validInvite = null;
+    }
+
+    if (data.clientId || data.appname || data.appId) {
+      const appCtx = await AccessPolicyService.resolveAppContext(
+        data.clientId || data.appname,
+        data.appId
+      );
+      await AccessPolicyService.assertApplicationAccessAllowed({
+        context: appCtx,
+        email: emailLower,
+        existingUser: null,
+        hasValidInviteToken: Boolean(
+          validInvite &&
+            (!appCtx.organization || validInvite.organizationId === appCtx.organization.id)
+        ),
+      });
+    }
+
     const passwordHash = await PasswordService.hashPassword(data.password);
 
     const user = await ResilientStore.users.create({
@@ -82,9 +111,9 @@ export class AuthService {
     });
 
     // Auto-accept pending org invitation if supplied
-    if (data.inviteToken) {
-      const inv = await ResilientStore.invitations.findByTokenHash(hashToken(data.inviteToken));
-      if (inv && inv.status === 'PENDING' && new Date(inv.expiresAt) > new Date() && inv.email === emailLower) {
+    if (validInvite) {
+      const inv = validInvite;
+      if (inv) {
         const now = new Date();
         const mem = await ResilientStore.memberships.upsert({
           id: crypto.randomUUID(),
@@ -352,9 +381,15 @@ export class AuthService {
     email: string,
     ipAddress?: string,
     userAgent?: string,
-    clientId?: string
+    clientId?: string,
+    appname?: string,
+    appId?: string
   ): Promise<{ success: boolean; message: string }> {
-    const { authConfig } = await resolveAppAuthConfig(clientId);
+    const appCtx =
+      clientId || appname || appId
+        ? await AccessPolicyService.resolveAppContext(clientId || appname, appId)
+        : null;
+    const authConfig = appCtx?.authConfig ?? null;
     if (authConfig && (!authConfig.methodEmailOtp || !authConfig.identifiersEmail)) {
       throw new ForbiddenError('Email OTP login is disabled for this application.', 'AUTH_METHOD_DISABLED');
     }
@@ -419,13 +454,20 @@ export class AuthService {
     code: string,
     ipAddress?: string,
     userAgent?: string,
-    clientId?: string
+    clientId?: string,
+    appname?: string,
+    appId?: string
   ): Promise<
     | { requiresTotp: false; requiresMfaSetup?: false; user: SafeUser; rawToken: string }
     | { requiresTotp: true; requiresMfaSetup?: false; mfaToken: string; user: SafeUser }
     | { requiresTotp: false; requiresMfaSetup: true; totpSetup: TotpSetupPayload; user: SafeUser }
   > {
-    const { authConfig, orgRequireMfa } = await resolveAppAuthConfig(clientId);
+    const appCtx =
+      clientId || appname || appId
+        ? await AccessPolicyService.resolveAppContext(clientId || appname, appId)
+        : null;
+    const authConfig = appCtx?.authConfig ?? null;
+    const orgRequireMfa = Boolean(appCtx?.organization?.requireMfa || authConfig?.mfaRequired);
     if (authConfig && !authConfig.methodEmailOtp) {
       throw new ForbiddenError('Email OTP authentication is disabled for this application.', 'AUTH_METHOD_DISABLED');
     }
@@ -490,6 +532,14 @@ export class AuthService {
         'Your account has been suspended. Please contact your system administrator.',
         'ACCOUNT_SUSPENDED'
       );
+    }
+
+    if (appCtx) {
+      await AccessPolicyService.assertApplicationAccessAllowed({
+        context: appCtx,
+        email: normalizedEmail,
+        existingUser: user,
+      });
     }
 
     if (!user) {
@@ -692,7 +742,8 @@ export class AuthService {
   }
 
   /**
-   * Google OAuth login/signup handler. Enforces app methodGoogle flag and never bypasses TOTP/required MFA.
+   * Google OAuth login/signup handler. Enforces app methodGoogle, allowedDomains, accessMode, allowlist,
+   * and never bypasses TOTP/required MFA.
    */
   public static async authenticateWithGoogle(
     profile: {
@@ -702,6 +753,7 @@ export class AuthService {
       lastName: string;
       emailVerified?: boolean;
       clientId?: string;
+      applicationId?: string;
     },
     ipAddress?: string,
     userAgent?: string
@@ -710,44 +762,104 @@ export class AuthService {
     | { requiresTotp: true; requiresMfaSetup?: false; mfaToken: string; user: SafeUser }
     | { requiresTotp: false; requiresMfaSetup: true; totpSetup: TotpSetupPayload; user: SafeUser }
   > {
-    const { authConfig, orgRequireMfa } = await resolveAppAuthConfig(profile.clientId);
-    if (authConfig && !authConfig.methodGoogle) {
+    const appCtx =
+      profile.clientId || profile.applicationId
+        ? await AccessPolicyService.resolveAppContext(profile.clientId, profile.applicationId)
+        : null;
+    const authConfig = appCtx?.authConfig ?? null;
+    const googleConn = appCtx?.googleConnection ?? null;
+    const orgRequireMfa = Boolean(appCtx?.organization?.requireMfa || authConfig?.mfaRequired);
+
+    if ((authConfig && !authConfig.methodGoogle) || (googleConn && !googleConn.enabled)) {
       throw new ForbiddenError('Google authentication is disabled for this application.', 'AUTH_METHOD_DISABLED');
     }
 
     const email = profile.email.toLowerCase().trim();
-    let user: User | null = await ResilientStore.users.findByGoogleId(profile.googleId);
+    AccessPolicyService.assertGoogleDomainAllowed(email, googleConn);
 
+    let user: User | null = await ResilientStore.users.findByGoogleId(profile.googleId);
     if (!user) {
       user = await ResilientStore.users.findByEmail(email);
-      if (user) {
-        if (user.status === 'SUSPENDED') {
-          throw new ForbiddenError('Account has been suspended.', 'ACCOUNT_SUSPENDED');
-        }
-        user = await ResilientStore.users.update(user.id, {
-          googleId: profile.googleId,
-          emailVerified: user.emailVerified || Boolean(profile.emailVerified),
-          emailVerifiedAt: user.emailVerifiedAt || new Date(),
-        });
-      } else {
-        const randomPw = generateSecureToken(32);
-        const passwordHash = await PasswordService.hashPassword(randomPw);
-        user = await ResilientStore.users.create({
-          email,
-          googleId: profile.googleId,
-          passwordHash,
-          firstName: profile.firstName || 'Google',
-          lastName: profile.lastName || 'User',
-          role: 'USER',
-          status: 'ACTIVE',
-          emailVerified: Boolean(profile.emailVerified ?? true),
-          emailVerifiedAt: new Date(),
-        });
-      }
     }
 
-    if (user.status === 'SUSPENDED') {
+    if (user && user.status === 'SUSPENDED') {
       throw new ForbiddenError('Your account has been suspended.', 'ACCOUNT_SUSPENDED');
+    }
+
+    if (appCtx) {
+      await AccessPolicyService.assertApplicationAccessAllowed({
+        context: appCtx,
+        email,
+        existingUser: user,
+      });
+    }
+
+    if (!user) {
+      const randomPw = generateSecureToken(32);
+      const passwordHash = await PasswordService.hashPassword(randomPw);
+      user = await ResilientStore.users.create({
+        email,
+        googleId: profile.googleId,
+        passwordHash,
+        firstName: profile.firstName || 'Google',
+        lastName: profile.lastName || 'User',
+        role: 'USER',
+        status: 'ACTIVE',
+        emailVerified: Boolean(profile.emailVerified ?? true),
+        emailVerifiedAt: new Date(),
+      });
+    } else if (!user.googleId || (!user.emailVerified && profile.emailVerified)) {
+      user = await ResilientStore.users.update(user.id, {
+        googleId: user.googleId || profile.googleId,
+        emailVerified: user.emailVerified || Boolean(profile.emailVerified),
+        emailVerifiedAt: user.emailVerifiedAt || new Date(),
+      });
+    }
+
+    // If user had a pending org invitation matching their Google email, accept it cleanly
+    if (appCtx?.organization) {
+      const invitations = await ResilientStore.invitations.listByOrganization(appCtx.organization.id);
+      const inv = invitations.find(
+        (i) => i.email.toLowerCase() === email && i.status === 'PENDING' && new Date(i.expiresAt) > new Date()
+      );
+      if (inv) {
+        const now = new Date();
+        const mem = await ResilientStore.memberships.upsert({
+          id: crypto.randomUUID(),
+          userId: user.id,
+          organizationId: inv.organizationId,
+          role: inv.role,
+          permissions: [],
+          department: inv.department ?? null,
+          allowedServices: inv.allowedServices ?? [],
+          version: 1,
+          createdAt: now,
+          updatedAt: now,
+        });
+        const services = await ResilientStore.services.listByOrganization(inv.organizationId);
+        for (const svc of services) {
+          if (inv.allowedServices.includes(svc.serviceKey)) {
+            await ResilientStore.serviceAccesses.upsert({
+              id: crypto.randomUUID(),
+              serviceId: svc.id,
+              userId: user.id,
+              membershipId: mem.id,
+              granted: true,
+              grantedByUserId: inv.invitedByUserId,
+              version: 1,
+              revokedAt: null,
+              createdAt: now,
+              updatedAt: now,
+            });
+          }
+        }
+        await ResilientStore.invitations.upsert({
+          ...inv,
+          status: 'ACCEPTED',
+          acceptedAt: now,
+          updatedAt: now,
+        });
+      }
     }
 
     // Social login MUST NEVER bypass TOTP or required MFA
