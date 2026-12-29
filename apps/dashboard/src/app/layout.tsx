@@ -1,11 +1,13 @@
 import type { Metadata } from 'next';
+import '@identityhub/ui/src/tokens.css';
 import './globals.css';
 import { AuthProvider } from '@/context/AuthContext';
+import { ToastProvider } from '@identityhub/ui';
 
 export const metadata: Metadata = {
-  title: 'EnterpriseIAM — Developer & User Dashboard',
+  title: 'IdentityHub — Developer Dashboard',
   description:
-    'Self-serve B2B Organization Suites, OAuth 2.0 Personal Projects, Connected Applications, MFA, and Session Management.',
+    'Multi-tenant B2B Organization Suites, Consumer OAuth 2.0 applications, Connected Applications, MFA, and Session Management.',
 };
 
 export default function RootLayout({
@@ -15,8 +17,10 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en">
-      <body className="min-h-screen bg-[#F8FAFC] text-slate-900 font-sans antialiased">
-        <AuthProvider>{children}</AuthProvider>
+      <body className="min-h-screen bg-[#F6F6F6] text-[#18181B] font-sans antialiased">
+        <ToastProvider>
+          <AuthProvider>{children}</AuthProvider>
+        </ToastProvider>
       </body>
     </html>
   );

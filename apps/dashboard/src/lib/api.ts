@@ -1,6 +1,15 @@
 import type {
+  ApplicationBrandingConfig,
+  ApplicationCredentialItem,
+  ApplicationDetails,
+  ApplicationSessionItem,
+  ApplicationSummary,
+  ApplicationType,
+  AuthenticationConfiguration,
   ConnectedApp,
   OrganizationEmployeeRow,
+  OrganizationInvitationItem,
+  ServiceItem,
   SystemRole,
   TenantRole,
   UserAppOrganizationSuite,
@@ -10,8 +19,17 @@ import type {
 } from '@identityhub/shared-types';
 
 export type {
+  ApplicationBrandingConfig,
+  ApplicationCredentialItem,
+  ApplicationDetails,
+  ApplicationSessionItem,
+  ApplicationSummary,
+  ApplicationType,
+  AuthenticationConfiguration,
   ConnectedApp,
   OrganizationEmployeeRow,
+  OrganizationInvitationItem,
+  ServiceItem,
   SystemRole,
   TenantRole,
   UserAppOrganizationSuite,
@@ -23,6 +41,7 @@ export type {
 export interface User {
   id: string;
   email: string;
+  username?: string | null;
   firstName: string;
   lastName: string;
   role: SystemRole;
@@ -48,6 +67,9 @@ export interface TotpSetupPayload {
 export interface SessionItem {
   id: string;
   userId: string;
+  deviceName?: string | null;
+  browser?: string | null;
+  os?: string | null;
   expiresAt: string;
   lastActiveAt: string;
   createdAt: string;
@@ -121,9 +143,14 @@ export const dashboardApi = {
       }),
     beginTotpSetup: () => request<TotpSetupPayload>('/auth/totp/setup', { method: 'POST' }),
     confirmTotpSetup: (code: string) =>
-      request<{ user: User; message: string }>('/auth/totp/confirm', {
+      request<{ user: User; recoveryCodes?: string[]; message: string }>('/auth/totp/confirm', {
         method: 'POST',
         body: JSON.stringify({ code }),
+      }),
+    regenerateRecoveryCodes: (password: string) =>
+      request<{ recoveryCodes: string[]; message: string }>('/auth/totp/recovery-codes', {
+        method: 'POST',
+        body: JSON.stringify({ password }),
       }),
     disableTotp: (payload: { password: string; code?: string }) =>
       request<{ user: User; message: string }>('/auth/totp/disable', {
@@ -131,8 +158,9 @@ export const dashboardApi = {
         body: JSON.stringify(payload),
       }),
   },
+
   user: {
-    updateProfile: (payload: { firstName?: string; lastName?: string }) =>
+    updateProfile: (payload: { firstName?: string; lastName?: string; username?: string }) =>
       request<{ user: User; message: string }>('/users/me', {
         method: 'PATCH',
         body: JSON.stringify(payload),
@@ -156,83 +184,156 @@ export const dashboardApi = {
         method: 'DELETE',
       }),
   },
-  apps: {
-    getOverview: () => request<UserAppsOverview>('/api/user/apps'),
-    createOrganizationSuite: (payload: {
+
+  applications: {
+    list: () => request<{ applications: ApplicationSummary[] }>('/api/applications'),
+    create: (payload: {
       name: string;
       slug?: string;
+      applicationType: ApplicationType;
       logoUrl?: string | null;
-      primaryColor: string;
-      loginTitle?: string | null;
-      requireMfa: boolean;
-      services: Array<{
+      redirectUri?: string;
+      authConfig?: AuthenticationConfiguration;
+      organization?: {
         name: string;
-        serviceKey: string;
-        redirectUri: string;
-        clientType: 'PUBLIC' | 'CONFIDENTIAL';
-      }>;
-    }) =>
-      request<{
-        kind: 'ORGANIZATION_SUITE';
-        organization: UserAppOrganizationSuite;
-        clientSecrets: Record<string, string>;
-        oidcDiscoveryUrl: string;
-      }>('/api/user/apps', {
-        method: 'POST',
-        body: JSON.stringify({ kind: 'ORGANIZATION_SUITE', ...payload }),
-      }),
-    createPersonalApp: (payload: {
-      name: string;
-      redirectUri: string;
-      allowedScopes: Array<'openid' | 'profile' | 'email' | 'offline_access'>;
-      clientType: 'PUBLIC' | 'CONFIDENTIAL';
-    }) =>
-      request<{
-        kind: 'PERSONAL_APP';
-        app: UserAppServiceClient;
-        clientSecret: string;
-        oidcDiscoveryUrl: string;
-      }>('/api/user/apps', {
-        method: 'POST',
-        body: JSON.stringify({ kind: 'PERSONAL_APP', ...payload }),
-      }),
-    addOrganizationService: (payload: {
-      organizationId: string;
-      name: string;
-      serviceKey: string;
-      redirectUri: string;
-      clientType: 'PUBLIC' | 'CONFIDENTIAL';
-    }) =>
-      request<{
-        kind: 'ORGANIZATION_SERVICE';
-        service: UserAppServiceClient;
-        clientSecret: string;
-        oidcDiscoveryUrl: string;
-      }>('/api/user/apps', {
-        method: 'POST',
-        body: JSON.stringify({ kind: 'ORGANIZATION_SERVICE', ...payload }),
-      }),
-    updateBranding: (
-      orgId: string,
-      payload: {
-        name?: string;
+        slug?: string;
         logoUrl?: string | null;
-        primaryColor?: string;
-        loginTitle?: string | null;
-        requireMfa?: boolean;
-      }
+        primaryServiceName?: string;
+        primaryServiceKey?: string;
+        primaryServiceAppUrl?: string;
+        primaryServiceRedirectUri?: string;
+      };
+    }) =>
+      request<{
+        application: ApplicationDetails;
+        initialSecrets: Record<string, string>;
+        iamSecretKey: string | null;
+        iamIdentityUrl: string;
+      }>('/api/applications', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    get: (applicationId: string) =>
+      request<{ application: ApplicationDetails }>(`/api/applications/${encodeURIComponent(applicationId)}`),
+    update: (
+      applicationId: string,
+      payload: { name?: string; logoUrl?: string | null; isActive?: boolean }
     ) =>
-      request<{ organization: UserAppOrganizationSuite }>(`/api/user/apps/${orgId}/branding`, {
+      request<{ application: ApplicationSummary }>(`/api/applications/${encodeURIComponent(applicationId)}`, {
         method: 'PATCH',
         body: JSON.stringify(payload),
       }),
-    rotateClientSecret: (clientId: string) =>
-      request<{ client: UserAppServiceClient; clientSecret: string }>(
-        `/api/user/apps/clients/${encodeURIComponent(clientId)}/rotate-secret`,
+    remove: (applicationId: string) =>
+      request<{ message: string }>(`/api/applications/${encodeURIComponent(applicationId)}`, {
+        method: 'DELETE',
+      }),
+    updateAuthConfig: (applicationId: string, config: AuthenticationConfiguration) =>
+      request<{ authConfig: AuthenticationConfiguration }>(
+        `/api/applications/${encodeURIComponent(applicationId)}/authentication`,
+        {
+          method: 'PUT',
+          body: JSON.stringify(config),
+        }
+      ),
+    updateBranding: (
+      applicationId: string,
+      payload: Partial<{
+        appName: string | null;
+        orgName: string | null;
+        logoUrl: string | null;
+        faviconUrl: string | null;
+        primaryColor: string;
+        buttonColor: string;
+        cardTitle: string | null;
+        cardSubtitle: string | null;
+        backgroundColor: string;
+        borderRadius: string;
+        allowSignup: boolean;
+        allowForgotPassword: boolean;
+        requireMfa: boolean;
+      }>
+    ) =>
+      request<{ branding: ApplicationBrandingConfig }>(
+        `/api/applications/${encodeURIComponent(applicationId)}/branding`,
+        {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        }
+      ),
+    updateRedirects: (
+      applicationId: string,
+      payload: { clientId?: string; redirectUris: string[]; logoutUris?: string[] }
+    ) =>
+      request<{ client: UserAppServiceClient }>(
+        `/api/applications/${encodeURIComponent(applicationId)}/redirects`,
+        {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        }
+      ),
+    createCredential: (applicationId: string, payload: { clientId?: string; name?: string }) =>
+      request<{ credential: ApplicationCredentialItem; rawSecret: string }>(
+        `/api/applications/${encodeURIComponent(applicationId)}/credentials`,
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }
+      ),
+    rotateCredential: (applicationId: string, credId: string) =>
+      request<{ credential: ApplicationCredentialItem; rawSecret: string }>(
+        `/api/applications/${encodeURIComponent(applicationId)}/credentials/${encodeURIComponent(credId)}/rotate`,
         { method: 'POST' }
       ),
-    addEmployee: (
-      orgId: string,
+    revokeCredential: (applicationId: string, credId: string) =>
+      request<{ message: string }>(
+        `/api/applications/${encodeURIComponent(applicationId)}/credentials/${encodeURIComponent(credId)}`,
+        { method: 'DELETE' }
+      ),
+    createService: (
+      applicationId: string,
+      payload: {
+        name: string;
+        serviceKey: string;
+        appname: string;
+        appUrl: string;
+        redirectUri: string;
+        logoutUrl?: string | null;
+        logoUrl?: string | null;
+        accessPolicy?: 'RBAC' | 'ALL_MEMBERS';
+        clientType?: 'CONFIDENTIAL' | 'PUBLIC';
+      }
+    ) =>
+      request<{
+        service: ServiceItem;
+        credential: ApplicationCredentialItem | null;
+        iamSecretKey: string | null;
+        iamIdentityUrl: string;
+      }>(`/api/applications/${encodeURIComponent(applicationId)}/services`, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    updateService: (
+      applicationId: string,
+      serviceId: string,
+      payload: { name?: string; appUrl?: string; isActive?: boolean; redirectUris?: string[]; logoutUris?: string[] }
+    ) =>
+      request<{ service: ServiceItem }>(
+        `/api/applications/${encodeURIComponent(applicationId)}/services/${encodeURIComponent(serviceId)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify(payload),
+        }
+      ),
+    getUsers: (applicationId: string) =>
+      request<{
+        mode: ApplicationType;
+        services: ServiceItem[];
+        employees: OrganizationEmployeeRow[];
+        invitations: OrganizationInvitationItem[];
+        activeSessions: ApplicationSessionItem[];
+      }>(`/api/applications/${encodeURIComponent(applicationId)}/users`),
+    inviteUser: (
+      applicationId: string,
       payload: {
         email: string;
         role: TenantRole;
@@ -240,25 +341,40 @@ export const dashboardApi = {
         allowedServices: string[];
       }
     ) =>
-      request<{ employee: OrganizationEmployeeRow }>(`/api/user/orgs/${orgId}/employees`, {
+      request<{
+        invited: boolean;
+        addedDirectly: boolean;
+        employee?: OrganizationEmployeeRow;
+        invitation?: OrganizationInvitationItem;
+      }>(`/api/applications/${encodeURIComponent(applicationId)}/users/invite`, {
         method: 'POST',
         body: JSON.stringify(payload),
       }),
-    updateEmployeeServices: (
-      orgId: string,
+    updateUserServices: (
+      applicationId: string,
       userId: string,
-      payload: {
-        allowedServices: string[];
-        department?: string | null;
-        role?: TenantRole;
-      }
+      payload: { role?: TenantRole; department?: string | null; allowedServices: string[] }
     ) =>
-      request<{ membership: { allowedServices: string[]; department: string | null; role: TenantRole } }>(
-        `/api/user/orgs/${orgId}/employees/${userId}/services`,
+      request<{ membership: unknown }>(
+        `/api/applications/${encodeURIComponent(applicationId)}/users/${encodeURIComponent(userId)}/services`,
         {
-          method: 'PATCH',
+          method: 'PUT',
           body: JSON.stringify(payload),
         }
       ),
+    removeUser: (applicationId: string, userId: string) =>
+      request<{ message: string }>(
+        `/api/applications/${encodeURIComponent(applicationId)}/users/${encodeURIComponent(userId)}`,
+        { method: 'DELETE' }
+      ),
+    revokeAppSession: (applicationId: string, sessionId: string) =>
+      request<{ message: string }>(
+        `/api/applications/${encodeURIComponent(applicationId)}/sessions/${encodeURIComponent(sessionId)}`,
+        { method: 'DELETE' }
+      ),
+  },
+
+  apps: {
+    getOverview: () => request<UserAppsOverview>('/api/user/apps'),
   },
 };
