@@ -2,6 +2,7 @@
 
 import React, { useState } from 'react';
 import type { AuthenticationConfiguration, OrgBranding } from '@identityhub/shared-types';
+import { IdentityHubMark } from './IdentityHubLogo';
 import {
   AlertCircle,
   CheckCircle2,
@@ -12,7 +13,6 @@ import {
   Mail,
   Play,
   RefreshCw,
-  Shield,
   Smartphone,
   Upload,
 } from 'lucide-react';
@@ -339,7 +339,9 @@ export function HostedAuthCard({
                 alt={resolvedName}
                 className="w-10 h-10 rounded-xl mx-auto object-cover border border-[#E4E4E7] mb-2"
               />
-            ) : null}
+            ) : (
+              <IdentityHubMark className="w-10 h-10 mx-auto mb-2" alt={resolvedName} />
+            )}
             <h2 className="text-lg font-semibold tracking-tight text-[#18181B]">
               {mfaToken
                 ? 'Two-factor verification'
@@ -726,7 +728,7 @@ export function HostedAuthCard({
         {/* Secured by IdentityHub Attribution */}
         <div className="px-6 py-3 border-t border-[#E4E4E7] bg-[#F6F6F6]/70 flex items-center justify-center gap-1.5 text-[11px] text-[#71717A]">
           <span>Secured by</span>
-          <Shield className="w-3.5 h-3.5 text-[#6C47FF]" />
+          <IdentityHubMark className="w-3.5 h-3.5" />
           <span className="font-semibold text-[#18181B]">IdentityHub</span>
         </div>
       </div>
@@ -839,7 +841,7 @@ export function OrganizationSetupPreviewCard({
 
         <div className="px-6 py-3 border-t border-[#E4E4E7] bg-[#F6F6F6]/70 flex items-center justify-center gap-1.5 text-[11px] text-[#71717A]">
           <span>Secured by</span>
-          <Shield className="w-3.5 h-3.5 text-[#6C47FF]" />
+          <IdentityHubMark className="w-3.5 h-3.5" />
           <span className="font-semibold text-[#18181B]">IdentityHub</span>
         </div>
       </div>
