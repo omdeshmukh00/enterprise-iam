@@ -89,7 +89,7 @@ export function AppWorkspaceShell({ children }: { children: React.ReactNode }) {
       .list()
       .then((res) => setAllApps(res.applications || []))
       .catch(() => {});
-  }, [user]);
+  }, [user, application]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -122,7 +122,7 @@ export function AppWorkspaceShell({ children }: { children: React.ReactNode }) {
   if (authLoading || !user) {
     return (
       <div className="min-h-screen bg-[#F6F6F6] flex">
-        <aside className="hidden lg:flex w-[264px] shrink-0 border-r border-[#E4E4E7] p-4 flex-col gap-3">
+        <aside className="hidden lg:flex w-[244px] shrink-0 border-r border-[#E4E4E7] p-3 flex-col gap-3">
           <Skeleton className="h-9 w-full" />
           <Skeleton className="h-8 w-full" />
           <Skeleton className="h-64 w-full" />
@@ -140,12 +140,12 @@ export function AppWorkspaceShell({ children }: { children: React.ReactNode }) {
   const activeEntry = visibleEntries.find((e) => e.segment === activeSegment);
 
   const sidebarContent = (
-    <div className="flex flex-col h-full justify-between p-3.5 overflow-y-auto">
+    <div className="flex flex-col h-full justify-between p-3 overflow-y-auto">
       <div className="space-y-4">
         {/* Top Wordmark & Collapse */}
         <div className="flex items-center justify-between gap-2 px-1">
           <Link href="/apps" className="flex items-center">
-            <IdentityHubWordmark className="h-6 w-auto" />
+            <IdentityHubWordmark className="h-9 w-auto" />
           </Link>
           <button
             type="button"
@@ -204,8 +204,22 @@ export function AppWorkspaceShell({ children }: { children: React.ReactNode }) {
                       : 'text-[#18181B] hover:bg-[#EFEFEF]'
                   }`}
                 >
-                  <span className="truncate">{appItem.name}</span>
-                  <span className="text-[10px] text-[#71717A]">{appItem.applicationType}</span>
+                  <span className="flex items-center gap-2 min-w-0">
+                    {appItem.logoUrl ? (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img
+                        src={appItem.logoUrl}
+                        alt={appItem.name}
+                        className="w-5 h-5 rounded object-cover border border-[#E4E4E7] shrink-0"
+                      />
+                    ) : (
+                      <span className="w-5 h-5 rounded bg-[#6C47FF] text-white text-[10px] font-semibold flex items-center justify-center shrink-0">
+                        {(appItem.name?.[0] || 'A').toUpperCase()}
+                      </span>
+                    )}
+                    <span className="truncate">{appItem.name}</span>
+                  </span>
+                  <span className="text-[10px] text-[#71717A] shrink-0">{appItem.applicationType}</span>
                 </button>
               ))}
             </div>
@@ -288,31 +302,48 @@ export function AppWorkspaceShell({ children }: { children: React.ReactNode }) {
 
   return (
     <div className="min-h-screen bg-[#F6F6F6] text-[#18181B] flex">
-      {/* Desktop Fixed Sidebar */}
-      {!sidebarCollapsed && (
-        <aside className="hidden lg:block w-[264px] shrink-0 bg-[#F6F6F6] border-r border-[#E4E4E7] sticky top-0 h-screen">
+      {/* Desktop Animated Sidebar */}
+      <aside
+        aria-hidden={sidebarCollapsed}
+        className={`hidden lg:flex shrink-0 bg-[#F6F6F6] sticky top-0 h-screen overflow-hidden transition-[width,opacity] duration-200 ease-out ${
+          sidebarCollapsed
+            ? 'w-0 opacity-0 border-r-0 pointer-events-none'
+            : 'w-[244px] opacity-100 border-r border-[#E4E4E7]'
+        }`}
+      >
+        <div
+          className={`w-[244px] h-full shrink-0 transition-transform duration-200 ease-out ${
+            sidebarCollapsed ? '-translate-x-4' : 'translate-x-0'
+          }`}
+        >
           {sidebarContent}
-        </aside>
-      )}
+        </div>
+      </aside>
 
       {/* Mobile Drawer */}
-      {mobileOpen && (
-        <div className="fixed inset-0 z-40 lg:hidden flex">
-          <div className="w-[264px] bg-[#F6F6F6] border-r border-[#E4E4E7] h-full shadow-lg">
-            <div className="flex justify-end p-2 border-b border-[#E4E4E7]">
-              <button
-                type="button"
-                onClick={() => setMobileOpen(false)}
-                className="p-1 text-[#71717A] hover:text-[#18181B]"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            {sidebarContent}
+      <div
+        className={`fixed inset-0 z-40 lg:hidden flex transition-opacity duration-200 ease-out ${
+          mobileOpen ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
+        }`}
+      >
+        <div
+          className={`w-[244px] bg-[#F6F6F6] border-r border-[#E4E4E7] h-full shadow-lg transition-transform duration-200 ease-out ${
+            mobileOpen ? 'translate-x-0' : '-translate-x-full'
+          }`}
+        >
+          <div className="flex justify-end p-2 border-b border-[#E4E4E7]">
+            <button
+              type="button"
+              onClick={() => setMobileOpen(false)}
+              className="p-1 text-[#71717A] hover:text-[#18181B]"
+            >
+              <X className="w-4 h-4" />
+            </button>
           </div>
-          <div className="flex-1 bg-zinc-900/20" onClick={() => setMobileOpen(false)} />
+          {sidebarContent}
         </div>
-      )}
+        <div className="flex-1 bg-zinc-900/20" onClick={() => setMobileOpen(false)} />
+      </div>
 
       {/* Main Content */}
       <div className="flex-1 min-w-0 flex flex-col">
@@ -323,28 +354,31 @@ export function AppWorkspaceShell({ children }: { children: React.ReactNode }) {
               type="button"
               onClick={() => setMobileOpen(true)}
               aria-label="Toggle sidebar"
-              className="lg:hidden p-1.5 rounded-lg border border-[#E4E4E7] bg-white"
+              className="lg:hidden p-1.5 rounded-lg border border-[#E4E4E7] bg-white transition-colors"
             >
               <Menu className="w-4 h-4" />
             </button>
-            {sidebarCollapsed && (
+            <div
+              className={`flex items-center gap-2.5 overflow-hidden transition-all duration-200 ease-out ${
+                sidebarCollapsed
+                  ? 'max-w-[260px] opacity-100 translate-x-0'
+                  : 'max-w-[220px] opacity-100 lg:max-w-0 lg:opacity-0 lg:-translate-x-2 lg:pointer-events-none'
+              }`}
+            >
               <button
                 type="button"
                 onClick={() => setSidebarCollapsed(false)}
                 title="Expand sidebar"
                 aria-label="Expand sidebar"
-                className="hidden lg:inline-flex p-1.5 rounded-lg border border-[#E4E4E7] bg-white hover:bg-[#EFEFEF] text-[#71717A] hover:text-[#18181B]"
+                className="hidden lg:inline-flex p-1.5 rounded-lg border border-[#E4E4E7] bg-white hover:bg-[#EFEFEF] text-[#71717A] hover:text-[#18181B] shrink-0 transition-colors"
               >
-                <PanelLeftOpen className="w-4 h-4" />
+                <PanelLeftOpen className="w-3.5 h-3.5" />
               </button>
-            )}
-            <Link
-              href="/apps"
-              className={`flex items-center gap-2.5 shrink-0 ${sidebarCollapsed ? '' : 'lg:hidden'}`}
-            >
-              <IdentityHubWordmark className="h-5 w-auto" />
-              <span className="text-[#D4D4D8]">/</span>
-            </Link>
+              <Link href="/apps" className="flex items-center gap-2.5 shrink-0">
+                <IdentityHubWordmark className="h-9 w-auto" />
+                <span className="text-[#D4D4D8]">/</span>
+              </Link>
+            </div>
 
             <div className="relative">
               <button

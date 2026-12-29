@@ -50,7 +50,7 @@ export function DeveloperShell({ title, action, dotted = true, children }: Devel
   if (isLoading || !user) {
     return (
       <div className="min-h-screen bg-[#F6F6F6] flex">
-        <aside className="hidden lg:flex w-[272px] shrink-0 border-r border-[#E4E4E7] bg-[#F6F6F6] p-4 flex-col gap-4">
+        <aside className="hidden lg:flex w-[244px] shrink-0 border-r border-[#E4E4E7] bg-[#F6F6F6] p-3.5 flex-col gap-4">
           <Skeleton className="h-8 w-40" />
           <Skeleton className="h-9 w-full" />
           <Skeleton className="h-9 w-full" />
@@ -68,7 +68,7 @@ export function DeveloperShell({ title, action, dotted = true, children }: Devel
   }
 
   const sidebarContent = (
-    <div className="flex flex-col h-full justify-between p-4">
+    <div className="flex flex-col h-full justify-between p-3.5">
       <div className="space-y-5">
         {/* Top brand & All applications header */}
         <div className="space-y-3">
@@ -159,25 +159,42 @@ export function DeveloperShell({ title, action, dotted = true, children }: Devel
 
   return (
     <div className="min-h-screen bg-[#F6F6F6] text-[#18181B] flex">
-      {/* Desktop Fixed Sidebar */}
-      {!sidebarCollapsed && (
-        <aside className="hidden lg:block w-[272px] shrink-0 bg-[#F6F6F6] border-r border-[#E4E4E7] sticky top-0 h-screen">
+      {/* Desktop Animated Sidebar */}
+      <aside
+        aria-hidden={sidebarCollapsed}
+        className={`hidden lg:flex shrink-0 bg-[#F6F6F6] sticky top-0 h-screen overflow-hidden transition-[width,opacity] duration-200 ease-out ${
+          sidebarCollapsed
+            ? 'w-0 opacity-0 border-r-0 pointer-events-none'
+            : 'w-[244px] opacity-100 border-r border-[#E4E4E7]'
+        }`}
+      >
+        <div
+          className={`w-[244px] h-full shrink-0 transition-transform duration-200 ease-out ${
+            sidebarCollapsed ? '-translate-x-4' : 'translate-x-0'
+          }`}
+        >
           {sidebarContent}
-        </aside>
-      )}
+        </div>
+      </aside>
 
       {/* Mobile Drawer */}
-      {mobileOpen && (
-        <div className="fixed inset-0 z-40 lg:hidden flex">
-          <div className="w-[272px] bg-[#F6F6F6] border-r border-[#E4E4E7] h-full shadow-lg">
-            {sidebarContent}
-          </div>
-          <div
-            className="flex-1 bg-zinc-900/20 backdrop-blur-[1px]"
-            onClick={() => setMobileOpen(false)}
-          />
+      <div
+        className={`fixed inset-0 z-40 lg:hidden flex transition-opacity duration-200 ease-out ${
+          mobileOpen ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
+        }`}
+      >
+        <div
+          className={`w-[244px] bg-[#F6F6F6] border-r border-[#E4E4E7] h-full shadow-lg transition-transform duration-200 ease-out ${
+            mobileOpen ? 'translate-x-0' : '-translate-x-full'
+          }`}
+        >
+          {sidebarContent}
         </div>
-      )}
+        <div
+          className="flex-1 bg-zinc-900/20 backdrop-blur-[1px]"
+          onClick={() => setMobileOpen(false)}
+        />
+      </div>
 
       {/* Main Column */}
       <div className="flex-1 min-w-0 flex flex-col">
@@ -187,28 +204,31 @@ export function DeveloperShell({ title, action, dotted = true, children }: Devel
               type="button"
               onClick={() => setMobileOpen(true)}
               aria-label="Open navigation"
-              className="lg:hidden p-2 rounded-lg border border-[#E4E4E7] bg-white text-[#18181B]"
+              className="lg:hidden p-2 rounded-lg border border-[#E4E4E7] bg-white text-[#18181B] transition-colors"
             >
               <Menu className="w-4 h-4" />
             </button>
-            {sidebarCollapsed && (
+            <div
+              className={`flex items-center gap-3 overflow-hidden transition-all duration-200 ease-out ${
+                sidebarCollapsed
+                  ? 'max-w-[260px] opacity-100 translate-x-0'
+                  : 'max-w-[220px] opacity-100 lg:max-w-0 lg:opacity-0 lg:-translate-x-2 lg:pointer-events-none'
+              }`}
+            >
               <button
                 type="button"
                 onClick={() => setSidebarCollapsed(false)}
                 title="Expand sidebar"
                 aria-label="Expand sidebar"
-                className="hidden lg:inline-flex p-2 rounded-lg border border-[#E4E4E7] bg-white hover:bg-[#EFEFEF] text-[#71717A] hover:text-[#18181B]"
+                className="hidden lg:inline-flex p-2 rounded-lg border border-[#E4E4E7] bg-white hover:bg-[#EFEFEF] text-[#71717A] hover:text-[#18181B] shrink-0 transition-colors"
               >
                 <PanelLeftOpen className="w-4 h-4" />
               </button>
-            )}
-            <Link
-              href="/apps"
-              className={`flex items-center gap-3 shrink-0 ${sidebarCollapsed ? '' : 'lg:hidden'}`}
-            >
-              <IdentityHubWordmark className="h-6 w-auto" />
-              <span className="text-[#D4D4D8]">/</span>
-            </Link>
+              <Link href="/apps" className="flex items-center gap-3 shrink-0">
+                <IdentityHubWordmark className="h-6 w-auto" />
+                <span className="text-[#D4D4D8]">/</span>
+              </Link>
+            </div>
             <h1 className="text-xl font-semibold tracking-tight text-[#18181B] truncate">
               {title}
             </h1>
