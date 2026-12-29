@@ -425,19 +425,41 @@ export class AuthController {
   }
 
   public static async startGoogleOAuth(req: Request, res: Response) {
+    const frontendUrl = (env.FRONTEND_URL || 'http://localhost:3001').replace(/\/$/, '');
+    const loginPath = req.query.login_path === '/sso/login' ? '/sso/login' : '/login';
+    const clientId = typeof req.query.client_id === 'string' ? req.query.client_id : '';
+    const appname = typeof req.query.appname === 'string' ? req.query.appname : '';
+    const org = typeof req.query.org === 'string' ? req.query.org : '';
+    const returnTo = typeof req.query.return_to === 'string' ? req.query.return_to : '';
+
     if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET) {
-      return res.status(501).json({
-        success: false,
-        error: {
-          code: 'GOOGLE_OAUTH_NOT_CONFIGURED',
-          message: 'Configure GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in apps/identity-server/.env to enable live Google login.',
-        },
+      const q = new URLSearchParams({
+        error: 'Google OAuth credentials are not configured on the identity server.',
       });
+      if (clientId) q.set('client_id', clientId);
+      if (appname) q.set('appname', appname);
+      if (org) q.set('org', org);
+      if (returnTo) q.set('return_to', returnTo);
+      if (req.headers.accept?.includes('application/json')) {
+        return res.status(501).json({
+          success: false,
+          error: {
+            code: 'GOOGLE_OAUTH_NOT_CONFIGURED',
+            message: 'Configure GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in apps/identity-server/.env to enable live Google login.',
+          },
+        });
+      }
+      return res.redirect(`${frontendUrl}${loginPath}?${q.toString()}`);
     }
 
-    const clientId = typeof req.query.client_id === 'string' ? req.query.client_id : '';
-    const returnTo = typeof req.query.return_to === 'string' ? req.query.return_to : '';
-    const state = signOAuthState({ clientId, returnTo, exp: Date.now() + 10 * 60 * 1000 });
+    const state = signOAuthState({
+      clientId,
+      appname,
+      org,
+      returnTo,
+      loginPath,
+      exp: Date.now() + 10 * 60 * 1000,
+    });
 
     const googleUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
     googleUrl.searchParams.set('client_id', env.GOOGLE_CLIENT_ID);
@@ -451,17 +473,39 @@ export class AuthController {
     return res.redirect(googleUrl.toString());
   }
 
-  public static async googleOAuthCallback(req: Request, res: Response, next: NextFunction) {
+  public static async googleOAuthCallback(req: Request, res: Response, _next: NextFunction) {
     const frontendUrl = (env.FRONTEND_URL || 'http://localhost:3001').replace(/\/$/, '');
     const dashboardUrl = (env.DASHBOARD_URL || 'http://localhost:3002').replace(/\/$/, '');
 
+    const code = typeof req.query.code === 'string' ? req.query.code : '';
+    const oauthError = typeof req.query.error === 'string' ? req.query.error : '';
+    const stateStr = typeof req.query.state === 'string' ? req.query.state : '';
+    const state = verifyOAuthState<{
+      clientId?: string;
+      appname?: string;
+      org?: string;
+      returnTo?: string;
+      loginPath?: string;
+      exp: number;
+    }>(stateStr);
+
+    const buildFrontendUrl = (extra: Record<string, string>) => {
+      const q = new URLSearchParams(extra);
+      if (state?.clientId) q.set('client_id', state.clientId);
+      if (state?.appname) q.set('appname', state.appname);
+      if (state?.org) q.set('org', state.org);
+      if (state?.returnTo) q.set('return_to', state.returnTo);
+      const targetPath = state?.loginPath === '/sso/login' ? '/sso/login' : '/login';
+      return `${frontendUrl}${targetPath}?${q.toString()}`;
+    };
+
     try {
-      const code = typeof req.query.code === 'string' ? req.query.code : '';
-      const stateStr = typeof req.query.state === 'string' ? req.query.state : '';
-      const state = verifyOAuthState<{ clientId?: string; returnTo?: string; exp: number }>(stateStr);
+      if (oauthError) {
+        return res.redirect(buildFrontendUrl({ error: `Google sign-in declined (${oauthError}).` }));
+      }
 
       if (!code || !state || state.exp < Date.now() || !env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET) {
-        return res.redirect(`${frontendUrl}/login?error=${encodeURIComponent('Google OAuth callback validation failed.')}`);
+        return res.redirect(buildFrontendUrl({ error: 'Google OAuth callback validation failed.' }));
       }
 
       const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
@@ -477,7 +521,7 @@ export class AuthController {
       });
       const tokenData = (await tokenRes.json()) as { access_token?: string };
       if (!tokenRes.ok || !tokenData.access_token) {
-        return res.redirect(`${frontendUrl}/login?error=${encodeURIComponent('Failed to exchange Google OAuth code.')}`);
+        return res.redirect(buildFrontendUrl({ error: 'Failed to exchange Google authorization code.' }));
       }
 
       const uiRes = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
@@ -491,6 +535,10 @@ export class AuthController {
         email_verified?: boolean;
       };
 
+      if (!profile?.sub || !profile?.email) {
+        return res.redirect(buildFrontendUrl({ error: 'Google profile did not include a verified email address.' }));
+      }
+
       const result = await AuthService.authenticateWithGoogle(
         {
           googleId: profile.sub,
@@ -498,28 +546,27 @@ export class AuthController {
           firstName: profile.given_name || 'Google',
           lastName: profile.family_name || 'User',
           emailVerified: profile.email_verified,
-          clientId: state.clientId,
+          clientId: state.clientId || state.appname || undefined,
         },
         getClientIp(req),
         getUserAgent(req)
       );
 
       if (result.requiresTotp) {
-        const q = new URLSearchParams({ mfa_token: result.mfaToken });
-        if (state.returnTo) q.set('return_to', state.returnTo);
-        return res.redirect(`${frontendUrl}/login?${q.toString()}`);
+        return res.redirect(buildFrontendUrl({ mfa_token: result.mfaToken }));
       }
 
       if (result.requiresMfaSetup) {
-        const q = new URLSearchParams({ setup_token: result.totpSetup.setupToken || '' });
-        if (state.returnTo) q.set('return_to', state.returnTo);
-        return res.redirect(`${frontendUrl}/login?${q.toString()}`);
+        return res.redirect(
+          buildFrontendUrl({ setup_token: result.totpSetup.setupToken || '' })
+        );
       }
 
       SessionService.setSessionCookie(res, result.rawToken);
       return res.redirect(state.returnTo || dashboardUrl);
     } catch (err) {
-      next(err);
+      const msg = err instanceof Error ? err.message : 'Unable to complete Google sign-in.';
+      return res.redirect(buildFrontendUrl({ error: msg }));
     }
   }
 

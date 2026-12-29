@@ -1,6 +1,7 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { getPendingSyncCount, ResilientStore } from '../db/resilientStore.js';
 import { ReadCache } from '../db/readCache.js';
+import { env } from '../config/env.js';
 
 const router: Router = Router();
 
@@ -66,7 +67,12 @@ router.get('/branding', async (req: Request, res: Response, next: NextFunction) 
         }
       : {
           identifiers: { email: true, username: true },
-          methods: { password: true, emailOtp: true, authenticator: true, google: false },
+          methods: {
+            password: true,
+            emailOtp: true,
+            authenticator: true,
+            google: Boolean(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET),
+          },
           mfa: { enabled: true, required: Boolean(organization?.requireMfa) },
         };
 
