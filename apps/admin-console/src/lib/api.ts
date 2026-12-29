@@ -151,8 +151,72 @@ export const adminApi = {
   getMe: () =>
     request<{ superAdmin: SuperAdminProfile; permissions: string[] }>('/admin/auth/me'),
   login: (payload: { email: string; password: string }) =>
-    request<{ superAdmin: SuperAdminProfile; message: string }>('/admin/auth/login', {
+    request<{
+      requiresTotp?: boolean;
+      mfaToken?: string;
+      superAdmin: SuperAdminProfile;
+      message: string;
+    }>('/admin/auth/login', {
       method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  sendOtp: (email: string) =>
+    request<{ success: boolean; message: string }>('/admin/auth/otp/send', {
+      method: 'POST',
+      body: JSON.stringify({ email }),
+    }),
+  verifyOtp: (payload: { email: string; code: string }) =>
+    request<{
+      requiresTotp?: boolean;
+      mfaToken?: string;
+      superAdmin: SuperAdminProfile;
+      message: string;
+    }>('/admin/auth/otp/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  verifyTotp: (payload: { email: string; code: string }) =>
+    request<{ superAdmin: SuperAdminProfile; message: string }>('/admin/auth/totp/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  verifyTotpChallenge: (payload: { mfaToken: string; code: string }) =>
+    request<{ superAdmin: SuperAdminProfile; message: string }>('/admin/auth/totp/challenge', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  beginTotpSetup: () =>
+    request<{
+      secret: string;
+      otpauthUrl: string;
+      qrCodeDataUrl: string;
+      issuer: string;
+      digits: number;
+      period: number;
+    }>('/admin/auth/totp/setup', { method: 'POST' }),
+  confirmTotpSetup: (code: string) =>
+    request<{ superAdmin: SuperAdminProfile; recoveryCodes: string[] }>('/admin/auth/totp/confirm', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    }),
+  disableTotp: (payload: { password?: string; code?: string }) =>
+    request<{ superAdmin: SuperAdminProfile }>('/admin/auth/totp/disable', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  forgotPassword: (email: string) =>
+    request<{ success: boolean; message: string }>('/admin/auth/forgot-password', {
+      method: 'POST',
+      body: JSON.stringify({ email }),
+    }),
+  resetPassword: (payload: { token: string; newPassword: string; confirmPassword: string }) =>
+    request<{ success: boolean; message: string }>('/admin/auth/reset-password', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  changeOwnEmail: (payload: { newEmail: string; currentPassword: string }) =>
+    request<{ superAdmin: SuperAdminProfile }>('/admin/auth/email', {
+      method: 'PATCH',
       body: JSON.stringify(payload),
     }),
   logout: () => request<{ message: string }>('/admin/auth/logout', { method: 'POST' }),
@@ -169,6 +233,14 @@ export const adminApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  updateSuperAdminEmail: (id: string, email: string) =>
+    request<{ superAdmin: SuperAdminProfile }>(
+      `/admin/superadmins/${encodeURIComponent(id)}/email`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ email }),
+      }
+    ),
   updateSuperAdminRole: (id: string, role: SuperAdminRole) =>
     request<{ superAdmin: SuperAdminProfile }>(`/admin/superadmins/${encodeURIComponent(id)}/role`, {
       method: 'PATCH',

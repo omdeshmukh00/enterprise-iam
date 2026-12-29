@@ -2,7 +2,7 @@
 const IDENTITY_SERVER_URL =
   process.env.IDENTITY_SERVER_URL ||
   process.env.NEXT_PUBLIC_IDENTITY_SERVER_URL ||
-  'http://localhost:5000';
+  'http://127.0.0.1:5000';
 
 const nextConfig = {
   reactStrictMode: true,

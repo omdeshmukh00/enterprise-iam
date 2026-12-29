@@ -23,6 +23,7 @@ import {
   Shield,
   ShieldAlert,
   ShieldCheck,
+  UserCog,
   Users,
   X,
 } from 'lucide-react';
@@ -39,6 +40,7 @@ import {
   type SuperAdminProfile,
 } from '@/lib/api';
 import { SuperAdminDirectorySection } from '@/components/SuperAdminDirectorySection';
+import { SuperAdminAccountSection } from '@/components/SuperAdminAccountSection';
 
 type AdminSection =
   | 'overview'
@@ -51,6 +53,7 @@ type AdminSection =
   | 'logs'
   | 'security'
   | 'health'
+  | 'account'
   | 'settings';
 
 const DASHBOARD_URL = (process.env.NEXT_PUBLIC_DASHBOARD_URL || 'http://localhost:3002/apps').replace(
@@ -73,6 +76,7 @@ const NAV_ITEMS: Array<{
   { id: 'logs', label: 'Authentication logs', icon: History },
   { id: 'security', label: 'Security', icon: ShieldCheck },
   { id: 'health', label: 'Database health', icon: Database },
+  { id: 'account', label: 'Account & MFA', icon: UserCog },
   { id: 'settings', label: 'Platform settings', icon: Settings },
 ];
 
@@ -428,6 +432,16 @@ export default function AdminConsolePage() {
               currentAdmin={currentAdmin}
               superAdmins={superAdmins}
               onReload={() => loadConsoleData(userSearch, logActionFilter)}
+            />
+          )}
+
+          {section === 'account' && (
+            <SuperAdminAccountSection
+              currentAdmin={currentAdmin}
+              onUpdated={async (next) => {
+                setCurrentAdmin(next);
+                await loadConsoleData(userSearch, logActionFilter);
+              }}
             />
           )}
 

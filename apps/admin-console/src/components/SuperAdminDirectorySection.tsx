@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState } from 'react';
-import { Loader2, Plus, Shield, Trash2, UserPlus, X } from 'lucide-react';
+import { Check, Loader2, Pencil, Plus, Shield, Trash2, UserPlus, X } from 'lucide-react';
 import { useToast } from '@identityhub/ui';
 import { adminApi, type SuperAdminProfile, type SuperAdminRole } from '@/lib/api';
 
@@ -36,6 +36,9 @@ export function SuperAdminDirectorySection({
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [role, setRole] = useState<SuperAdminRole>('VIEWER');
+  const [editingEmailId, setEditingEmailId] = useState<string | null>(null);
+  const [editingEmailVal, setEditingEmailVal] = useState('');
+  const [savingEmailId, setSavingEmailId] = useState<string | null>(null);
 
   const activeSuperAdminCount = superAdmins.filter(
     (s) => s.role === 'SUPERADMIN' && s.status === 'ACTIVE'
@@ -194,7 +197,71 @@ export function SuperAdminDirectorySection({
                         </span>
                       )}
                     </div>
-                    <p className="text-[11px] text-[#71717A]">{sa.email}</p>
+                    {isFullSuperAdmin && editingEmailId === sa.id ? (
+                      <form
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          setSavingEmailId(sa.id);
+                          try {
+                            await adminApi.updateSuperAdminEmail(sa.id, editingEmailVal.trim());
+                            notify('Directory email updated.', 'success');
+                            setEditingEmailId(null);
+                            await onReload();
+                          } catch (err) {
+                            notify(err instanceof Error ? err.message : 'Unable to update email.', 'error');
+                          } finally {
+                            setSavingEmailId(null);
+                          }
+                        }}
+                        className="mt-1 flex items-center gap-1.5"
+                      >
+                        <input
+                          type="email"
+                          required
+                          value={editingEmailVal}
+                          onChange={(e) => setEditingEmailVal(e.target.value)}
+                          className="px-2 py-1 rounded border border-[#E4E4E7] bg-white text-[11px] w-48"
+                        />
+                        <button
+                          type="submit"
+                          disabled={savingEmailId === sa.id}
+                          aria-label="Save email"
+                          className="p-1 rounded border border-emerald-200 text-[#16A34A] hover:bg-emerald-50"
+                        >
+                          {savingEmailId === sa.id ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Check className="w-3 h-3" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingEmailId(null)}
+                          aria-label="Cancel email edit"
+                          className="p-1 rounded border border-[#E4E4E7] text-[#71717A] hover:bg-[#EFEFEF]"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </form>
+                    ) : (
+                      <div className="flex items-center gap-1.5">
+                        <p className="text-[11px] text-[#71717A]">{sa.email}</p>
+                        {isFullSuperAdmin && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingEmailId(sa.id);
+                              setEditingEmailVal(sa.email);
+                            }}
+                            title="Change email address"
+                            aria-label={`Change email for ${sa.email}`}
+                            className="p-0.5 text-[#71717A] hover:text-[#6C47FF]"
+                          >
+                            <Pencil className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </td>
                   <td className="py-3 px-4">
                     {isFullSuperAdmin && !disableDemoteOrRemove ? (
