@@ -49,14 +49,20 @@ export function signJwt(payload: Record<string, any>, options: SignJwtOptions): 
     kid,
   };
 
+  const sanitizedClaims: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(payload)) {
+    if (/password|secret/i.test(key)) continue;
+    sanitizedClaims[key] = value;
+  }
+
   const fullPayload: JwtPayload = {
-    ...payload,
-    sub: payload.sub,
+    ...sanitizedClaims,
+    sub: String(sanitizedClaims.sub ?? ''),
     iss: options.issuer || process.env.JWT_ISSUER || 'http://localhost:5000',
     aud: options.audience || process.env.JWT_AUDIENCE || 'identityhub-api',
-    iat: payload.iat || now,
-    exp: payload.exp || now + options.expiresInSeconds,
-    jti: payload.jti || crypto.randomUUID(),
+    iat: typeof sanitizedClaims.iat === 'number' ? sanitizedClaims.iat : now,
+    exp: typeof sanitizedClaims.exp === 'number' ? sanitizedClaims.exp : now + options.expiresInSeconds,
+    jti: typeof sanitizedClaims.jti === 'string' && sanitizedClaims.jti ? sanitizedClaims.jti : crypto.randomUUID(),
   };
 
   if (options.nonce) {

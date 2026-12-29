@@ -6,6 +6,8 @@ import {
   ApplicationCredential,
   ApplicationEnvironment,
   ApplicationSession,
+  ApplicationSsoConnection,
+  ApplicationWaitlistEntry,
   EmailVerificationToken,
   LoginOtp,
   Membership,
@@ -29,7 +31,7 @@ import {
 } from '@prisma/client';
 import { prisma } from '../config/database.js';
 import { logger } from '../utils/logger.js';
-import { getMongoCollection, markMongoHealth, markPostgresHealth } from './mongo.js';
+import { getMongoCollection, markMongoHealth, markPostgresHealth, mongoEq, mongoIn, sanitizeMongoDoc } from './mongo.js';
 import { ReadCache } from './readCache.js';
 import {
   ensureSyncQueueHydrated,
@@ -89,7 +91,7 @@ export const ResilientStore = {
         async () => {
           const col = await getMongoCollection<User>('users');
           if (!col) return null;
-          return stripMongoId(await col.findOne({ id })) as User | null;
+          return stripMongoId(await col.findOne({ id: mongoEq(id) })) as User | null;
         },
         { cacheKey: `id:${id}` }
       );
@@ -104,7 +106,7 @@ export const ResilientStore = {
         async () => {
           const col = await getMongoCollection<User>('users');
           if (!col) return null;
-          return stripMongoId(await col.findOne({ email: normalized })) as User | null;
+          return stripMongoId(await col.findOne({ email: mongoEq(normalized) })) as User | null;
         },
         { cacheKey: `email:${normalized}` }
       );
@@ -119,7 +121,7 @@ export const ResilientStore = {
         async () => {
           const col = await getMongoCollection<User>('users');
           if (!col) return null;
-          return stripMongoId(await col.findOne({ username: normalized })) as User | null;
+          return stripMongoId(await col.findOne({ username: mongoEq(normalized) })) as User | null;
         },
         { cacheKey: `username:${normalized}` }
       );
@@ -133,7 +135,7 @@ export const ResilientStore = {
         async () => {
           const col = await getMongoCollection<User>('users');
           if (!col) return null;
-          return stripMongoId(await col.findOne({ googleId })) as User | null;
+          return stripMongoId(await col.findOne({ googleId: mongoEq(googleId) })) as User | null;
         },
         { cacheKey: `google:${googleId}` }
       );
@@ -223,11 +225,11 @@ export const ResilientStore = {
 
       const col = await getMongoCollection<User>('users');
       if (!col) throw new Error('Both PostgreSQL and MongoDB are unavailable.');
-      const existingMongo = stripMongoId(await col.findOne({ id })) as User | null;
+      const existingMongo = stripMongoId(await col.findOne({ id: mongoEq(id) })) as User | null;
       const nextVersion = (existingMongo?.version ?? 1) + 1;
-      const updatedPatch = { ...cleanPatch, version: nextVersion, updatedAt: now };
-      await col.updateOne({ id }, { $set: updatedPatch });
-      const updated = stripMongoId(await col.findOne({ id })) as User | null;
+      const updatedPatch = sanitizeMongoDoc({ ...cleanPatch, version: nextVersion, updatedAt: now });
+      await col.updateOne({ id: mongoEq(id) }, { $set: updatedPatch });
+      const updated = stripMongoId(await col.findOne({ id: mongoEq(id) })) as User | null;
       if (!updated) throw new Error(`User ${id} not found in MongoDB failover store.`);
       recordPendingSync('users', id, 'upsert', updated as unknown as Record<string, unknown>, nextVersion);
       return updated;
@@ -264,10 +266,17 @@ export const ResilientStore = {
           const col = await getMongoCollection<User>('users');
           if (!col) return { users: [], total: 0 };
           const filter: Record<string, any> = {};
-          if (status) filter.status = status;
+          if (status === 'ACTIVE' || status === 'SUSPENDED') {
+            filter.status = status === 'ACTIVE' ? { $eq: 'ACTIVE' } : { $eq: 'SUSPENDED' };
+          }
           if (search) {
-            const re = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-            filter.$or = [{ email: re }, { username: re }, { firstName: re }, { lastName: re }];
+            const escaped = String(search).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            filter.$or = [
+              { email: { $regex: escaped, $options: 'i' } },
+              { username: { $regex: escaped, $options: 'i' } },
+              { firstName: { $regex: escaped, $options: 'i' } },
+              { lastName: { $regex: escaped, $options: 'i' } },
+            ];
           }
           const [users, total] = await Promise.all([
             col.find(filter).sort({ createdAt: -1 }).skip(offset).limit(limit).toArray(),
@@ -335,6 +344,7 @@ export const ResilientStore = {
         recordKey: doc.id,
         doc,
         allowFkSkip: true,
+        parentPendingKeys: [`users:${doc.userId}`],
         pgWrite: () => prisma.session.create({ data: doc }),
       });
     },
@@ -356,9 +366,9 @@ export const ResilientStore = {
           const sessionsCol = await getMongoCollection<Session>('sessions');
           const usersCol = await getMongoCollection<User>('users');
           if (!sessionsCol || !usersCol) return null;
-          const session = stripMongoId(await sessionsCol.findOne({ tokenHash })) as Session | null;
+          const session = stripMongoId(await sessionsCol.findOne({ tokenHash: mongoEq(tokenHash) })) as Session | null;
           if (!session) return null;
-          const user = stripMongoId(await usersCol.findOne({ id: session.userId })) as User | null;
+          const user = stripMongoId(await usersCol.findOne({ id: mongoEq(session.userId) })) as User | null;
           if (!user) return null;
           return { session, user };
         },
@@ -380,7 +390,7 @@ export const ResilientStore = {
           const col = await getMongoCollection<Session>('sessions');
           if (!col) return [];
           const docs = await col
-            .find({ userId, revokedAt: null, expiresAt: { $gt: now } })
+            .find({ userId: mongoEq(userId), revokedAt: null, expiresAt: { $gt: now } })
             .sort({ lastActiveAt: -1 })
             .toArray();
           return docs.map((d) => stripMongoId(d) as Session);
@@ -412,7 +422,7 @@ export const ResilientStore = {
             .limit(limit)
             .toArray();
           const uIds = docs.map((d) => d.userId);
-          const users = uCol && uIds.length > 0 ? await uCol.find({ id: { $in: uIds } }).toArray() : [];
+          const users = uCol && uIds.length > 0 ? await uCol.find({ id: mongoIn(uIds) }).toArray() : [];
           const uMap = new Map(users.map((u) => [u.id, { id: u.id, email: u.email, firstName: u.firstName, lastName: u.lastName }]));
           return docs.map((d) => ({ ...(stripMongoId(d) as Session), user: uMap.get(d.userId) }));
         },
@@ -422,6 +432,7 @@ export const ResilientStore = {
     },
 
     async updateById(id: string, patch: Partial<Session>): Promise<void> {
+      const safePatch = sanitizeMongoDoc(patch);
       if (shouldTryPostgres() && !pendingSyncMap.has(`sessions:${id}`)) {
         const start = Date.now();
         try {
@@ -430,7 +441,7 @@ export const ResilientStore = {
           trackMirror(
             (async () => {
               const col = await getMongoCollection<Session>('sessions');
-              if (col) await col.updateOne({ id }, { $set: patch });
+              if (col) await col.updateOne({ id: mongoEq(id) }, { $set: safePatch });
             })()
           );
           return;
@@ -442,8 +453,8 @@ export const ResilientStore = {
 
       const col = await getMongoCollection<Session>('sessions');
       if (col) {
-        await col.updateOne({ id }, { $set: patch });
-        recordPendingSync('sessions', id, 'upsert', patch as Record<string, unknown>);
+        await col.updateOne({ id: mongoEq(id) }, { $set: safePatch });
+        recordPendingSync('sessions', id, 'upsert', safePatch as Record<string, unknown>);
       }
     },
 
@@ -470,7 +481,7 @@ export const ResilientStore = {
 
       const mirrorPromise = (async () => {
         const col = await getMongoCollection<Session>('sessions');
-        if (col) await col.updateMany({ tokenHash, revokedAt: null }, { $set: { revokedAt } });
+        if (col) await col.updateMany({ tokenHash: mongoEq(tokenHash), revokedAt: null }, { $set: { revokedAt } });
       })();
 
       if (handledByPg) {
@@ -506,7 +517,16 @@ export const ResilientStore = {
 
       const mirrorPromise = (async () => {
         const col = await getMongoCollection<Session>('sessions');
-        if (col) await col.updateMany(where, { $set: { revokedAt } });
+        if (col) {
+          await col.updateMany(
+            {
+              id: mongoEq(sessionId),
+              revokedAt: null,
+              ...(userId ? { userId: mongoEq(userId) } : {}),
+            },
+            { $set: { revokedAt } }
+          );
+        }
       })();
 
       if (handledByPg) {
@@ -548,7 +568,7 @@ export const ResilientStore = {
         const col = await getMongoCollection<Session>('sessions');
         if (!col) return 0;
         const res = await col.updateMany(
-          { userId, revokedAt: null, ...(exceptSessionId ? { id: { $ne: exceptSessionId } } : {}) },
+          { userId: mongoEq(userId), revokedAt: null, ...(exceptSessionId ? { id: { $ne: String(exceptSessionId) } } : {}) },
           { $set: { revokedAt } }
         );
         return res.modifiedCount;
@@ -573,7 +593,7 @@ export const ResilientStore = {
         async () => {
           const col = await getMongoCollection<SuperAdminUser>('superadmin_users');
           if (!col) return null;
-          return stripMongoId(await col.findOne({ id })) as SuperAdminUser | null;
+          return stripMongoId(await col.findOne({ id: mongoEq(id) })) as SuperAdminUser | null;
         },
         { cacheKey: `id:${id}` }
       );
@@ -588,7 +608,7 @@ export const ResilientStore = {
         async () => {
           const col = await getMongoCollection<SuperAdminUser>('superadmin_users');
           if (!col) return null;
-          return stripMongoId(await col.findOne({ email: normalized })) as SuperAdminUser | null;
+          return stripMongoId(await col.findOne({ email: mongoEq(normalized) })) as SuperAdminUser | null;
         },
         { cacheKey: `email:${normalized}` }
       );
@@ -682,11 +702,11 @@ export const ResilientStore = {
 
       const col = await getMongoCollection<SuperAdminUser>('superadmin_users');
       if (!col) throw new Error('Both PostgreSQL and MongoDB are unavailable.');
-      const existingMongo = stripMongoId(await col.findOne({ id })) as SuperAdminUser | null;
+      const existingMongo = stripMongoId(await col.findOne({ id: mongoEq(id) })) as SuperAdminUser | null;
       const nextVersion = (existingMongo?.version ?? 1) + 1;
-      const updatedPatch = { ...cleanPatch, version: nextVersion, updatedAt: now };
-      await col.updateOne({ id }, { $set: updatedPatch });
-      const updated = stripMongoId(await col.findOne({ id })) as SuperAdminUser | null;
+      const updatedPatch = sanitizeMongoDoc({ ...cleanPatch, version: nextVersion, updatedAt: now });
+      await col.updateOne({ id: mongoEq(id) }, { $set: updatedPatch });
+      const updated = stripMongoId(await col.findOne({ id: mongoEq(id) })) as SuperAdminUser | null;
       if (!updated) throw new Error(`Superadmin ${id} not found in MongoDB failover store.`);
       recordPendingSync(
         'superadmin_users',
@@ -719,9 +739,9 @@ export const ResilientStore = {
 
       const mirrorPromise = (async () => {
         const col = await getMongoCollection<SuperAdminUser>('superadmin_users');
-        if (col) await col.deleteOne({ id });
+        if (col) await col.deleteOne({ id: mongoEq(id) });
         const sCol = await getMongoCollection<SuperAdminSession>('superadmin_sessions');
-        if (sCol) await sCol.deleteMany({ superAdminId: id });
+        if (sCol) await sCol.deleteMany({ superAdminId: mongoEq(id) });
       })();
 
       if (handledByPg) {
@@ -760,6 +780,7 @@ export const ResilientStore = {
         recordKey: doc.id,
         doc,
         allowFkSkip: true,
+        parentPendingKeys: [`superadmin_users:${doc.superAdminId}`],
         pgWrite: () => prisma.superAdminSession.create({ data: doc }),
       });
     },
@@ -783,10 +804,10 @@ export const ResilientStore = {
           const sCol = await getMongoCollection<SuperAdminSession>('superadmin_sessions');
           const aCol = await getMongoCollection<SuperAdminUser>('superadmin_users');
           if (!sCol || !aCol) return null;
-          const session = stripMongoId(await sCol.findOne({ tokenHash })) as SuperAdminSession | null;
+          const session = stripMongoId(await sCol.findOne({ tokenHash: mongoEq(tokenHash) })) as SuperAdminSession | null;
           if (!session) return null;
           const superAdmin = stripMongoId(
-            await aCol.findOne({ id: session.superAdminId })
+            await aCol.findOne({ id: mongoEq(session.superAdminId) })
           ) as SuperAdminUser | null;
           if (!superAdmin) return null;
           return { session, superAdmin };
@@ -796,6 +817,7 @@ export const ResilientStore = {
     },
 
     async updateById(id: string, patch: Partial<SuperAdminSession>): Promise<void> {
+      const safePatch = sanitizeMongoDoc(patch);
       if (shouldTryPostgres() && !pendingSyncMap.has(`superadmin_sessions:${id}`)) {
         const start = Date.now();
         try {
@@ -808,7 +830,7 @@ export const ResilientStore = {
           trackMirror(
             (async () => {
               const col = await getMongoCollection<SuperAdminSession>('superadmin_sessions');
-              if (col) await col.updateOne({ id }, { $set: patch });
+              if (col) await col.updateOne({ id: mongoEq(id) }, { $set: safePatch });
             })()
           );
           return;
@@ -820,8 +842,8 @@ export const ResilientStore = {
 
       const col = await getMongoCollection<SuperAdminSession>('superadmin_sessions');
       if (col) {
-        await col.updateOne({ id }, { $set: patch });
-        recordPendingSync('superadmin_sessions', id, 'upsert', patch as Record<string, unknown>);
+        await col.updateOne({ id: mongoEq(id) }, { $set: safePatch });
+        recordPendingSync('superadmin_sessions', id, 'upsert', safePatch as Record<string, unknown>);
       }
     },
 
@@ -848,7 +870,7 @@ export const ResilientStore = {
 
       const mirrorPromise = (async () => {
         const col = await getMongoCollection<SuperAdminSession>('superadmin_sessions');
-        if (col) await col.updateMany({ tokenHash, revokedAt: null }, { $set: { revokedAt } });
+        if (col) await col.updateMany({ tokenHash: mongoEq(tokenHash), revokedAt: null }, { $set: { revokedAt } });
       })();
 
       if (handledByPg) {
@@ -894,7 +916,7 @@ export const ResilientStore = {
         const col = await getMongoCollection<SuperAdminSession>('superadmin_sessions');
         if (!col) return 0;
         const res = await col.updateMany(
-          { superAdminId, revokedAt: null, ...(exceptSessionId ? { id: { $ne: exceptSessionId } } : {}) },
+          { superAdminId: mongoEq(superAdminId), revokedAt: null, ...(exceptSessionId ? { id: { $ne: String(exceptSessionId) } } : {}) },
           { $set: { revokedAt } }
         );
         return res.modifiedCount;
@@ -942,8 +964,8 @@ export const ResilientStore = {
             (async () => {
               const col = await getMongoCollection<LoginOtp>('login_otps');
               if (col) {
-                await col.updateMany({ email: normalized, usedAt: null }, { $set: { usedAt: now } });
-                await col.updateOne({ id: created.id }, { $set: created }, { upsert: true });
+                await col.updateMany({ email: mongoEq(normalized), usedAt: null }, { $set: { usedAt: now } });
+                await col.updateOne({ id: mongoEq(created.id) }, { $set: sanitizeMongoDoc(created) }, { upsert: true });
               }
             })()
           );
@@ -956,8 +978,8 @@ export const ResilientStore = {
 
       const col = await getMongoCollection<LoginOtp>('login_otps');
       if (!col) throw new Error('Both PostgreSQL and MongoDB are unavailable.');
-      await col.updateMany({ email: normalized, usedAt: null }, { $set: { usedAt: now } });
-      await col.insertOne(doc);
+      await col.updateMany({ email: mongoEq(normalized), usedAt: null }, { $set: { usedAt: now } });
+      await col.insertOne(sanitizeMongoDoc(doc));
       recordPendingSync('login_otps', doc.id, 'upsert', doc as unknown as Record<string, unknown>);
       return doc;
     },
@@ -972,7 +994,7 @@ export const ResilientStore = {
           const col = await getMongoCollection<LoginOtp>('login_otps');
           if (!col) return null;
           return stripMongoId(
-            await col.findOne({ email: normalized, usedAt: null }, { sort: { createdAt: -1 } })
+            await col.findOne({ email: mongoEq(normalized), usedAt: null }, { sort: { createdAt: -1 } })
           ) as LoginOtp | null;
         }
       );
@@ -991,7 +1013,7 @@ export const ResilientStore = {
         }
       }
       const col = await getMongoCollection<LoginOtp>('login_otps');
-      if (col) await col.updateOne({ id }, { $set: { usedAt } });
+      if (col) await col.updateOne({ id: mongoEq(id) }, { $set: { usedAt } });
       if (!handledByPg) recordPendingSync('login_otps', id, 'upsert', { usedAt });
     },
 
@@ -1008,7 +1030,7 @@ export const ResilientStore = {
         }
       }
       const col = await getMongoCollection<LoginOtp>('login_otps');
-      if (col) await col.updateOne({ id }, { $set: patch });
+      if (col) await col.updateOne({ id: mongoEq(id) }, { $set: sanitizeMongoDoc(patch) });
       if (!handledByPg) recordPendingSync('login_otps', id, 'upsert', patch);
     },
   },
@@ -1036,8 +1058,8 @@ export const ResilientStore = {
             (async () => {
               const col = await getMongoCollection<PasswordResetToken>('password_reset_tokens');
               if (col) {
-                await col.updateMany({ userId, usedAt: null }, { $set: { usedAt: now } });
-                await col.updateOne({ id: created.id }, { $set: created }, { upsert: true });
+                await col.updateMany({ userId: mongoEq(userId), usedAt: null }, { $set: { usedAt: now } });
+                await col.updateOne({ id: mongoEq(created.id) }, { $set: sanitizeMongoDoc(created) }, { upsert: true });
               }
             })()
           );
@@ -1049,8 +1071,8 @@ export const ResilientStore = {
       }
       const col = await getMongoCollection<PasswordResetToken>('password_reset_tokens');
       if (!col) throw new Error('Both PostgreSQL and MongoDB are unavailable.');
-      await col.updateMany({ userId, usedAt: null }, { $set: { usedAt: now } });
-      await col.insertOne(doc);
+      await col.updateMany({ userId: mongoEq(userId), usedAt: null }, { $set: { usedAt: now } });
+      await col.insertOne(sanitizeMongoDoc(doc));
       recordPendingSync('password_reset_tokens', doc.id, 'upsert', doc as unknown as Record<string, unknown>);
       return doc;
     },
@@ -1064,9 +1086,9 @@ export const ResilientStore = {
           const col = await getMongoCollection<PasswordResetToken>('password_reset_tokens');
           const uCol = await getMongoCollection<User>('users');
           if (!col || !uCol) return null;
-          const rec = stripMongoId(await col.findOne({ tokenHash })) as PasswordResetToken | null;
+          const rec = stripMongoId(await col.findOne({ tokenHash: mongoEq(tokenHash) })) as PasswordResetToken | null;
           if (!rec) return null;
-          const user = stripMongoId(await uCol.findOne({ id: rec.userId })) as User | null;
+          const user = stripMongoId(await uCol.findOne({ id: mongoEq(rec.userId) })) as User | null;
           return user ? { ...rec, user } : null;
         }
       );
@@ -1077,15 +1099,19 @@ export const ResilientStore = {
       let handledByPg = false;
       if (shouldTryPostgres()) {
         try {
-          await withTimeout(prisma.passwordResetToken.update({ where: { id }, data: { usedAt } }), writeTimeoutMs, 'Postgres passwordReset.markUsed');
-          handledByPg = true;
+          const res = await withTimeout(
+            prisma.passwordResetToken.updateMany({ where: { id }, data: { usedAt } }),
+            writeTimeoutMs,
+            'Postgres passwordReset.markUsed'
+          );
+          handledByPg = res.count > 0;
         } catch (err) {
           if (!isPostgresTransientError(err)) throw err;
           handlePostgresFailure(err, 'passwordReset.markUsed');
         }
       }
       const col = await getMongoCollection<PasswordResetToken>('password_reset_tokens');
-      if (col) await col.updateOne({ id }, { $set: { usedAt } });
+      if (col) await col.updateOne({ id: mongoEq(id) }, { $set: { usedAt } });
       if (!handledByPg) recordPendingSync('password_reset_tokens', id, 'upsert', { usedAt });
     },
   },
@@ -1126,8 +1152,8 @@ export const ResilientStore = {
                 'superadmin_password_reset_tokens'
               );
               if (col) {
-                await col.updateMany({ superAdminId, usedAt: null }, { $set: { usedAt: now } });
-                await col.updateOne({ id: created.id }, { $set: created }, { upsert: true });
+                await col.updateMany({ superAdminId: mongoEq(superAdminId), usedAt: null }, { $set: { usedAt: now } });
+                await col.updateOne({ id: mongoEq(created.id) }, { $set: sanitizeMongoDoc(created) }, { upsert: true });
               }
             })()
           );
@@ -1141,8 +1167,8 @@ export const ResilientStore = {
         'superadmin_password_reset_tokens'
       );
       if (!col) throw new Error('Both PostgreSQL and MongoDB are unavailable.');
-      await col.updateMany({ superAdminId, usedAt: null }, { $set: { usedAt: now } });
-      await col.insertOne(doc);
+      await col.updateMany({ superAdminId: mongoEq(superAdminId), usedAt: null }, { $set: { usedAt: now } });
+      await col.insertOne(sanitizeMongoDoc(doc));
       recordPendingSync(
         'superadmin_password_reset_tokens',
         doc.id,
@@ -1170,11 +1196,11 @@ export const ResilientStore = {
           const saCol = await getMongoCollection<SuperAdminUser>('superadmin_users');
           if (!col || !saCol) return null;
           const rec = stripMongoId(
-            await col.findOne({ tokenHash })
+            await col.findOne({ tokenHash: mongoEq(tokenHash) })
           ) as SuperAdminPasswordResetToken | null;
           if (!rec) return null;
           const superAdmin = stripMongoId(
-            await saCol.findOne({ id: rec.superAdminId })
+            await saCol.findOne({ id: mongoEq(rec.superAdminId) })
           ) as SuperAdminUser | null;
           return superAdmin ? { ...rec, superAdmin } : null;
         }
@@ -1186,12 +1212,12 @@ export const ResilientStore = {
       let handledByPg = false;
       if (shouldTryPostgres()) {
         try {
-          await withTimeout(
-            prisma.superAdminPasswordResetToken.update({ where: { id }, data: { usedAt } }),
+          const res = await withTimeout(
+            prisma.superAdminPasswordResetToken.updateMany({ where: { id }, data: { usedAt } }),
             writeTimeoutMs,
             'Postgres superAdminPasswordReset.markUsed'
           );
-          handledByPg = true;
+          handledByPg = res.count > 0;
         } catch (err) {
           if (!isPostgresTransientError(err)) throw err;
           handlePostgresFailure(err, 'superAdminPasswordReset.markUsed');
@@ -1200,7 +1226,7 @@ export const ResilientStore = {
       const col = await getMongoCollection<SuperAdminPasswordResetToken>(
         'superadmin_password_reset_tokens'
       );
-      if (col) await col.updateOne({ id }, { $set: { usedAt } });
+      if (col) await col.updateOne({ id: mongoEq(id) }, { $set: { usedAt } });
       if (!handledByPg) {
         recordPendingSync('superadmin_password_reset_tokens', id, 'upsert', { usedAt });
       }
@@ -1216,7 +1242,7 @@ export const ResilientStore = {
         async () => {
           const col = await getMongoCollection<MfaEnrollment>('mfa_enrollments');
           if (!col) return null;
-          return stripMongoId(await col.findOne({ userId })) as MfaEnrollment | null;
+          return stripMongoId(await col.findOne({ userId: mongoEq(userId) })) as MfaEnrollment | null;
         }
       );
     },
@@ -1229,6 +1255,7 @@ export const ResilientStore = {
         uniqueField: 'userId',
         doc: enrollment,
         allowFkSkip: true,
+        parentPendingKeys: [`users:${enrollment.userId}`],
         pgWrite: () =>
           prisma.mfaEnrollment.upsert({
             where: { userId: enrollment.userId },
@@ -1256,7 +1283,7 @@ export const ResilientStore = {
         async () => {
           const col = await getMongoCollection<Organization>('organizations');
           if (!col) return null;
-          return stripMongoId(await col.findOne({ id })) as Organization | null;
+          return stripMongoId(await col.findOne({ id: mongoEq(id) })) as Organization | null;
         },
         { cacheKey: `id:${id}` }
       );
@@ -1271,7 +1298,7 @@ export const ResilientStore = {
         async () => {
           const col = await getMongoCollection<Organization>('organizations');
           if (!col) return null;
-          return stripMongoId(await col.findOne({ slug: normalized })) as Organization | null;
+          return stripMongoId(await col.findOne({ slug: mongoEq(normalized) })) as Organization | null;
         },
         { cacheKey: `slug:${normalized}` }
       );
@@ -1301,6 +1328,8 @@ export const ResilientStore = {
         uniqueField: 'id',
         doc: org,
         mongoFilter: { slug: org.slug },
+        allowFkSkip: true,
+        parentPendingKeys: [org.applicationId ? `applications:${org.applicationId}` : null],
         pgWrite: () =>
           prisma.organization.upsert({
             where: { slug: org.slug },
@@ -1329,7 +1358,9 @@ export const ResilientStore = {
         async () => {
           const col = await getMongoCollection<Membership>('memberships');
           if (!col) return null;
-          return stripMongoId(await col.findOne({ userId, organizationId })) as Membership | null;
+          return stripMongoId(
+            await col.findOne({ userId: mongoEq(userId), organizationId: mongoEq(organizationId) })
+          ) as Membership | null;
         },
         { cacheKey: `uo:${userId}:${organizationId}` }
       );
@@ -1343,6 +1374,7 @@ export const ResilientStore = {
         uniqueField: 'id',
         doc: membership,
         allowFkSkip: true,
+        parentPendingKeys: [`users:${membership.userId}`, `organizations:${membership.organizationId}`],
         mongoFilter: { userId: membership.userId, organizationId: membership.organizationId },
         pgWrite: () =>
           prisma.membership.upsert({
@@ -1372,7 +1404,7 @@ export const ResilientStore = {
         }
       }
       const col = await getMongoCollection<Membership>('memberships');
-      if (col) await col.deleteMany({ id });
+      if (col) await col.deleteMany({ id: mongoEq(id) });
       if (!handledByPg) recordPendingSync('memberships', id, 'delete');
     },
 
@@ -1385,9 +1417,9 @@ export const ResilientStore = {
           const memCol = await getMongoCollection<Membership>('memberships');
           const orgCol = await getMongoCollection<Organization>('organizations');
           if (!memCol || !orgCol) return [];
-          const mems = await memCol.find({ userId }).sort({ createdAt: -1 }).toArray();
+          const mems = await memCol.find({ userId: mongoEq(userId) }).sort({ createdAt: -1 }).toArray();
           const orgIds = mems.map((m) => m.organizationId);
-          const orgs = orgIds.length > 0 ? await orgCol.find({ id: { $in: orgIds } }).toArray() : [];
+          const orgs = orgIds.length > 0 ? await orgCol.find({ id: mongoIn(orgIds) }).toArray() : [];
           const orgMap = new Map(orgs.map((o) => [o.id, stripMongoId(o) as Organization]));
           return mems
             .map((m) => {
@@ -1419,9 +1451,9 @@ export const ResilientStore = {
           const memCol = await getMongoCollection<Membership>('memberships');
           const userCol = await getMongoCollection<User>('users');
           if (!memCol || !userCol) return [];
-          const mems = await memCol.find({ organizationId }).sort({ createdAt: 1 }).toArray();
+          const mems = await memCol.find({ organizationId: mongoEq(organizationId) }).sort({ createdAt: 1 }).toArray();
           const userIds = mems.map((m) => m.userId);
-          const users = userIds.length > 0 ? await userCol.find({ id: { $in: userIds } }).toArray() : [];
+          const users = userIds.length > 0 ? await userCol.find({ id: mongoIn(userIds) }).toArray() : [];
           const userMap = new Map(users.map((u) => [u.id, stripMongoId(u) as User]));
           return mems
             .map((m) => {
@@ -1449,7 +1481,7 @@ export const ResilientStore = {
         async () => {
           const col = await getMongoCollection<OrganizationInvitation>('organization_invitations');
           if (!col) return [];
-          const docs = await col.find({ organizationId }).sort({ createdAt: -1 }).toArray();
+          const docs = await col.find({ organizationId: mongoEq(organizationId) }).sort({ createdAt: -1 }).toArray();
           return docs.map((d) => stripMongoId(d) as OrganizationInvitation);
         }
       );
@@ -1464,7 +1496,7 @@ export const ResilientStore = {
         async () => {
           const col = await getMongoCollection<OrganizationInvitation>('organization_invitations');
           if (!col) return null;
-          return stripMongoId(await col.findOne({ tokenHash })) as OrganizationInvitation | null;
+          return stripMongoId(await col.findOne({ tokenHash: mongoEq(tokenHash) })) as OrganizationInvitation | null;
         }
       );
     },
@@ -1476,6 +1508,7 @@ export const ResilientStore = {
         recordKey: inv.id,
         doc: inv,
         allowFkSkip: true,
+        parentPendingKeys: [`organizations:${inv.organizationId}`, `users:${inv.invitedByUserId}`],
         pgWrite: () =>
           prisma.organizationInvitation.upsert({
             where: { id: inv.id },
@@ -1501,7 +1534,7 @@ export const ResilientStore = {
         async () => {
           const col = await getMongoCollection<Application>('applications');
           if (!col) return null;
-          return stripMongoId(await col.findOne({ id })) as Application | null;
+          return stripMongoId(await col.findOne({ id: mongoEq(id) })) as Application | null;
         },
         { cacheKey: `id:${id}` }
       );
@@ -1515,7 +1548,7 @@ export const ResilientStore = {
         async () => {
           const col = await getMongoCollection<Application>('applications');
           if (!col) return null;
-          return stripMongoId(await col.findOne({ slug: slug.toLowerCase() })) as Application | null;
+          return stripMongoId(await col.findOne({ slug: mongoEq(slug.toLowerCase()) })) as Application | null;
         },
         { cacheKey: `slug:${slug.toLowerCase()}` }
       );
@@ -1529,7 +1562,7 @@ export const ResilientStore = {
         async () => {
           const col = await getMongoCollection<Application>('applications');
           if (!col) return [];
-          const docs = await col.find({ ownerUserId }).sort({ updatedAt: -1 }).toArray();
+          const docs = await col.find({ ownerUserId: mongoEq(ownerUserId) }).sort({ updatedAt: -1 }).toArray();
           return docs.map((d) => stripMongoId(d) as Application);
         },
         { cacheKey: `owner:${ownerUserId}` }
@@ -1560,6 +1593,7 @@ export const ResilientStore = {
         recordKey: app.id,
         doc: app,
         allowFkSkip: true,
+        parentPendingKeys: [`users:${app.ownerUserId}`],
         pgWrite: () =>
           prisma.application.upsert({
             where: { id: app.id },
@@ -1589,7 +1623,11 @@ export const ResilientStore = {
         }
       }
       const col = await getMongoCollection<Application>('applications');
-      if (col) await col.deleteMany({ id });
+      if (col) await col.deleteMany({ id: mongoEq(id) });
+      const ssoCol = await getMongoCollection<ApplicationSsoConnection>('application_sso_connections');
+      if (ssoCol) await ssoCol.deleteMany({ applicationId: mongoEq(id) });
+      const wlCol = await getMongoCollection<ApplicationWaitlistEntry>('application_waitlist_entries');
+      if (wlCol) await wlCol.deleteMany({ applicationId: mongoEq(id) });
       if (!handledByPg) recordPendingSync('applications', id, 'delete');
     },
   },
@@ -1603,7 +1641,7 @@ export const ResilientStore = {
         async () => {
           const col = await getMongoCollection<ApplicationEnvironment>('application_environments');
           if (!col) return [];
-          const docs = await col.find({ applicationId }).sort({ createdAt: 1 }).toArray();
+          const docs = await col.find({ applicationId: mongoEq(applicationId) }).sort({ createdAt: 1 }).toArray();
           return docs.map((d) => stripMongoId(d) as ApplicationEnvironment);
         },
         { cacheKey: `app:${applicationId}` }
@@ -1618,6 +1656,7 @@ export const ResilientStore = {
         recordKey: envDoc.id,
         doc: envDoc,
         allowFkSkip: true,
+        parentPendingKeys: [`applications:${envDoc.applicationId}`],
         pgWrite: () =>
           prisma.applicationEnvironment.upsert({
             where: { id: envDoc.id },
@@ -1637,7 +1676,7 @@ export const ResilientStore = {
         async () => {
           const col = await getMongoCollection<ApplicationAuthenticationConfig>('application_authentication_configs');
           if (!col) return null;
-          return stripMongoId(await col.findOne({ applicationId })) as ApplicationAuthenticationConfig | null;
+          return stripMongoId(await col.findOne({ applicationId: mongoEq(applicationId) })) as ApplicationAuthenticationConfig | null;
         },
         { cacheKey: `app:${applicationId}` }
       );
@@ -1651,6 +1690,7 @@ export const ResilientStore = {
         uniqueField: 'applicationId',
         doc: cfg,
         allowFkSkip: true,
+        parentPendingKeys: [`applications:${cfg.applicationId}`],
         pgWrite: () =>
           prisma.applicationAuthenticationConfig.upsert({
             where: { applicationId: cfg.applicationId },
@@ -1664,6 +1704,9 @@ export const ResilientStore = {
               methodGoogle: cfg.methodGoogle,
               mfaEnabled: cfg.mfaEnabled,
               mfaRequired: cfg.mfaRequired,
+              accessMode: cfg.accessMode,
+              allowlistEnabled: cfg.allowlistEnabled,
+              allowlistIdentifiers: cfg.allowlistIdentifiers,
               version: cfg.version,
             },
           }),
@@ -1680,7 +1723,7 @@ export const ResilientStore = {
         async () => {
           const col = await getMongoCollection<ApplicationBranding>('application_brandings');
           if (!col) return null;
-          return stripMongoId(await col.findOne({ applicationId })) as ApplicationBranding | null;
+          return stripMongoId(await col.findOne({ applicationId: mongoEq(applicationId) })) as ApplicationBranding | null;
         },
         { cacheKey: `app:${applicationId}` }
       );
@@ -1694,7 +1737,7 @@ export const ResilientStore = {
         async () => {
           const col = await getMongoCollection<ApplicationBranding>('application_brandings');
           if (!col) return null;
-          return stripMongoId(await col.findOne({ organizationId })) as ApplicationBranding | null;
+          return stripMongoId(await col.findOne({ organizationId: mongoEq(organizationId) })) as ApplicationBranding | null;
         },
         { cacheKey: `org:${organizationId}` }
       );
@@ -1707,6 +1750,10 @@ export const ResilientStore = {
         recordKey: branding.id,
         doc: branding,
         allowFkSkip: true,
+        parentPendingKeys: [
+          branding.applicationId ? `applications:${branding.applicationId}` : null,
+          branding.organizationId ? `organizations:${branding.organizationId}` : null,
+        ],
         pgWrite: () =>
           prisma.applicationBranding.upsert({
             where: { id: branding.id },
@@ -1732,6 +1779,179 @@ export const ResilientStore = {
     },
   },
 
+  ssoConnections: {
+    async listByApplication(applicationId: string): Promise<ApplicationSsoConnection[]> {
+      const rows = await readWithFailover(
+        'ssoConnections.listByApp',
+        'application_sso_connections',
+        () =>
+          prisma.applicationSsoConnection.findMany({
+            where: { applicationId },
+            orderBy: { provider: 'asc' },
+          }),
+        async () => {
+          const col = await getMongoCollection<ApplicationSsoConnection>('application_sso_connections');
+          if (!col) return [];
+          const docs = await col.find({ applicationId: mongoEq(applicationId) }).sort({ provider: 1 }).toArray();
+          return docs.map((d) => stripMongoId(d) as ApplicationSsoConnection);
+        },
+        { cacheKey: `app:${applicationId}` }
+      );
+      return rows ?? [];
+    },
+
+    async findByApplicationAndProvider(
+      applicationId: string,
+      provider: string
+    ): Promise<ApplicationSsoConnection | null> {
+      const normalized = provider.toLowerCase().trim();
+      return readWithFailover(
+        'ssoConnections.findOne',
+        'application_sso_connections',
+        () =>
+          prisma.applicationSsoConnection.findUnique({
+            where: { applicationId_provider: { applicationId, provider: normalized } },
+          }),
+        async () => {
+          const col = await getMongoCollection<ApplicationSsoConnection>('application_sso_connections');
+          if (!col) return null;
+          return stripMongoId(
+            await col.findOne({ applicationId: mongoEq(applicationId), provider: mongoEq(normalized) })
+          ) as ApplicationSsoConnection | null;
+        },
+        { cacheKey: `app:${applicationId}:${normalized}` }
+      );
+    },
+
+    async upsert(conn: ApplicationSsoConnection): Promise<ApplicationSsoConnection> {
+      return writeEntityWithFailover({
+        context: 'ssoConnections.upsert',
+        collection: 'application_sso_connections',
+        recordKey: conn.id,
+        doc: conn,
+        allowFkSkip: true,
+        parentPendingKeys: [`applications:${conn.applicationId}`],
+        pgWrite: () =>
+          prisma.applicationSsoConnection.upsert({
+            where: {
+              applicationId_provider: {
+                applicationId: conn.applicationId,
+                provider: conn.provider,
+              },
+            },
+            create: conn,
+            update: {
+              type: conn.type,
+              enabled: conn.enabled,
+              useCustomCredentials: conn.useCustomCredentials,
+              customClientId: conn.customClientId,
+              customClientSecretEncrypted: conn.customClientSecretEncrypted,
+              customClientSecretMask: conn.customClientSecretMask,
+              customAppName: conn.customAppName,
+              allowedDomains: conn.allowedDomains,
+              scopes: conn.scopes,
+              alwaysSelectAccount: conn.alwaysSelectAccount,
+              linkEmailToExisting: conn.linkEmailToExisting,
+              version: conn.version,
+            },
+          }),
+      });
+    },
+  },
+
+  waitlistEntries: {
+    async listByApplication(applicationId: string): Promise<ApplicationWaitlistEntry[]> {
+      const rows = await readWithFailover(
+        'waitlistEntries.listByApp',
+        'application_waitlist_entries',
+        () =>
+          prisma.applicationWaitlistEntry.findMany({
+            where: { applicationId },
+            orderBy: { createdAt: 'desc' },
+          }),
+        async () => {
+          const col = await getMongoCollection<ApplicationWaitlistEntry>('application_waitlist_entries');
+          if (!col) return [];
+          const docs = await col.find({ applicationId: mongoEq(applicationId) }).sort({ createdAt: -1 }).toArray();
+          return docs.map((d) => stripMongoId(d) as ApplicationWaitlistEntry);
+        },
+        { cacheKey: `app:${applicationId}` }
+      );
+      return rows ?? [];
+    },
+
+    async findByApplicationAndEmail(
+      applicationId: string,
+      email: string
+    ): Promise<ApplicationWaitlistEntry | null> {
+      const normalized = email.toLowerCase().trim();
+      return readWithFailover(
+        'waitlistEntries.findOne',
+        'application_waitlist_entries',
+        () =>
+          prisma.applicationWaitlistEntry.findUnique({
+            where: { applicationId_email: { applicationId, email: normalized } },
+          }),
+        async () => {
+          const col = await getMongoCollection<ApplicationWaitlistEntry>('application_waitlist_entries');
+          if (!col) return null;
+          return stripMongoId(
+            await col.findOne({ applicationId: mongoEq(applicationId), email: mongoEq(normalized) })
+          ) as ApplicationWaitlistEntry | null;
+        },
+        { cacheKey: `app:${applicationId}:${normalized}` }
+      );
+    },
+
+    async upsert(entry: ApplicationWaitlistEntry): Promise<ApplicationWaitlistEntry> {
+      return writeEntityWithFailover({
+        context: 'waitlistEntries.upsert',
+        collection: 'application_waitlist_entries',
+        recordKey: entry.id,
+        doc: entry,
+        allowFkSkip: true,
+        parentPendingKeys: [`applications:${entry.applicationId}`],
+        pgWrite: () =>
+          prisma.applicationWaitlistEntry.upsert({
+            where: {
+              applicationId_email: {
+                applicationId: entry.applicationId,
+                email: entry.email,
+              },
+            },
+            create: entry,
+            update: {
+              firstName: entry.firstName,
+              lastName: entry.lastName,
+              status: entry.status,
+              version: entry.version,
+            },
+          }),
+      });
+    },
+
+    async deleteById(id: string): Promise<void> {
+      ReadCache.invalidateRelated('application_waitlist_entries');
+      let handledByPg = false;
+      if (shouldTryPostgres()) {
+        try {
+          await withTimeout(
+            prisma.applicationWaitlistEntry.deleteMany({ where: { id } }),
+            writeTimeoutMs,
+            'Postgres waitlistEntries.delete'
+          );
+          handledByPg = true;
+        } catch (err) {
+          if (!isPostgresTransientError(err)) throw err;
+          handlePostgresFailure(err, 'waitlistEntries.delete');
+        }
+      }
+      const col = await getMongoCollection<ApplicationWaitlistEntry>('application_waitlist_entries');
+      if (col) await col.deleteMany({ id: mongoEq(id) });
+      if (!handledByPg) recordPendingSync('application_waitlist_entries', id, 'delete');
+    },
+  },
+
   services: {
     async findByClientId(oauthClientId: string): Promise<Service | null> {
       return readWithFailover(
@@ -1741,7 +1961,7 @@ export const ResilientStore = {
         async () => {
           const col = await getMongoCollection<Service>('services');
           if (!col) return null;
-          return stripMongoId(await col.findOne({ oauthClientId })) as Service | null;
+          return stripMongoId(await col.findOne({ oauthClientId: mongoEq(oauthClientId) })) as Service | null;
         },
         { cacheKey: `client:${oauthClientId}` }
       );
@@ -1755,7 +1975,7 @@ export const ResilientStore = {
         async () => {
           const col = await getMongoCollection<Service>('services');
           if (!col) return null;
-          return stripMongoId(await col.findOne({ appname })) as Service | null;
+          return stripMongoId(await col.findOne({ appname: mongoEq(appname) })) as Service | null;
         },
         { cacheKey: `appname:${appname}` }
       );
@@ -1769,7 +1989,7 @@ export const ResilientStore = {
         async () => {
           const col = await getMongoCollection<Service>('services');
           if (!col) return [];
-          const docs = await col.find({ organizationId }).sort({ createdAt: 1 }).toArray();
+          const docs = await col.find({ organizationId: mongoEq(organizationId) }).sort({ createdAt: 1 }).toArray();
           return docs.map((d) => stripMongoId(d) as Service);
         },
         { cacheKey: `org:${organizationId}` }
@@ -1784,6 +2004,11 @@ export const ResilientStore = {
         recordKey: svc.id,
         doc: svc,
         allowFkSkip: true,
+        parentPendingKeys: [
+          `organizations:${svc.organizationId}`,
+          svc.applicationId ? `applications:${svc.applicationId}` : null,
+          `oauth_clients:${svc.oauthClientId}`,
+        ],
         pgWrite: () =>
           prisma.service.upsert({
             where: { id: svc.id },
@@ -1811,7 +2036,7 @@ export const ResilientStore = {
         async () => {
           const col = await getMongoCollection<ServiceAccess>('service_accesses');
           if (!col) return null;
-          return stripMongoId(await col.findOne({ serviceId, userId })) as ServiceAccess | null;
+          return stripMongoId(await col.findOne({ serviceId: mongoEq(serviceId), userId: mongoEq(userId) })) as ServiceAccess | null;
         },
         { cacheKey: `su:${serviceId}:${userId}` }
       );
@@ -1827,7 +2052,7 @@ export const ResilientStore = {
         async () => {
           const col = await getMongoCollection<ServiceAccess>('service_accesses');
           if (!col) return [];
-          const docs = await col.find({ serviceId: { $in: serviceIds } }).toArray();
+          const docs = await col.find({ serviceId: mongoIn(serviceIds) }).toArray();
           return docs.map((d) => stripMongoId(d) as ServiceAccess);
         },
         { cacheKey: key }
@@ -1842,6 +2067,7 @@ export const ResilientStore = {
         recordKey: `${access.serviceId}:${access.userId}`,
         doc: access,
         allowFkSkip: true,
+        parentPendingKeys: [`services:${access.serviceId}`, `users:${access.userId}`],
         mongoFilter: { serviceId: access.serviceId, userId: access.userId },
         pgWrite: () =>
           prisma.serviceAccess.upsert({
@@ -1868,7 +2094,7 @@ export const ResilientStore = {
         async () => {
           const col = await getMongoCollection<ApplicationCredential>('application_credentials');
           if (!col) return null;
-          return stripMongoId(await col.findOne({ secretHash })) as ApplicationCredential | null;
+          return stripMongoId(await col.findOne({ secretHash: mongoEq(secretHash) })) as ApplicationCredential | null;
         },
         { cacheKey: `hash:${secretHash}` }
       );
@@ -1884,7 +2110,7 @@ export const ResilientStore = {
         async () => {
           const col = await getMongoCollection<ApplicationCredential>('application_credentials');
           if (!col) return [];
-          const docs = await col.find({ clientId: { $in: clientIds } }).sort({ createdAt: -1 }).toArray();
+          const docs = await col.find({ clientId: mongoIn(clientIds) }).sort({ createdAt: -1 }).toArray();
           return docs.map((d) => stripMongoId(d) as ApplicationCredential);
         },
         { cacheKey: key }
@@ -1899,6 +2125,10 @@ export const ResilientStore = {
         recordKey: cred.id,
         doc: cred,
         allowFkSkip: true,
+        parentPendingKeys: [
+          `oauth_clients:${cred.clientId}`,
+          `application_environments:${cred.environmentId}`,
+        ],
         pgWrite: () =>
           prisma.applicationCredential.upsert({
             where: { id: cred.id },
@@ -1923,7 +2153,7 @@ export const ResilientStore = {
         async () => {
           const col = await getMongoCollection<OAuthClient>('oauth_clients');
           if (!col) return null;
-          return stripMongoId(await col.findOne({ clientId })) as OAuthClient | null;
+          return stripMongoId(await col.findOne({ clientId: mongoEq(clientId) })) as OAuthClient | null;
         },
         { cacheKey: `cid:${clientId}` }
       );
@@ -1943,7 +2173,7 @@ export const ResilientStore = {
           const col = await getMongoCollection<OAuthClient>('oauth_clients');
           if (!col) return null;
           return stripMongoId(
-            await col.findOne({ $or: [{ clientId: trimmed }, { appname: trimmed }] })
+            await col.findOne({ $or: [{ clientId: mongoEq(trimmed) }, { appname: mongoEq(trimmed) }] })
           ) as OAuthClient | null;
         },
         { cacheKey: `idOrApp:${trimmed}` }
@@ -1958,7 +2188,7 @@ export const ResilientStore = {
         async () => {
           const col = await getMongoCollection<OAuthClient>('oauth_clients');
           if (!col) return [];
-          const docs = await col.find({ organizationId }).sort({ createdAt: 1 }).toArray();
+          const docs = await col.find({ organizationId: mongoEq(organizationId) }).sort({ createdAt: 1 }).toArray();
           return docs.map((d) => stripMongoId(d) as OAuthClient);
         },
         { cacheKey: `org:${organizationId}` }
@@ -1974,7 +2204,7 @@ export const ResilientStore = {
         async () => {
           const col = await getMongoCollection<OAuthClient>('oauth_clients');
           if (!col) return [];
-          const docs = await col.find({ applicationId }).sort({ createdAt: 1 }).toArray();
+          const docs = await col.find({ applicationId: mongoEq(applicationId) }).sort({ createdAt: 1 }).toArray();
           return docs.map((d) => stripMongoId(d) as OAuthClient);
         },
         { cacheKey: `app:${applicationId}` }
@@ -1990,7 +2220,7 @@ export const ResilientStore = {
         async () => {
           const col = await getMongoCollection<OAuthClient>('oauth_clients');
           if (!col) return [];
-          const docs = await col.find({ ownerUserId, organizationId: null }).sort({ createdAt: -1 }).toArray();
+          const docs = await col.find({ ownerUserId: mongoEq(ownerUserId), organizationId: null }).sort({ createdAt: -1 }).toArray();
           return docs.map((d) => stripMongoId(d) as OAuthClient);
         },
         { cacheKey: `owner:${ownerUserId}` }
@@ -2022,6 +2252,12 @@ export const ResilientStore = {
         uniqueField: 'clientId',
         doc: client,
         allowFkSkip: true,
+        parentPendingKeys: [
+          client.organizationId ? `organizations:${client.organizationId}` : null,
+          client.applicationId ? `applications:${client.applicationId}` : null,
+          client.environmentId ? `application_environments:${client.environmentId}` : null,
+          client.ownerUserId ? `users:${client.ownerUserId}` : null,
+        ],
         pgWrite: () =>
           prisma.oAuthClient.upsert({
             where: { clientId: client.clientId },
@@ -2056,7 +2292,9 @@ export const ResilientStore = {
         async () => {
           const col = await getMongoCollection<OAuthConsent>('oauth_consents');
           if (!col) return null;
-          return stripMongoId(await col.findOne({ userId, clientId })) as OAuthConsent | null;
+          return stripMongoId(
+            await col.findOne({ userId: mongoEq(userId), clientId: mongoEq(clientId) })
+          ) as OAuthConsent | null;
         },
         { cacheKey: `uc:${userId}:${clientId}` }
       );
@@ -2080,6 +2318,7 @@ export const ResilientStore = {
         recordKey: doc.id,
         doc,
         allowFkSkip: true,
+        parentPendingKeys: [`users:${doc.userId}`, `oauth_clients:${doc.clientId}`],
         mongoFilter: { userId, clientId },
         pgWrite: () =>
           prisma.oAuthConsent.upsert({
@@ -2104,9 +2343,9 @@ export const ResilientStore = {
           const consentsCol = await getMongoCollection<OAuthConsent>('oauth_consents');
           const clientsCol = await getMongoCollection<OAuthClient>('oauth_clients');
           if (!consentsCol) return [];
-          const consents = await consentsCol.find({ userId, revokedAt: null }).sort({ updatedAt: -1 }).toArray();
+          const consents = await consentsCol.find({ userId: mongoEq(userId), revokedAt: null }).sort({ updatedAt: -1 }).toArray();
           const clientIds = consents.map((c) => c.clientId);
-          const clients = clientsCol && clientIds.length > 0 ? await clientsCol.find({ clientId: { $in: clientIds } }).toArray() : [];
+          const clients = clientsCol && clientIds.length > 0 ? await clientsCol.find({ clientId: mongoIn(clientIds) }).toArray() : [];
           const clientMap = new Map(clients.map((cl) => [cl.clientId, stripMongoId(cl) as OAuthClient]));
           return consents.map((c) => ({ ...(stripMongoId(c) as OAuthConsent), client: clientMap.get(c.clientId) ?? null }));
         },
@@ -2145,9 +2384,9 @@ export const ResilientStore = {
         const consentsCol = await getMongoCollection<OAuthConsent>('oauth_consents');
         const refreshCol = await getMongoCollection('oauth_refresh_tokens');
         const appSessCol = await getMongoCollection<ApplicationSession>('application_sessions');
-        if (refreshCol) await refreshCol.updateMany({ userId, clientId, revokedAt: null }, { $set: { revokedAt } });
-        if (appSessCol) await appSessCol.updateMany({ userId, clientId, revokedAt: null }, { $set: { revokedAt } });
-        if (consentsCol) await consentsCol.deleteMany({ userId, clientId });
+        if (refreshCol) await refreshCol.updateMany({ userId: mongoEq(userId), clientId: mongoEq(clientId), revokedAt: null }, { $set: { revokedAt } });
+        if (appSessCol) await appSessCol.updateMany({ userId: mongoEq(userId), clientId: mongoEq(clientId), revokedAt: null }, { $set: { revokedAt } });
+        if (consentsCol) await consentsCol.deleteMany({ userId: mongoEq(userId), clientId: mongoEq(clientId) });
       })();
 
       if (handledByPg) {
@@ -2192,6 +2431,7 @@ export const ResilientStore = {
         recordKey: doc.id,
         doc,
         allowFkSkip: true,
+        parentPendingKeys: [`users:${doc.userId}`, `oauth_clients:${doc.clientId}`],
         pgWrite: () => prisma.oAuthAuthorizationCode.create({ data: doc }),
       });
     },
@@ -2205,9 +2445,9 @@ export const ResilientStore = {
           const codesCol = await getMongoCollection<OAuthAuthorizationCode>('oauth_authorization_codes');
           const usersCol = await getMongoCollection<User>('users');
           if (!codesCol || !usersCol) return null;
-          const codeDoc = stripMongoId(await codesCol.findOne({ codeHash })) as OAuthAuthorizationCode | null;
+          const codeDoc = stripMongoId(await codesCol.findOne({ codeHash: mongoEq(codeHash) })) as OAuthAuthorizationCode | null;
           if (!codeDoc) return null;
-          const user = stripMongoId(await usersCol.findOne({ id: codeDoc.userId })) as User | null;
+          const user = stripMongoId(await usersCol.findOne({ id: mongoEq(codeDoc.userId) })) as User | null;
           return user ? { ...codeDoc, user } : null;
         }
       );
@@ -2235,7 +2475,7 @@ export const ResilientStore = {
 
       const mongoWork = (async () => {
         const col = await getMongoCollection<OAuthAuthorizationCode>('oauth_authorization_codes');
-        if (col) await col.updateOne({ id }, { $set: { usedAt } });
+        if (col) await col.updateOne({ id: mongoEq(id) }, { $set: { usedAt } });
       })();
 
       if (handledByPg) {
@@ -2273,6 +2513,7 @@ export const ResilientStore = {
         uniqueField: 'tokenHash',
         doc,
         allowFkSkip: true,
+        parentPendingKeys: [`users:${doc.userId}`, `oauth_clients:${doc.clientId}`],
         pgWrite: () => prisma.oAuthRefreshToken.create({ data: doc }),
       });
     },
@@ -2286,9 +2527,9 @@ export const ResilientStore = {
           const col = await getMongoCollection<OAuthRefreshToken>('oauth_refresh_tokens');
           const uCol = await getMongoCollection<User>('users');
           if (!col || !uCol) return null;
-          const doc = stripMongoId(await col.findOne({ tokenHash })) as OAuthRefreshToken | null;
+          const doc = stripMongoId(await col.findOne({ tokenHash: mongoEq(tokenHash) })) as OAuthRefreshToken | null;
           if (!doc) return null;
-          const user = stripMongoId(await uCol.findOne({ id: doc.userId })) as User | null;
+          const user = stripMongoId(await uCol.findOne({ id: mongoEq(doc.userId) })) as User | null;
           return user ? { ...doc, user } : null;
         }
       );
@@ -2311,7 +2552,7 @@ export const ResilientStore = {
         }
       }
       const col = await getMongoCollection<OAuthRefreshToken>('oauth_refresh_tokens');
-      if (col) await col.updateOne({ id }, { $set: { revokedAt, replacedByTokenHash } });
+      if (col) await col.updateOne({ id: mongoEq(id) }, { $set: sanitizeMongoDoc({ revokedAt, replacedByTokenHash }) });
       if (!handledByPg) {
         recordPendingSync('oauth_refresh_tokens', tokenHash, 'upsert', {
           tokenHash,
@@ -2337,7 +2578,16 @@ export const ResilientStore = {
         }
       }
       const col = await getMongoCollection<OAuthRefreshToken>('oauth_refresh_tokens');
-      if (col) await col.updateMany(where, { $set: { revokedAt } });
+      if (col) {
+        await col.updateMany(
+          {
+            userId: mongoEq(userId),
+            revokedAt: null,
+            ...(clientId ? { clientId: mongoEq(clientId) } : {}),
+          },
+          { $set: { revokedAt } }
+        );
+      }
     },
   },
 
@@ -2349,6 +2599,7 @@ export const ResilientStore = {
         recordKey: doc.id,
         doc,
         allowFkSkip: true,
+        parentPendingKeys: [`users:${doc.userId}`, `oauth_clients:${doc.clientId}`],
         pgWrite: () => prisma.applicationSession.create({ data: doc }),
       });
     },
@@ -2361,7 +2612,7 @@ export const ResilientStore = {
         async () => {
           const col = await getMongoCollection<ApplicationSession>('application_sessions');
           if (!col) return null;
-          return stripMongoId(await col.findOne({ id })) as ApplicationSession | null;
+          return stripMongoId(await col.findOne({ id: mongoEq(id) })) as ApplicationSession | null;
         },
         { cacheKey: `id:${id}`, ttlMs: 10_000 }
       );
@@ -2381,7 +2632,12 @@ export const ResilientStore = {
           const col = await getMongoCollection<ApplicationSession>('application_sessions');
           if (!col) return [];
           const docs = await col
-            .find({ userId, revokedAt: null, expiresAt: { $gt: now }, ...(clientId ? { clientId } : {}) })
+            .find({
+              userId: mongoEq(userId),
+              revokedAt: null,
+              expiresAt: { $gt: now },
+              ...(clientId ? { clientId: mongoEq(clientId) } : {}),
+            })
             .sort({ lastActiveAt: -1 })
             .toArray();
           return docs.map((d) => stripMongoId(d) as ApplicationSession);
@@ -2407,7 +2663,7 @@ export const ResilientStore = {
           const col = await getMongoCollection<ApplicationSession>('application_sessions');
           if (!col) return [];
           const docs = await col
-            .find({ clientId: { $in: clientIds }, revokedAt: null, expiresAt: { $gt: now } })
+            .find({ clientId: mongoIn(clientIds), revokedAt: null, expiresAt: { $gt: now } })
             .sort({ lastActiveAt: -1 })
             .toArray();
           return docs.map((d) => stripMongoId(d) as ApplicationSession);
@@ -2436,7 +2692,12 @@ export const ResilientStore = {
         }
       }
       const col = await getMongoCollection<ApplicationSession>('application_sessions');
-      if (col) await col.updateMany(where, { $set: { revokedAt } });
+      if (col) {
+        await col.updateMany(
+          { id: mongoEq(id), revokedAt: null, ...(userId ? { userId: mongoEq(userId) } : {}) },
+          { $set: { revokedAt } }
+        );
+      }
       if (!handledByPg) recordPendingSync('application_sessions', id, 'upsert', { revokedAt });
       return true;
     },
@@ -2459,7 +2720,10 @@ export const ResilientStore = {
       }
       const col = await getMongoCollection<ApplicationSession>('application_sessions');
       if (col) {
-        const mr = await col.updateMany({ userId, clientId, revokedAt: null }, { $set: { revokedAt } });
+        const mr = await col.updateMany(
+          { userId: mongoEq(userId), clientId: mongoEq(clientId), revokedAt: null },
+          { $set: { revokedAt } }
+        );
         if (mr.modifiedCount > count) count = mr.modifiedCount;
       }
       return count;
@@ -2483,7 +2747,7 @@ export const ResilientStore = {
       }
       const col = await getMongoCollection<ApplicationSession>('application_sessions');
       if (col) {
-        const mr = await col.updateMany({ userId, revokedAt: null }, { $set: { revokedAt } });
+        const mr = await col.updateMany({ userId: mongoEq(userId), revokedAt: null }, { $set: { revokedAt } });
         if (mr.modifiedCount > count) count = mr.modifiedCount;
       }
       return count;
@@ -2526,8 +2790,8 @@ export const ResilientStore = {
             (async () => {
               const col = await getMongoCollection<EmailVerificationToken>('email_verification_tokens');
               if (col) {
-                await col.updateMany({ userId, usedAt: null }, { $set: { usedAt: now } });
-                await col.updateOne({ id: created.id }, { $set: created }, { upsert: true });
+                await col.updateMany({ userId: mongoEq(userId), usedAt: null }, { $set: { usedAt: now } });
+                await col.updateOne({ id: mongoEq(created.id) }, { $set: sanitizeMongoDoc(created) }, { upsert: true });
               }
             })()
           );
@@ -2542,8 +2806,8 @@ export const ResilientStore = {
 
       const col = await getMongoCollection<EmailVerificationToken>('email_verification_tokens');
       if (!col) throw new Error('Both PostgreSQL and MongoDB are unavailable.');
-      await col.updateMany({ userId, usedAt: null }, { $set: { usedAt: now } });
-      await col.insertOne(doc);
+      await col.updateMany({ userId: mongoEq(userId), usedAt: null }, { $set: { usedAt: now } });
+      await col.insertOne(sanitizeMongoDoc(doc));
       recordPendingSync('email_verification_tokens', doc.id, 'upsert', doc as unknown as Record<string, unknown>);
       return doc;
     },
@@ -2580,15 +2844,15 @@ export const ResilientStore = {
           if (!col || !usersCol) return null;
           let rec: EmailVerificationToken | null = null;
           if (isOtp) {
-            rec = stripMongoId(await col.findOne({ otpCode: identifier, usedAt: null }, { sort: { createdAt: -1 } })) as EmailVerificationToken | null;
+            rec = stripMongoId(await col.findOne({ otpCode: mongoEq(identifier), usedAt: null }, { sort: { createdAt: -1 } })) as EmailVerificationToken | null;
             if (!rec) {
-              rec = stripMongoId(await col.findOne({ otpCode: identifier }, { sort: { createdAt: -1 } })) as EmailVerificationToken | null;
+              rec = stripMongoId(await col.findOne({ otpCode: mongoEq(identifier) }, { sort: { createdAt: -1 } })) as EmailVerificationToken | null;
             }
           } else {
-            rec = stripMongoId(await col.findOne({ tokenHash })) as EmailVerificationToken | null;
+            rec = stripMongoId(await col.findOne({ tokenHash: mongoEq(tokenHash) })) as EmailVerificationToken | null;
           }
           if (!rec) return null;
-          const user = stripMongoId(await usersCol.findOne({ id: rec.userId })) as User | null;
+          const user = stripMongoId(await usersCol.findOne({ id: mongoEq(rec.userId) })) as User | null;
           return user ? { ...rec, user } : null;
         }
       );
@@ -2601,16 +2865,16 @@ export const ResilientStore = {
       if (shouldTryPostgres() && !pendingSyncMap.has(`users:${userId}`)) {
         const start = Date.now();
         try {
-          await withTimeout(
+          const [tokRes, usrRes] = await withTimeout(
             prisma.$transaction([
-              prisma.emailVerificationToken.update({ where: { id: tokenId }, data: { usedAt: now } }),
-              prisma.user.update({ where: { id: userId }, data: { emailVerified: true, emailVerifiedAt: now } }),
+              prisma.emailVerificationToken.updateMany({ where: { id: tokenId }, data: { usedAt: now } }),
+              prisma.user.updateMany({ where: { id: userId }, data: { emailVerified: true, emailVerifiedAt: now } }),
             ]),
             writeTimeoutMs,
             'Postgres verificationTokens.markVerified'
           );
           markPostgresHealth(true, Date.now() - start);
-          handledByPg = true;
+          handledByPg = tokRes.count > 0 && usrRes.count > 0;
         } catch (err) {
           if (!isPostgresTransientError(err)) throw err;
           handlePostgresFailure(err, 'verificationTokens.markVerified');
@@ -2620,9 +2884,9 @@ export const ResilientStore = {
       const mongoWork = (async () => {
         const col = await getMongoCollection<EmailVerificationToken>('email_verification_tokens');
         const usersCol = await getMongoCollection<User>('users');
-        if (col) await col.updateOne({ id: tokenId }, { $set: { usedAt: now } });
+        if (col) await col.updateOne({ id: mongoEq(tokenId) }, { $set: { usedAt: now } });
         if (usersCol) {
-          await usersCol.updateOne({ id: userId }, { $set: { emailVerified: true, emailVerifiedAt: now, updatedAt: now } });
+          await usersCol.updateOne({ id: mongoEq(userId) }, { $set: { emailVerified: true, emailVerifiedAt: now, updatedAt: now } });
         }
       })();
 
@@ -2650,7 +2914,7 @@ export const ResilientStore = {
         try {
           const col = await getMongoCollection<AuditLogDoc>('audit_logs');
           if (col) {
-            await col.insertOne(doc);
+            await col.insertOne(sanitizeMongoDoc(doc));
             markMongoHealth(true);
           }
         } catch (err) {
@@ -2661,7 +2925,10 @@ export const ResilientStore = {
         }
       })();
 
-      if (shouldTryPostgres()) {
+      const actorPending =
+        (doc.actorUserId && pendingSyncMap.has(`users:${doc.actorUserId}`)) ||
+        (doc.actorSuperAdminId && pendingSyncMap.has(`superadmin_users:${doc.actorSuperAdminId}`));
+      if (shouldTryPostgres() && !actorPending) {
         void (async () => {
           try {
             await prisma.auditLog.create({
@@ -2693,7 +2960,7 @@ export const ResilientStore = {
         const col = await getMongoCollection<AuditLogDoc>('audit_logs');
         if (col) {
           const docs = await col
-            .find({ $or: [{ actorUserId: userId }, { resourceId: userId, resourceType: 'USER' }] })
+            .find({ $or: [{ actorUserId: mongoEq(userId) }, { resourceId: mongoEq(userId), resourceType: 'USER' }] })
             .sort({ timestamp: -1 })
             .limit(limit)
             .toArray();
@@ -2738,7 +3005,7 @@ export const ResilientStore = {
         const col = await getMongoCollection<AuditLogDoc>('audit_logs');
         if (col) {
           const docs = await col
-            .find({ actorUserId: userId, resourceType: 'OAUTH_CLIENT', resourceId: clientId })
+            .find({ actorUserId: mongoEq(userId), resourceType: 'OAUTH_CLIENT', resourceId: mongoEq(clientId) })
             .sort({ timestamp: -1 })
             .limit(limit)
             .toArray();
@@ -2783,7 +3050,7 @@ export const ResilientStore = {
       try {
         const col = await getMongoCollection<AuditLogDoc>('audit_logs');
         if (col) {
-          const docs = await col.find({ resourceId: { $in: resourceIds } }).sort({ timestamp: -1 }).limit(limit).toArray();
+          const docs = await col.find({ resourceId: mongoIn(resourceIds) }).sort({ timestamp: -1 }).limit(limit).toArray();
           if (docs.length > 0) return docs.map((d) => stripMongoId(d) as AuditLogDoc);
         }
       } catch {
@@ -2828,7 +3095,7 @@ export const ResilientStore = {
         const uCol = await getMongoCollection<User>('users');
         const saCol = await getMongoCollection<SuperAdminUser>('superadmin_users');
         if (col) {
-          const filter: Record<string, any> = action ? { action } : {};
+          const filter: Record<string, any> = action ? { action: mongoEq(action) } : {};
           const [docs, total] = await Promise.all([
             col.find(filter).sort({ timestamp: -1 }).skip(offset).limit(limit).toArray(),
             col.countDocuments(filter),
@@ -2837,8 +3104,8 @@ export const ResilientStore = {
             const actorIds = docs.map((d) => d.actorUserId).filter((x): x is string => Boolean(x));
             const saIds = docs.map((d) => d.actorSuperAdminId).filter((x): x is string => Boolean(x));
             const [users, superAdmins] = await Promise.all([
-              uCol && actorIds.length > 0 ? uCol.find({ id: { $in: actorIds } }).toArray() : Promise.resolve([]),
-              saCol && saIds.length > 0 ? saCol.find({ id: { $in: saIds } }).toArray() : Promise.resolve([]),
+              uCol && actorIds.length > 0 ? uCol.find({ id: mongoIn(actorIds) }).toArray() : Promise.resolve([]),
+              saCol && saIds.length > 0 ? saCol.find({ id: mongoIn(saIds) }).toArray() : Promise.resolve([]),
             ]);
             const uMap = new Map(users.map((u) => [u.id, { id: u.id, email: u.email, firstName: u.firstName, lastName: u.lastName }]));
             const saMap = new Map(superAdmins.map((sa) => [sa.id, { id: sa.id, email: sa.email, firstName: sa.firstName, lastName: sa.lastName }]));

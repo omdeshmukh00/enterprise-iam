@@ -144,18 +144,25 @@ export class OAuthService {
     const scopeString = scopes.join(' ');
     const issuer = process.env.OIDC_ISSUER || env.APP_BASE_URL || 'http://localhost:5000';
     const accessExpiresIn = 900;
+    const subjectId = String(user.id);
+    const userEmail = String(user.email);
+    const userNameClaim = user.username ? String(user.username) : null;
+    const userEmailVerified = Boolean(user.emailVerified);
+    const userFirstName = String(user.firstName || '');
+    const userLastName = String(user.lastName || '');
+    const userRoleClaim = String(user.role);
 
     const accessToken = signJwt(
       {
-        sub: user.id,
+        sub: subjectId,
         client_id: client.clientId,
         appname: client.appname ?? null,
         application_id: client.applicationId ?? null,
         app_sid: appSession.id,
         scope: scopeString,
-        email: user.email,
-        username: user.username ?? null,
-        role: user.role,
+        email: userEmail,
+        username: userNameClaim,
+        role: userRoleClaim,
         ...orgClaims,
       },
       {
@@ -168,14 +175,14 @@ export class OAuthService {
     const idExpiresIn = 300;
     const idToken = signJwt(
       {
-        sub: user.id,
-        email: user.email,
-        username: user.username ?? null,
-        email_verified: user.emailVerified,
-        name: `${user.firstName} ${user.lastName}`.trim(),
-        given_name: user.firstName,
-        family_name: user.lastName,
-        role: user.role,
+        sub: subjectId,
+        email: userEmail,
+        username: userNameClaim,
+        email_verified: userEmailVerified,
+        name: `${userFirstName} ${userLastName}`.trim(),
+        given_name: userFirstName,
+        family_name: userLastName,
+        role: userRoleClaim,
         app_sid: appSession.id,
         appname: client.appname ?? null,
         application_id: client.applicationId ?? null,

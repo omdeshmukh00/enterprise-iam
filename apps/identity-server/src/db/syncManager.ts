@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { prisma } from '../config/database.js';
 import { logger } from '../utils/logger.js';
-import { getMongoCollection, markPostgresHealth } from './mongo.js';
+import { getMongoCollection, markPostgresHealth, mongoEq, sanitizeMongoDoc } from './mongo.js';
 
 export interface PersistentSyncItem {
   id: string;
@@ -99,23 +99,27 @@ export async function persistSyncQueueItem(item: PersistentSyncItem): Promise<vo
     const col = await getMongoCollection<PersistentSyncItem>('database_sync_queue');
     if (col) {
       await col.updateOne(
-        { collection: item.collection, recordKey: item.recordKey, status: 'PENDING' },
         {
-          $set: {
+          collection: mongoEq(item.collection),
+          recordKey: mongoEq(item.recordKey),
+          status: 'PENDING',
+        },
+        {
+          $set: sanitizeMongoDoc({
             operation: item.operation,
             payload: item.payload ?? null,
             version: item.version,
             status: 'PENDING',
             errorMessage: null,
             updatedAt: item.updatedAt,
-          },
-          $setOnInsert: {
+          }),
+          $setOnInsert: sanitizeMongoDoc({
             id: item.id,
             collection: item.collection,
             recordKey: item.recordKey,
             createdAt: item.createdAt,
             syncedAt: null,
-          },
+          }),
         },
         { upsert: true }
       );
@@ -187,7 +191,7 @@ async function resolveLatestMongoEntity(
   try {
     const col = await getMongoCollection(collection);
     if (!col) return raw;
-    const mongoDoc = await col.findOne({ id: recordKey });
+    const mongoDoc = await col.findOne({ id: mongoEq(recordKey) });
     if (!mongoDoc) return raw;
     const { _id, ...clean } = mongoDoc as Record<string, any>;
     const normalizedMongo = normalizeDates(clean);
@@ -220,8 +224,8 @@ async function applySyncItemToPostgres(item: PersistentSyncItem): Promise<void> 
         });
         if (!creator) {
           const saCol = await getMongoCollection('superadmin_users');
-          const creatorInMongo = saCol
-            ? await saCol.findOne({ id: sanitized.createdById }, { projection: { id: 1 } })
+          const creatorInMongo = saCol && typeof sanitized.createdById === 'string'
+            ? await saCol.findOne({ id: mongoEq(sanitized.createdById) }, { projection: { id: 1 } })
             : null;
           if (!creatorInMongo) {
             sanitized.createdById = null;
@@ -442,7 +446,11 @@ async function applySyncItemToPostgres(item: PersistentSyncItem): Promise<void> 
           data: { usedAt: existing.usedAt || raw.usedAt || null },
         });
       } else {
-        await prisma.emailVerificationToken.create({ data: raw as any });
+        const full = raw.tokenHash
+          ? raw
+          : await resolveFullDocForCreate('email_verification_tokens', item.recordKey, raw);
+        if (!full || !full.tokenHash) return;
+        await prisma.emailVerificationToken.create({ data: full as any });
       }
       return;
     }
@@ -475,7 +483,11 @@ async function applySyncItemToPostgres(item: PersistentSyncItem): Promise<void> 
           data: { usedAt: existing.usedAt || raw.usedAt || null },
         });
       } else {
-        await prisma.passwordResetToken.create({ data: raw as any });
+        const full = raw.tokenHash
+          ? raw
+          : await resolveFullDocForCreate('password_reset_tokens', item.recordKey, raw);
+        if (!full || !full.tokenHash) return;
+        await prisma.passwordResetToken.create({ data: full as any });
       }
       return;
     }
@@ -491,7 +503,11 @@ async function applySyncItemToPostgres(item: PersistentSyncItem): Promise<void> 
           data: { usedAt: existing.usedAt || raw.usedAt || null },
         });
       } else {
-        await prisma.superAdminPasswordResetToken.create({ data: raw as any });
+        const full = raw.tokenHash
+          ? raw
+          : await resolveFullDocForCreate('superadmin_password_reset_tokens', item.recordKey, raw);
+        if (!full || !full.tokenHash) return;
+        await prisma.superAdminPasswordResetToken.create({ data: full as any });
       }
       return;
     }
@@ -525,6 +541,40 @@ async function applySyncItemToPostgres(item: PersistentSyncItem): Promise<void> 
     case 'application_brandings': {
       if (!raw) return;
       await prisma.applicationBranding.upsert({ where: { id: raw.id }, create: raw as any, update: raw as any });
+      return;
+    }
+
+    case 'application_sso_connections': {
+      if (!raw) return;
+      await prisma.applicationSsoConnection.upsert({
+        where: {
+          applicationId_provider: {
+            applicationId: raw.applicationId,
+            provider: raw.provider,
+          },
+        },
+        create: raw as any,
+        update: raw as any,
+      });
+      return;
+    }
+
+    case 'application_waitlist_entries': {
+      if (item.operation === 'delete') {
+        await prisma.applicationWaitlistEntry.deleteMany({ where: { id: item.recordKey } });
+        return;
+      }
+      if (!raw) return;
+      await prisma.applicationWaitlistEntry.upsert({
+        where: {
+          applicationId_email: {
+            applicationId: raw.applicationId,
+            email: raw.email,
+          },
+        },
+        create: raw as any,
+        update: raw as any,
+      });
       return;
     }
 
@@ -606,6 +656,8 @@ const REPLAY_PRIORITY: Record<string, number> = {
   application_environments: 4,
   application_authentication_configs: 5,
   application_brandings: 6,
+  application_sso_connections: 6,
+  application_waitlist_entries: 6,
   memberships: 7,
   oauth_clients: 8,
   services: 9,
@@ -642,7 +694,7 @@ async function resolveFullDocForCreate(
 ): Promise<Record<string, any> | null> {
   const col = await getMongoCollection(collection);
   if (!col) return null;
-  const mongoDoc = await col.findOne({ id: recordKey });
+  const mongoDoc = await col.findOne({ id: mongoEq(recordKey) });
   if (!mongoDoc) return null;
   const { _id, ...clean } = mongoDoc as Record<string, any>;
   return normalizeDates({ ...clean, ...raw });
@@ -697,7 +749,7 @@ export async function replayPersistentQueue(
         const now = new Date();
         if (mongoQueueCol) {
           await mongoQueueCol.updateOne(
-            { id: item.id },
+            { id: mongoEq(item.id) },
             { $set: { status: 'SYNCED', syncedAt: now, updatedAt: now, errorMessage: null } }
           );
         }
@@ -730,20 +782,19 @@ export async function replayPersistentQueue(
         const msg = err instanceof Error ? err.message : String(err);
         if (isConflictReplayError(err)) {
           // Only drop orphaned child records or validation errors; never drop a live primary root entity still in MongoDB
-          const isPrimaryEntity =
+          const isRootEntity =
             item.collection === 'users' ||
             item.collection === 'superadmin_users' ||
-            item.collection === 'organizations' ||
-            item.collection === 'applications';
-          const col = isPrimaryEntity ? await getMongoCollection(item.collection) : null;
-          const stillInMongo = col ? await col.findOne({ id: item.recordKey }, { projection: { id: 1 } }) : null;
-          if (isPrimaryEntity && stillInMongo) {
+            item.collection === 'organizations';
+          const col = isRootEntity ? await getMongoCollection(item.collection) : null;
+          const stillInMongo = col ? await col.findOne({ id: mongoEq(item.recordKey) }, { projection: { id: 1 } }) : null;
+          if (isRootEntity && stillInMongo) {
             logger.warn(`Primary entity replay deferred due to transient dependency for ${item.collection}:${item.recordKey}`, {
               error: msg,
             });
             if (mongoQueueCol) {
               await mongoQueueCol.updateOne(
-                { id: item.id },
+                { id: mongoEq(item.id) },
                 { $set: { errorMessage: msg, updatedAt: new Date() } }
               );
             }
@@ -754,7 +805,7 @@ export async function replayPersistentQueue(
             });
             if (mongoQueueCol) {
               await mongoQueueCol.updateOne(
-                { id: item.id },
+                { id: mongoEq(item.id) },
                 { $set: { status: 'CONFLICT', errorMessage: msg, updatedAt: new Date() } }
               );
             }
@@ -765,7 +816,7 @@ export async function replayPersistentQueue(
           logger.warn(`Sync replay failed for ${item.collection}:${item.recordKey}`, { error: msg });
           if (mongoQueueCol) {
             await mongoQueueCol.updateOne(
-              { id: item.id },
+              { id: mongoEq(item.id) },
               { $set: { errorMessage: msg, updatedAt: new Date() } }
             );
           }

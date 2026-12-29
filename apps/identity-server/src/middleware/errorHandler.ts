@@ -2,6 +2,7 @@ import { Request, Response, NextFunction } from 'express';
 import { ZodError } from 'zod';
 import { env } from '../config/env.js';
 import { AppError } from '../utils/errors.js';
+import { invalidCsrfTokenError } from './csrf.js';
 import { logger } from '../utils/logger.js';
 
 export { AppError };
@@ -12,6 +13,17 @@ export const errorHandler = (
   res: Response,
   _next: NextFunction
 ): void => {
+  if (err === invalidCsrfTokenError || (err as { code?: string })?.code === 'CSRF_INVALID_TOKEN') {
+    res.status(403).json({
+      success: false,
+      error: {
+        code: 'CSRF_INVALID_TOKEN',
+        message: err.message || 'Invalid or missing CSRF token.',
+      },
+    });
+    return;
+  }
+
   if (err instanceof AppError) {
     res.status(err.statusCode).json({
       success: false,

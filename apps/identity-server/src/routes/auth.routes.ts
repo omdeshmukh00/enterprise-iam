@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { AuthController } from '../controllers/auth.controller.js';
 import { authenticate } from '../middleware/authenticate.js';
 import { validate } from '../middleware/validate.js';
-import { loginRateLimiter } from '../middleware/rateLimiter.js';
+import { apiRateLimiter, loginRateLimiter, oauthRateLimiter } from '../middleware/rateLimiter.js';
 import {
   registerSchema,
   loginSchema,
@@ -22,8 +22,9 @@ import {
 } from '../validators/auth.schema.js';
 
 const router: Router = Router();
+router.use(apiRateLimiter);
 
-router.post('/register', validate(registerSchema), AuthController.register);
+router.post('/register', oauthRateLimiter, validate(registerSchema), AuthController.register);
 router.post('/login', loginRateLimiter, validate(loginSchema), AuthController.login);
 router.post('/logout', authenticate, AuthController.logout);
 router.post('/logout-all', authenticate, AuthController.logoutAll);
@@ -48,14 +49,14 @@ router.post(
 );
 
 // Google Upstream OAuth Provider
-router.get('/google', AuthController.startGoogleOAuth);
-router.get('/google/callback', AuthController.googleOAuthCallback);
-router.post('/google/mock', validate(googleMockAuthSchema), AuthController.googleMockAuth);
+router.get('/google', oauthRateLimiter, AuthController.startGoogleOAuth);
+router.get('/google/callback', oauthRateLimiter, AuthController.googleOAuthCallback);
+router.post('/google/mock', oauthRateLimiter, validate(googleMockAuthSchema), AuthController.googleMockAuth);
 
-router.post('/verify-email', validate(verifyEmailSchema), AuthController.verifyEmail);
-router.post('/resend-verification', validate(resendVerificationSchema), AuthController.resendVerification);
+router.post('/verify-email', loginRateLimiter, validate(verifyEmailSchema), AuthController.verifyEmail);
+router.post('/resend-verification', oauthRateLimiter, validate(resendVerificationSchema), AuthController.resendVerification);
 
-router.post('/forgot-password', validate(forgotPasswordSchema), AuthController.forgotPassword);
-router.post('/reset-password', validate(resetPasswordSchema), AuthController.resetPassword);
+router.post('/forgot-password', loginRateLimiter, validate(forgotPasswordSchema), AuthController.forgotPassword);
+router.post('/reset-password', loginRateLimiter, validate(resetPasswordSchema), AuthController.resetPassword);
 
 export default router;

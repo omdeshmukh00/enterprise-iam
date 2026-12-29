@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { SuperAdminController } from '../controllers/superadmin.controller.js';
 import { authenticateSuperAdmin } from '../middleware/superAdminAuth.js';
 import { validate } from '../middleware/validate.js';
-import { loginRateLimiter } from '../middleware/rateLimiter.js';
+import { apiRateLimiter, loginRateLimiter } from '../middleware/rateLimiter.js';
 import {
   superAdminLoginSchema,
   superAdminOtpSendSchema,
@@ -20,6 +20,7 @@ import {
 } from '../validators/admin.schema.js';
 
 const router: Router = Router();
+router.use(apiRateLimiter);
 
 router.post('/login', loginRateLimiter, validate(superAdminLoginSchema), SuperAdminController.login);
 router.post('/otp/send', loginRateLimiter, validate(superAdminOtpSendSchema), SuperAdminController.sendOtp);
@@ -31,8 +32,8 @@ router.post(
   validate(superAdminTotpChallengeSchema),
   SuperAdminController.verifyTotpChallenge
 );
-router.post('/forgot-password', validate(superAdminForgotPasswordSchema), SuperAdminController.forgotPassword);
-router.post('/reset-password', validate(superAdminResetPasswordSchema), SuperAdminController.resetPassword);
+router.post('/forgot-password', loginRateLimiter, validate(superAdminForgotPasswordSchema), SuperAdminController.forgotPassword);
+router.post('/reset-password', loginRateLimiter, validate(superAdminResetPasswordSchema), SuperAdminController.resetPassword);
 
 router.post('/totp/setup', authenticateSuperAdmin, SuperAdminController.beginTotpSetup);
 router.post(

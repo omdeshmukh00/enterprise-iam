@@ -5,6 +5,8 @@ import {
   isPostgresHealthy,
   markPostgresHealth,
   markMongoHealth,
+  sanitizeMongoDoc,
+  sanitizeMongoFilter,
 } from './mongo.js';
 import {
   PersistentSyncItem,
@@ -26,7 +28,9 @@ export function isForeignKeyError(err: unknown): boolean {
 export let readTimeoutMs = env.DB_READ_TIMEOUT_MS || 5000;
 export let writeTimeoutMs = env.DB_WRITE_TIMEOUT_MS || 8000;
 let postgresRetryAfterMs = 0;
+let lastBackgroundReplayAtMs = 0;
 const POSTGRES_COOLDOWN_MS = 10_000;
+const BACKGROUND_REPLAY_COOLDOWN_MS = 2500;
 
 export const pendingSyncMap = new Map<string, PersistentSyncItem>();
 export const pendingCollections = new Set<string>();
@@ -39,6 +43,7 @@ export function setResilientTimeouts(options: { readMs?: number; writeMs?: numbe
 
 export function resetPostgresCircuitBreaker() {
   postgresRetryAfterMs = 0;
+  lastBackgroundReplayAtMs = 0;
   pendingSyncMap.clear();
   pendingCollections.clear();
   resetQueueHydrationFlag();
@@ -201,7 +206,8 @@ export async function readWithFailover<T>(
       const result = await withTimeout(pgFn(), readTimeoutMs, `Postgres ${context}`);
       markPostgresHealth(true, Date.now() - start);
       // Trigger non-blocking background replay when Postgres recovers and queue isn't empty
-      if (pendingSyncMap.size > 0) {
+      if (pendingSyncMap.size > 0 && Date.now() - lastBackgroundReplayAtMs > BACKGROUND_REPLAY_COOLDOWN_MS) {
+        lastBackgroundReplayAtMs = Date.now();
         void triggerSyncReplay();
       }
       if (result !== null) {
@@ -236,9 +242,11 @@ export function mirrorToMongo(collectionName: string, doc: Record<string, any>, 
     try {
       const col = await getMongoCollection(collectionName);
       if (!col) return;
+      const safeDoc = sanitizeMongoDoc(doc);
+      const safeFilter = sanitizeMongoFilter({ [uniqueField]: safeDoc[uniqueField] });
       await col.updateOne(
-        { [uniqueField]: doc[uniqueField] },
-        { $set: doc },
+        safeFilter,
+        { $set: safeDoc },
         { upsert: true }
       );
       markMongoHealth(true);
@@ -260,11 +268,21 @@ export async function writeEntityWithFailover<T extends Record<string, any>>(opt
   pgWrite: () => Promise<T>;
   mongoFilter?: Record<string, unknown>;
   allowFkSkip?: boolean;
+  parentPendingKeys?: Array<string | null | undefined>;
 }): Promise<T> {
   const uniqueField = options.uniqueField || 'id';
   ReadCache.invalidateRelated(options.collection);
 
-  if (shouldTryPostgres()) {
+  const parentKeys = (options.parentPendingKeys ?? []).filter((k): k is string => Boolean(k));
+  let hasPendingParent = parentKeys.some((k) => pendingSyncMap.has(k));
+
+  if (hasPendingParent && shouldTryPostgres() && Date.now() - lastBackgroundReplayAtMs > 1000) {
+    lastBackgroundReplayAtMs = Date.now();
+    await triggerSyncReplay();
+    hasPendingParent = parentKeys.some((k) => pendingSyncMap.has(k));
+  }
+
+  if (shouldTryPostgres() && !hasPendingParent) {
     const start = Date.now();
     try {
       const saved = await withTimeout(
@@ -288,8 +306,10 @@ export async function writeEntityWithFailover<T extends Record<string, any>>(opt
 
   const col = await getMongoCollection<T>(options.collection);
   if (!col) throw new Error('Both PostgreSQL and MongoDB are unavailable.');
-  const filter = options.mongoFilter || { [uniqueField]: options.doc[uniqueField] };
-  await col.updateOne(filter as any, { $set: options.doc as any }, { upsert: true });
+  const safeDoc = sanitizeMongoDoc(options.doc);
+  const rawFilter = options.mongoFilter || { [uniqueField]: safeDoc[uniqueField] };
+  const safeFilter = sanitizeMongoFilter(rawFilter);
+  await col.updateOne(safeFilter as any, { $set: safeDoc as any }, { upsert: true });
   const version = typeof options.doc.version === 'number' ? options.doc.version : 1;
   recordPendingSync(
     options.collection,

@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { Router, Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { authenticate } from '../middleware/authenticate.js';
+import { apiRateLimiter } from '../middleware/rateLimiter.js';
 import { validate } from '../middleware/validate.js';
 import { ResilientStore } from '../db/resilientStore.js';
 import { AuthorizationService } from '../services/authorization.service.js';
@@ -13,14 +14,16 @@ import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from '.
 import { env } from '../config/env.js';
 
 const router: Router = Router();
+router.use(apiRateLimiter);
 router.use(authenticate);
 
 function slugify(input: string, fallbackPrefix = 'app'): string {
   const s = input
     .toLowerCase()
     .trim()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '');
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean)
+    .join('-');
   return s || `${fallbackPrefix}-${Date.now()}`;
 }
 

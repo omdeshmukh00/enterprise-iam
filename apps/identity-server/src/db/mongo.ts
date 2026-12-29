@@ -103,6 +103,8 @@ async function ensureMongoIndexes(db: Db): Promise<void> {
       db.collection('application_environments').createIndex({ id: 1 }, { unique: true }),
       db.collection('application_authentication_configs').createIndex({ applicationId: 1 }, { unique: true }),
       db.collection('application_brandings').createIndex({ id: 1 }, { unique: true }),
+      db.collection('application_sso_connections').createIndex({ applicationId: 1, provider: 1 }, { unique: true }),
+      db.collection('application_waitlist_entries').createIndex({ applicationId: 1, email: 1 }, { unique: true }),
       db.collection('services').createIndex({ id: 1 }, { unique: true }),
       db.collection('services').createIndex({ appname: 1 }, { unique: true }),
       db.collection('service_accesses').createIndex({ serviceId: 1, userId: 1 }, { unique: true }),
@@ -162,6 +164,7 @@ export async function getMongoDb(): Promise<Db | null> {
 
         client.on('close', () => {
           mongoHealthyState = false;
+          mongoClient = null;
         });
         client.on('topologyDescriptionChanged', (event) => {
           const hasWritable = Array.from(event.newDescription.servers.values()).some(
@@ -255,6 +258,56 @@ export async function checkMongoHealth(timeoutMs = 2000): Promise<DbHealthStatus
     mongoClient = null;
     return lastMongoCheck;
   }
+}
+
+export function mongoStr(value: string): string {
+  if (typeof value !== 'string') {
+    throw new TypeError('Expected string value for MongoDB query');
+  }
+  return String(value);
+}
+
+export function mongoEq(value: string): { $eq: string } {
+  return { $eq: mongoStr(value) };
+}
+
+export function mongoIn(values: string[]): { $in: string[] } {
+  return { $in: values.map((v) => mongoStr(v)) };
+}
+
+export function sanitizeMongoDoc<T>(value: T): T {
+  if (value === null || value === undefined || typeof value !== 'object') {
+    return value;
+  }
+  if (value instanceof Date || Buffer.isBuffer(value)) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeMongoDoc(item)) as unknown as T;
+  }
+  const clean: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+    if (key.startsWith('$') || key.includes('.')) {
+      continue;
+    }
+    clean[key] = sanitizeMongoDoc(val);
+  }
+  return clean as T;
+}
+
+export function sanitizeMongoFilter(filter: Record<string, unknown>): Record<string, unknown> {
+  const safe: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(filter)) {
+    if (key.startsWith('$') || key.includes('.')) {
+      continue;
+    }
+    if (typeof val === 'string') {
+      safe[key] = { $eq: mongoStr(val) };
+    } else if (val === null || typeof val === 'number' || typeof val === 'boolean' || val instanceof Date) {
+      safe[key] = val;
+    }
+  }
+  return safe;
 }
 
 export async function closeMongo(): Promise<void> {

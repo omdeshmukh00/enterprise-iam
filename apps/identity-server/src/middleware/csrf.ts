@@ -1,86 +1,73 @@
+import crypto from 'crypto';
 import { Request, Response, NextFunction } from 'express';
+import { doubleCsrf } from 'csrf-csrf';
 import { env } from '../config/env.js';
-import { ForbiddenError } from '../utils/errors.js';
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+export const CSRF_COOKIE_NAME = 'identityhub_csrf';
+export const CSRF_SID_COOKIE_NAME = 'identityhub_csrf_sid';
 
-/**
- * CSRF Protection Strategy:
- * 1. Checks that state-changing requests (POST, PUT, PATCH, DELETE) have a valid Origin or Referer
- *    originating from allowed application origins.
- * 2. Accepts custom client headers (e.g. X-Requested-With, X-IdentityHub-Action) which modern browsers
- *    do not permit cross-origin attackers to set without explicit CORS authorization.
- */
-export function csrfProtection(req: Request, _res: Response, next: NextFunction) {
-  if (SAFE_METHODS.has(req.method)) {
-    return next();
-  }
+const csrfSecret = crypto
+  .createHash('sha256')
+  .update(env.SECURITY_SECRET || env.APP_ENCRYPTION_KEY || env.DATABASE_URL)
+  .digest('hex');
 
-  // Skip CSRF checks in test environment
-  if (env.NODE_ENV === 'test') {
-    return next();
-  }
-
-  // Skip CSRF checks for server-to-server OAuth/SDK endpoints or Bearer token API calls
-  if (
-    req.path === '/oauth/token' ||
-    req.path === '/oauth/app-logout' ||
-    req.path === '/.well-known/jwks.json' ||
-    req.path.startsWith('/api/sdk') ||
-    req.headers.authorization?.startsWith('Bearer ')
-  ) {
-    return next();
-  }
-
-  const origin = req.headers.origin;
-  const referer = req.headers.referer;
-  const customHeader = req.headers['x-requested-with'] || req.headers['x-identityhub-client'];
-
-  // If a recognized custom AJAX header is present, browser preflight CORS protects the request
-  if (customHeader) {
-    return next();
-  }
-
-  const allowedOrigins = [
-    ...env.CORS_ALLOWED_ORIGINS,
-    env.FRONTEND_URL,
-    env.APP_BASE_URL,
-    'http://localhost:5000',
-  ];
-
-  // If origin is provided and not literal "null", validate strictly against allowed origins
-  if (origin && origin !== 'null') {
-    if (allowedOrigins.includes(origin)) {
-      return next();
+const {
+  invalidCsrfTokenError,
+  generateCsrfToken,
+  doubleCsrfProtection,
+} = doubleCsrf({
+  getSecret: () => csrfSecret,
+  getSessionIdentifier: (req: Request) => {
+    const sid = req.cookies?.[CSRF_SID_COOKIE_NAME];
+    return typeof sid === 'string' && sid.length > 0 ? sid : 'identityhub-stateless';
+  },
+  cookieName: CSRF_COOKIE_NAME,
+  cookieOptions: {
+    sameSite: env.COOKIE_SAME_SITE,
+    secure: env.COOKIE_SECURE,
+    path: '/',
+    httpOnly: true,
+    ...(env.COOKIE_DOMAIN ? { domain: env.COOKIE_DOMAIN } : {}),
+  },
+  ignoredMethods: ['GET', 'HEAD', 'OPTIONS'],
+  getCsrfTokenFromRequest: (req: Request) => {
+    const headerToken = req.headers['x-csrf-token'];
+    return typeof headerToken === 'string' ? headerToken : undefined;
+  },
+  errorConfig: {
+    statusCode: 403,
+    message: 'Cross-Site Request Forgery (CSRF) blocked: Invalid or missing CSRF token.',
+    code: 'CSRF_INVALID_TOKEN',
+  },
+  skipCsrfProtection: (req: Request) => {
+    if (env.NODE_ENV === 'test') {
+      return true;
     }
-    return next(new ForbiddenError('Cross-Site Request Forgery (CSRF) blocked: Invalid request origin.', 'CSRF_INVALID_ORIGIN'));
-  }
-
-  // If origin is absent or "null", check referer against allowed origins
-  if (referer) {
-    const isAllowedReferer = allowedOrigins.some((allowed) => referer.startsWith(allowed));
-    if (isAllowedReferer) {
-      return next();
+    if (SAFE_METHODS.has(req.method)) {
+      return true;
     }
-    return next(new ForbiddenError('Cross-Site Request Forgery (CSRF) blocked: Invalid request referer.', 'CSRF_INVALID_REFERER'));
-  }
+    // Skip CSRF checks for server-to-server OAuth/SDK endpoints or Bearer token API calls
+    if (
+      req.path === '/oauth/token' ||
+      req.path === '/oauth/app-logout' ||
+      req.path === '/oauth/revoke' ||
+      req.path === '/.well-known/jwks.json' ||
+      req.path.startsWith('/api/sdk') ||
+      req.headers.authorization?.startsWith('Bearer ')
+    ) {
+      return true;
+    }
+    return false;
+  },
+});
 
-  // Internal OAuth consent & login forms rendered directly by Identity Server
-  if (req.path === '/oauth/consent' || req.path === '/oauth/login') {
-    return next();
-  }
+export {
+  invalidCsrfTokenError,
+  generateCsrfToken,
+  doubleCsrfProtection,
+};
 
-  // If request contains session cookies but no origin/referer/custom header, reject
-  const cookieName = env.SSO_SESSION_COOKIE_NAME || env.SESSION_COOKIE_NAME || 'identityhub_sso_session';
-  const superAdminCookieName =
-    env.SUPERADMIN_SESSION_COOKIE_NAME || 'identityhub_superadmin_session';
-  if (
-    req.cookies?.[cookieName] ||
-    req.cookies?.[env.SESSION_COOKIE_NAME] ||
-    req.cookies?.[superAdminCookieName]
-  ) {
-    return next(new ForbiddenError('Cross-Site Request Forgery (CSRF) blocked: Missing required origin verification.', 'CSRF_MISSING_ORIGIN'));
-  }
-
-  next();
+export function csrfProtection(req: Request, res: Response, next: NextFunction): void {
+  return doubleCsrfProtection(req, res, next);
 }

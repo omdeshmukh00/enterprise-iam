@@ -5,11 +5,13 @@ import { ConsentService } from '../services/consent.service.js';
 import { SessionService } from '../services/session.service.js';
 import { AuthorizationService } from '../services/authorization.service.js';
 import { ResilientStore } from '../db/resilientStore.js';
+import { apiRateLimiter } from '../middleware/rateLimiter.js';
 import { env } from '../config/env.js';
 import { ForbiddenError } from '../utils/errors.js';
 import { getClientIp, getUserAgent } from '../utils/helpers.js';
 
 const router: Router = Router();
+router.use(apiRateLimiter);
 
 function getCentralSessionToken(req: Request): string | undefined {
   const cookieName = env.SSO_SESSION_COOKIE_NAME || env.SESSION_COOKIE_NAME || 'identityhub_sso_session';

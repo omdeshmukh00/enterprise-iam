@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { OrganizationController } from '../controllers/organization.controller.js';
 import { authenticate } from '../middleware/authenticate.js';
 import { tenantGuard } from '../middleware/authorize.js';
+import { apiRateLimiter } from '../middleware/rateLimiter.js';
 import { validate } from '../middleware/validate.js';
 import {
   createOrganizationSchema,
@@ -12,6 +13,7 @@ import {
 
 const router: Router = Router();
 
+router.use(apiRateLimiter);
 router.use(authenticate);
 
 // Self-service tenant list & creation

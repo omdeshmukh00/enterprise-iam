@@ -3,8 +3,10 @@ import { getJwks } from '../crypto/keys.js';
 import { verifyJwt } from '../crypto/jwt.js';
 import { ResilientStore } from '../db/resilientStore.js';
 import { AuthorizationService } from '../services/authorization.service.js';
+import { apiRateLimiter } from '../middleware/rateLimiter.js';
 
 const router: Router = Router();
+router.use(apiRateLimiter);
 
 const ISSUER = process.env.OIDC_ISSUER || 'http://localhost:5000';
 

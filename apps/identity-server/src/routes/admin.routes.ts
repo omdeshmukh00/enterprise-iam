@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { AdminController } from '../controllers/admin.controller.js';
 import { SuperAdminController } from '../controllers/superadmin.controller.js';
 import { authenticateSuperAdmin, authorizeSuperAdmin } from '../middleware/superAdminAuth.js';
+import { apiRateLimiter } from '../middleware/rateLimiter.js';
 import { validate } from '../middleware/validate.js';
 import {
   adminUpdateStatusSchema,
@@ -14,6 +15,7 @@ import {
 
 const router: Router = Router();
 
+router.use(apiRateLimiter);
 router.use(authenticateSuperAdmin, authorizeSuperAdmin(['VIEWER', 'MANAGER', 'SUPERADMIN']));
 
 // Read-only observability & directory views (VIEWER, MANAGER, SUPERADMIN)

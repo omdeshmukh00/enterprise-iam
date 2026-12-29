@@ -19,8 +19,7 @@ import applicationRoutes from './routes/application.routes.js';
 import sdkRoutes from './routes/sdk.routes.js';
 import { errorHandler } from './middleware/errorHandler.js';
 import { NotFoundError } from './utils/errors.js';
-import { csrfProtection } from './middleware/csrf.js';
-import { apiRateLimiter } from './middleware/rateLimiter.js';
+import { doubleCsrfProtection } from './middleware/csrf.js';
 import { logger } from './utils/logger.js';
 
 const app: Express = express();
@@ -86,11 +85,8 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   next();
 });
 
-// General API rate limiter
-app.use(apiRateLimiter);
-
-// CSRF Defense for state-changing operations
-app.use(csrfProtection);
+// CSRF Defense for state-changing operations (double-submit HMAC cookie)
+app.use(doubleCsrfProtection);
 
 // Mount Application Routes
 app.use('/', healthRoutes);

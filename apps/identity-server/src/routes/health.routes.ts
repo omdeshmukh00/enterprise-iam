@@ -5,9 +5,11 @@ import { getLastSyncAt } from '../db/syncManager.js';
 import { getPendingSyncCount, ResilientStore } from '../db/resilientStore.js';
 import { ReadCache } from '../db/readCache.js';
 import { EmailService } from '../services/email.service.js';
+import { apiRateLimiter } from '../middleware/rateLimiter.js';
 import { env } from '../config/env.js';
 
 const router: Router = Router();
+router.use(apiRateLimiter);
 
 router.get('/health', (_req: Request, res: Response) => {
   res.status(200).json({

@@ -6,9 +6,11 @@ import { verifyJwt } from '../crypto/jwt.js';
 import { hashToken } from '../utils/tokens.js';
 import { toSafeUser } from '../utils/helpers.js';
 import { AppError, ForbiddenError, UnauthorizedError } from '../utils/errors.js';
+import { apiRateLimiter } from '../middleware/rateLimiter.js';
 import { env } from '../config/env.js';
 
 const router: Router = Router();
+router.use(apiRateLimiter);
 const ISSUER = process.env.OIDC_ISSUER || env.APP_BASE_URL || 'http://localhost:5000';
 
 async function authenticateSdkSecret(req: Request) {

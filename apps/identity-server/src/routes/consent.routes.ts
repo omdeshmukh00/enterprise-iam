@@ -1,10 +1,12 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { authenticate } from '../middleware/authenticate.js';
+import { apiRateLimiter } from '../middleware/rateLimiter.js';
 import { ConsentService } from '../services/consent.service.js';
 import { getClientIp, getUserAgent } from '../utils/helpers.js';
 
 const router: Router = Router();
 
+router.use(apiRateLimiter);
 router.use(authenticate);
 
 /**

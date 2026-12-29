@@ -1,11 +1,13 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { authenticateSuperAdmin, authorizeSuperAdmin } from '../middleware/superAdminAuth.js';
+import { apiRateLimiter } from '../middleware/rateLimiter.js';
 import { ClientService } from '../services/client.service.js';
 import { AuditService } from '../services/audit.service.js';
 import { getClientIp, getUserAgent } from '../utils/helpers.js';
 
 const router: Router = Router();
 
+router.use(apiRateLimiter);
 router.use(authenticateSuperAdmin);
 
 /**
