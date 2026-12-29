@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState } from 'react';
-import { Check, Copy, Loader2, Mail, ShieldCheck, Smartphone } from 'lucide-react';
+import { Check, Copy, KeyRound, Loader2, Mail, ShieldCheck, Smartphone } from 'lucide-react';
 import { useToast } from '@identityhub/ui';
 import { adminApi, type SuperAdminProfile } from '@/lib/api';
 
@@ -16,10 +16,22 @@ export function SuperAdminAccountSection({
 }: SuperAdminAccountSectionProps) {
   const { notify } = useToast();
 
-  // Change Email state
+  // Change Email (OTP verified) state
   const [newEmail, setNewEmail] = useState(currentAdmin.email);
   const [emailPassword, setEmailPassword] = useState('');
+  const [emailOtpCode, setEmailOtpCode] = useState('');
+  const [emailOtpSentTo, setEmailOtpSentTo] = useState<string | null>(null);
+  const [sendingEmailOtp, setSendingEmailOtp] = useState(false);
   const [savingEmail, setSavingEmail] = useState(false);
+
+  // Change Password (OTP verified) state
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [pwOtpCode, setPwOtpCode] = useState('');
+  const [pwOtpSent, setPwOtpSent] = useState(false);
+  const [sendingPwOtp, setSendingPwOtp] = useState(false);
+  const [savingPw, setSavingPw] = useState(false);
 
   // TOTP enrollment state
   const [setupData, setSetupData] = useState<{
@@ -33,21 +45,90 @@ export function SuperAdminAccountSection({
   const [mfaLoading, setMfaLoading] = useState(false);
   const [copiedSecret, setCopiedSecret] = useState(false);
 
+  const handleSendEmailOtp = async () => {
+    setSendingEmailOtp(true);
+    try {
+      const res = await adminApi.sendOwnEmailOtp({
+        newEmail: newEmail.trim(),
+        currentPassword: emailPassword,
+      });
+      setEmailOtpSentTo(newEmail.trim());
+      setEmailOtpCode('');
+      notify(res.message, 'success');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Unable to dispatch OTP.', 'error');
+    } finally {
+      setSendingEmailOtp(false);
+    }
+  };
+
   const handleChangeEmail = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!emailOtpSentTo) {
+      await handleSendEmailOtp();
+      return;
+    }
     setSavingEmail(true);
     try {
       const res = await adminApi.changeOwnEmail({
         newEmail: newEmail.trim(),
         currentPassword: emailPassword,
+        otpCode: emailOtpCode.trim(),
       });
       setEmailPassword('');
+      setEmailOtpCode('');
+      setEmailOtpSentTo(null);
       notify(`Email updated to ${res.superAdmin.email}.`, 'success');
       await onUpdated(res.superAdmin);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Unable to update email.', 'error');
     } finally {
       setSavingEmail(false);
+    }
+  };
+
+  const handleSendPwOtp = async () => {
+    setSendingPwOtp(true);
+    try {
+      const res = await adminApi.sendOwnPasswordOtp({ currentPassword });
+      setPwOtpSent(true);
+      setPwOtpCode('');
+      notify(res.message, 'success');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Unable to dispatch OTP.', 'error');
+    } finally {
+      setSendingPwOtp(false);
+    }
+  };
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pwOtpSent) {
+      await handleSendPwOtp();
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      notify('New passwords do not match.', 'error');
+      return;
+    }
+    setSavingPw(true);
+    try {
+      const res = await adminApi.changeOwnPassword({
+        currentPassword,
+        newPassword,
+        confirmPassword,
+        otpCode: pwOtpCode.trim(),
+      });
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      setPwOtpCode('');
+      setPwOtpSent(false);
+      notify(res.message, 'success');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Unable to update password.', 'error');
+    } finally {
+      setSavingPw(false);
     }
   };
 
@@ -112,7 +193,7 @@ export function SuperAdminAccountSection({
         </div>
         <p className="text-xs text-[#71717A]">
           Update your sign-in email inside <code className="font-mono">superadmin_users</code>.
-          Confirm your current password to apply changes.
+          Confirm your current password and verify the 6-digit OTP sent to the new address.
         </p>
 
         <div className="space-y-3 text-xs">
@@ -121,9 +202,10 @@ export function SuperAdminAccountSection({
             <input
               type="email"
               required
+              disabled={Boolean(emailOtpSentTo)}
               value={newEmail}
               onChange={(e) => setNewEmail(e.target.value)}
-              className="w-full px-3 py-2 rounded-lg border border-[#E4E4E7] bg-white"
+              className="w-full px-3 py-2 rounded-lg border border-[#E4E4E7] bg-white disabled:bg-[#F6F6F6]"
             />
           </div>
           <div className="space-y-1">
@@ -131,22 +213,185 @@ export function SuperAdminAccountSection({
             <input
               type="password"
               required
+              disabled={Boolean(emailOtpSentTo)}
               value={emailPassword}
               onChange={(e) => setEmailPassword(e.target.value)}
               placeholder="Confirm current password"
-              className="w-full px-3 py-2 rounded-lg border border-[#E4E4E7] bg-white"
+              className="w-full px-3 py-2 rounded-lg border border-[#E4E4E7] bg-white disabled:bg-[#F6F6F6]"
             />
           </div>
+          {emailOtpSentTo && (
+            <div className="p-3 rounded-xl bg-[#F6F6F6] border border-[#E4E4E7] space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-[#18181B]">
+                  6-digit OTP sent to <strong className="font-mono">{emailOtpSentTo}</strong>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEmailOtpSentTo(null);
+                    setEmailOtpCode('');
+                  }}
+                  className="text-[11px] text-[#71717A] hover:text-[#18181B]"
+                >
+                  Edit email
+                </button>
+              </div>
+              <input
+                type="text"
+                inputMode="numeric"
+                maxLength={6}
+                required
+                value={emailOtpCode}
+                onChange={(e) => setEmailOtpCode(e.target.value.replace(/\D/g, ''))}
+                placeholder="000000"
+                className="w-full px-3 py-2 text-center font-mono text-sm tracking-[0.35em] rounded-lg border border-[#E4E4E7] bg-white"
+              />
+            </div>
+          )}
         </div>
 
-        <button
-          type="submit"
-          disabled={savingEmail}
-          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#6C47FF] hover:bg-[#5935E8] text-white text-xs font-semibold disabled:opacity-50"
-        >
-          {savingEmail && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-          <span>Update my email</span>
-        </button>
+        <div className="flex items-center gap-2">
+          {emailOtpSentTo && (
+            <button
+              type="button"
+              disabled={sendingEmailOtp}
+              onClick={handleSendEmailOtp}
+              className="px-3 py-2 rounded-lg border border-[#E4E4E7] bg-white hover:bg-[#EFEFEF] text-xs font-medium text-[#18181B]"
+            >
+              Resend OTP
+            </button>
+          )}
+          <button
+            type="submit"
+            disabled={sendingEmailOtp || savingEmail}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#6C47FF] hover:bg-[#5935E8] text-white text-xs font-semibold disabled:opacity-50"
+          >
+            {(sendingEmailOtp || savingEmail) && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+            <span>
+              {emailOtpSentTo
+                ? savingEmail
+                  ? 'Verifying...'
+                  : 'Verify OTP & Update Email'
+                : sendingEmailOtp
+                ? 'Sending OTP...'
+                : 'Send verification OTP'}
+            </span>
+          </button>
+        </div>
+      </form>
+
+      {/* Change Superadmin Password (OTP Verified) */}
+      <form
+        onSubmit={handleChangePassword}
+        className="bg-white border border-[#E4E4E7] rounded-[14px] p-6 space-y-4 shadow-2xs"
+      >
+        <div className="flex items-center gap-2">
+          <KeyRound className="w-4 h-4 text-[#6C47FF]" />
+          <h2 className="text-sm font-semibold text-[#18181B]">Change Superadmin Password</h2>
+        </div>
+        <p className="text-xs text-[#71717A]">
+          Confirm your current password and verify the 6-digit OTP sent to{' '}
+          <strong className="text-[#18181B]">{currentAdmin.email}</strong>.
+        </p>
+
+        <div className="space-y-3 text-xs">
+          <div className="space-y-1">
+            <label className="block font-medium text-[#18181B]">Current password</label>
+            <input
+              type="password"
+              required
+              disabled={pwOtpSent}
+              value={currentPassword}
+              onChange={(e) => setCurrentPassword(e.target.value)}
+              placeholder="Enter current password"
+              className="w-full px-3 py-2 rounded-lg border border-[#E4E4E7] bg-white disabled:bg-[#F6F6F6]"
+            />
+          </div>
+
+          {pwOtpSent && (
+            <>
+              <div className="p-3 rounded-xl bg-[#F6F6F6] border border-[#E4E4E7] space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium text-[#18181B]">6-digit OTP</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPwOtpSent(false);
+                      setPwOtpCode('');
+                    }}
+                    className="text-[11px] text-[#71717A] hover:text-[#18181B]"
+                  >
+                    Reset step
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={6}
+                  required
+                  value={pwOtpCode}
+                  onChange={(e) => setPwOtpCode(e.target.value.replace(/\D/g, ''))}
+                  placeholder="000000"
+                  className="w-full px-3 py-2 text-center font-mono text-sm tracking-[0.35em] rounded-lg border border-[#E4E4E7] bg-white"
+                />
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label className="block font-medium text-[#18181B]">New password</label>
+                  <input
+                    type="password"
+                    required
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    placeholder="Min 8 chars, Aa1!"
+                    className="w-full px-3 py-2 rounded-lg border border-[#E4E4E7] bg-white"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="block font-medium text-[#18181B]">Confirm password</label>
+                  <input
+                    type="password"
+                    required
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder="Repeat new password"
+                    className="w-full px-3 py-2 rounded-lg border border-[#E4E4E7] bg-white"
+                  />
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2">
+          {pwOtpSent && (
+            <button
+              type="button"
+              disabled={sendingPwOtp}
+              onClick={handleSendPwOtp}
+              className="px-3 py-2 rounded-lg border border-[#E4E4E7] bg-white hover:bg-[#EFEFEF] text-xs font-medium text-[#18181B]"
+            >
+              Resend OTP
+            </button>
+          )}
+          <button
+            type="submit"
+            disabled={sendingPwOtp || savingPw}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#6C47FF] hover:bg-[#5935E8] text-white text-xs font-semibold disabled:opacity-50"
+          >
+            {(sendingPwOtp || savingPw) && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+            <span>
+              {pwOtpSent
+                ? savingPw
+                  ? 'Verifying...'
+                  : 'Verify OTP & Update Password'
+                : sendingPwOtp
+                ? 'Sending OTP...'
+                : 'Send verification OTP'}
+            </span>
+          </button>
+        </div>
       </form>
 
       {/* Authenticator MFA */}

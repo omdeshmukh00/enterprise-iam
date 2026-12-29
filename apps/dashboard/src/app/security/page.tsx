@@ -28,6 +28,9 @@ export default function SecurityPage() {
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [pwOtpCode, setPwOtpCode] = useState('');
+  const [pwOtpSent, setPwOtpSent] = useState(false);
+  const [sendingPwOtp, setSendingPwOtp] = useState(false);
   const [changingPw, setChangingPw] = useState(false);
 
   const handleStartTotp = async () => {
@@ -86,8 +89,27 @@ export default function SecurityPage() {
     }
   };
 
+  const handleSendPwOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSendingPwOtp(true);
+    try {
+      const res = await dashboardApi.user.sendPasswordOtp({ currentPassword });
+      setPwOtpSent(true);
+      setPwOtpCode('');
+      notify(res.message, 'success');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Unable to send OTP.', 'error');
+    } finally {
+      setSendingPwOtp(false);
+    }
+  };
+
   const handleChangePw = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!pwOtpSent) {
+      await handleSendPwOtp(e);
+      return;
+    }
     if (newPassword !== confirmPassword) {
       notify('New passwords do not match.', 'error');
       return;
@@ -98,10 +120,13 @@ export default function SecurityPage() {
         currentPassword,
         newPassword,
         confirmPassword,
+        otpCode: pwOtpCode.trim(),
       });
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
+      setPwOtpCode('');
+      setPwOtpSent(false);
       notify(res.message, 'success');
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Unable to update password.', 'error');
@@ -261,49 +286,106 @@ export default function SecurityPage() {
           )}
         </div>
 
-        {/* Password Update Card */}
+        {/* Password Update Card (OTP Verified) */}
         <form
           onSubmit={handleChangePw}
           className="bg-white border border-[#E4E4E7] rounded-[14px] p-6 space-y-4 shadow-2xs"
         >
-          <div className="flex items-center gap-2 text-sm font-semibold text-[#18181B]">
-            <KeyRound className="w-4 h-4 text-[#6C47FF]" />
-            <span>Change password</span>
+          <div>
+            <div className="flex items-center gap-2 text-sm font-semibold text-[#18181B]">
+              <KeyRound className="w-4 h-4 text-[#6C47FF]" />
+              <span>Change password</span>
+            </div>
+            <p className="text-xs text-[#71717A] mt-0.5">
+              Verify your current password and enter the 6-digit OTP sent to {user?.email || 'your email'}.
+            </p>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <input
               type="password"
               required
+              disabled={pwOtpSent}
               value={currentPassword}
               onChange={(e) => setCurrentPassword(e.target.value)}
               placeholder="Current password"
-              className="px-3 py-2 rounded-lg border border-[#E4E4E7] text-xs"
+              className="px-3 py-2 rounded-lg border border-[#E4E4E7] text-xs disabled:bg-[#F6F6F6]"
             />
             <input
               type="password"
-              required
+              required={pwOtpSent}
+              disabled={!pwOtpSent}
               value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
               placeholder="New password"
-              className="px-3 py-2 rounded-lg border border-[#E4E4E7] text-xs"
+              className="px-3 py-2 rounded-lg border border-[#E4E4E7] text-xs disabled:bg-[#F6F6F6]"
             />
             <input
               type="password"
-              required
+              required={pwOtpSent}
+              disabled={!pwOtpSent}
               value={confirmPassword}
               onChange={(e) => setConfirmPassword(e.target.value)}
               placeholder="Confirm new password"
-              className="px-3 py-2 rounded-lg border border-[#E4E4E7] text-xs"
+              className="px-3 py-2 rounded-lg border border-[#E4E4E7] text-xs disabled:bg-[#F6F6F6]"
             />
           </div>
+
+          {pwOtpSent && (
+            <div className="p-4 rounded-xl bg-[#F6F6F6] border border-[#E4E4E7] flex flex-wrap items-center justify-between gap-3">
+              <div className="space-y-1">
+                <label className="block text-xs font-medium text-[#18181B]">
+                  6-digit Email OTP (sent to {user?.email})
+                </label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={6}
+                  required
+                  value={pwOtpCode}
+                  onChange={(e) => setPwOtpCode(e.target.value.replace(/\D/g, ''))}
+                  placeholder="000000"
+                  className="w-44 px-3 py-2 text-center font-mono text-sm tracking-[0.35em] rounded-lg border border-[#E4E4E7] bg-white"
+                />
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPwOtpSent(false);
+                    setPwOtpCode('');
+                  }}
+                  className="px-3 py-1.5 rounded-lg border border-[#E4E4E7] bg-white text-xs text-[#71717A] hover:text-[#18181B]"
+                >
+                  Reset step
+                </button>
+                <button
+                  type="button"
+                  disabled={sendingPwOtp}
+                  onClick={handleSendPwOtp}
+                  className="px-3 py-1.5 rounded-lg border border-[#E4E4E7] bg-white text-xs font-medium text-[#18181B]"
+                >
+                  Resend OTP
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="flex justify-end">
             <button
               type="submit"
-              disabled={changingPw}
-              className="px-4 py-2 rounded-lg bg-[#6C47FF] hover:bg-[#5935E8] text-white text-xs font-semibold inline-flex items-center gap-1.5"
+              disabled={sendingPwOtp || changingPw}
+              className="px-4 py-2 rounded-lg bg-[#6C47FF] hover:bg-[#5935E8] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
             >
-              {changingPw && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-              <span>{changingPw ? 'Updating...' : 'Update password'}</span>
+              {(sendingPwOtp || changingPw) && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              <span>
+                {pwOtpSent
+                  ? changingPw
+                    ? 'Verifying & Updating...'
+                    : 'Verify OTP & Update Password'
+                  : sendingPwOtp
+                  ? 'Sending OTP...'
+                  : 'Send verification OTP'}
+              </span>
             </button>
           </div>
         </form>

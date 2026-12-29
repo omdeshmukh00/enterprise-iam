@@ -7,6 +7,10 @@ export const metadata: Metadata = {
   title: 'IdentityHub — Administrative Console',
   description:
     'Platform governance for users, organizations, applications, security telemetry, and dual-database resilience.',
+  icons: {
+    icon: '/brand/identityhub-icon.png',
+    apple: '/brand/identityhub-icon.png',
+  },
 };
 
 export default function RootLayout({

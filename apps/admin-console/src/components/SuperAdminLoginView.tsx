@@ -11,10 +11,10 @@ import {
   Lock,
   Mail,
   RefreshCw,
-  Shield,
   ShieldCheck,
   Smartphone,
 } from 'lucide-react';
+import { IdentityHubMark } from '@identityhub/ui';
 import { adminApi, type SuperAdminProfile } from '@/lib/api';
 
 interface SuperAdminLoginViewProps {
@@ -140,9 +140,7 @@ export function SuperAdminLoginView({ onSuccess }: SuperAdminLoginViewProps) {
         <div className="h-1 w-full bg-[#6C47FF]" />
         <div className="p-7 space-y-5">
           <div className="text-center space-y-2">
-            <div className="w-10 h-10 rounded-xl bg-[#6C47FF] text-white flex items-center justify-center mx-auto shadow-xs">
-              <Shield className="w-5 h-5" />
-            </div>
+            <IdentityHubMark className="w-11 h-11 mx-auto" />
             <h1 className="text-lg font-semibold text-[#18181B]">
               {mfaToken ? 'Two-Factor Verification' : 'Superadmin Console'}
             </h1>

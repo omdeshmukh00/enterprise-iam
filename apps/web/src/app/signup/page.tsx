@@ -10,9 +10,9 @@ import {
   EyeOff,
   Loader2,
   Mail,
-  Shield,
   Smartphone,
 } from 'lucide-react';
+import { IdentityHubMark } from '@identityhub/ui';
 import { api, type OrgBranding, type TotpSetupPayload } from '@/lib/api';
 import { TotpEnrollmentCard } from '@/components/TotpEnrollmentCard';
 
@@ -144,12 +144,7 @@ function SignupContent() {
                 className="w-10 h-10 rounded-xl object-cover mx-auto mb-2 border border-[#E4E4E7]"
               />
             ) : (
-              <div
-                className="w-9 h-9 rounded-xl text-white flex items-center justify-center mx-auto mb-2"
-                style={{ backgroundColor: primaryColor }}
-              >
-                <Shield className="w-4 h-4" />
-              </div>
+              <IdentityHubMark className="w-11 h-11 mx-auto mb-2" />
             )}
             <h1 className="text-lg font-semibold text-[#18181B]">
               Create your {branding?.name || 'IdentityHub'} account
@@ -207,7 +202,7 @@ function SignupContent() {
                     required
                     value={firstName}
                     onChange={(e) => setFirstName(e.target.value)}
-                    placeholder="Jane"
+                    placeholder="yourname"
                     className="w-full px-3 py-2 rounded-lg border border-[#E4E4E7] text-xs"
                   />
                 </div>
@@ -218,7 +213,7 @@ function SignupContent() {
                     required
                     value={lastName}
                     onChange={(e) => setLastName(e.target.value)}
-                    placeholder="Doe"
+                    placeholder="surname"
                     className="w-full px-3 py-2 rounded-lg border border-[#E4E4E7] text-xs"
                   />
                 </div>
@@ -232,7 +227,7 @@ function SignupContent() {
                   type="text"
                   value={username}
                   onChange={(e) => setUsername(e.target.value.toLowerCase().replace(/[^a-z0-9._-]/g, ''))}
-                  placeholder="janedoe"
+                  placeholder="username"
                   className="w-full px-3 py-2 rounded-lg border border-[#E4E4E7] text-xs font-mono"
                 />
               </div>
@@ -334,7 +329,7 @@ function SignupContent() {
 
         <div className="px-6 py-3 border-t border-[#E4E4E7] bg-[#F6F6F6]/70 flex items-center justify-center gap-1.5 text-[11px] text-[#71717A]">
           <span>Secured by</span>
-          <Shield className="w-3.5 h-3.5 text-[#6C47FF]" />
+          <IdentityHubMark className="w-3.5 h-3.5" />
           <span className="font-semibold text-[#18181B]">IdentityHub</span>
         </div>
       </div>

@@ -8,12 +8,13 @@ import {
   Boxes,
   LayoutGrid,
   Menu,
+  PanelLeftClose,
+  PanelLeftOpen,
   Settings,
-  Shield,
   Users,
   X,
 } from 'lucide-react';
-import { AccountDropdown, Skeleton } from '@identityhub/ui';
+import { AccountDropdown, IdentityHubWordmark, Skeleton } from '@identityhub/ui';
 import { useAuth } from '@/context/AuthContext';
 
 const WEB_URL = (process.env.NEXT_PUBLIC_WEB_URL || 'http://localhost:3001').replace(/\/$/, '');
@@ -36,6 +37,7 @@ export function DeveloperShell({ title, action, dotted = true, children }: Devel
   const { user, isLoading, logout } = useAuth();
   const pathname = usePathname();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
 
   useEffect(() => {
     if (!isLoading && !user) {
@@ -70,22 +72,28 @@ export function DeveloperShell({ title, action, dotted = true, children }: Devel
       <div className="space-y-5">
         {/* Top brand & All applications header */}
         <div className="space-y-3">
-          <div className="flex items-center justify-between px-1">
-            <Link href="/apps" className="flex items-center gap-2.5 group">
-              <div className="w-7 h-7 rounded-lg bg-[#6C47FF] text-white flex items-center justify-center shadow-xs">
-                <Shield className="w-4 h-4" />
-              </div>
-              <span className="text-sm font-semibold tracking-tight text-[#18181B]">
-                IdentityHub
-              </span>
+          <div className="flex items-center justify-between gap-2 px-1">
+            <Link href="/apps" className="flex items-center">
+              <IdentityHubWordmark className="h-6 w-auto" />
             </Link>
-            <button
-              type="button"
-              onClick={() => setMobileOpen(false)}
-              className="lg:hidden p-1 rounded-lg text-[#71717A] hover:text-[#18181B]"
-            >
-              <X className="w-4 h-4" />
-            </button>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => setSidebarCollapsed(true)}
+                title="Collapse sidebar"
+                aria-label="Collapse sidebar"
+                className="hidden lg:inline-flex p-1.5 rounded-lg text-[#71717A] hover:text-[#18181B] hover:bg-[#EFEFEF] transition-colors"
+              >
+                <PanelLeftClose className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setMobileOpen(false)}
+                className="lg:hidden p-1 rounded-lg text-[#71717A] hover:text-[#18181B]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
           </div>
 
           <Link
@@ -152,9 +160,11 @@ export function DeveloperShell({ title, action, dotted = true, children }: Devel
   return (
     <div className="min-h-screen bg-[#F6F6F6] text-[#18181B] flex">
       {/* Desktop Fixed Sidebar */}
-      <aside className="hidden lg:block w-[272px] shrink-0 bg-[#F6F6F6] border-r border-[#E4E4E7] sticky top-0 h-screen">
-        {sidebarContent}
-      </aside>
+      {!sidebarCollapsed && (
+        <aside className="hidden lg:block w-[272px] shrink-0 bg-[#F6F6F6] border-r border-[#E4E4E7] sticky top-0 h-screen">
+          {sidebarContent}
+        </aside>
+      )}
 
       {/* Mobile Drawer */}
       {mobileOpen && (
@@ -181,6 +191,24 @@ export function DeveloperShell({ title, action, dotted = true, children }: Devel
             >
               <Menu className="w-4 h-4" />
             </button>
+            {sidebarCollapsed && (
+              <button
+                type="button"
+                onClick={() => setSidebarCollapsed(false)}
+                title="Expand sidebar"
+                aria-label="Expand sidebar"
+                className="hidden lg:inline-flex p-2 rounded-lg border border-[#E4E4E7] bg-white hover:bg-[#EFEFEF] text-[#71717A] hover:text-[#18181B]"
+              >
+                <PanelLeftOpen className="w-4 h-4" />
+              </button>
+            )}
+            <Link
+              href="/apps"
+              className={`flex items-center gap-3 shrink-0 ${sidebarCollapsed ? '' : 'lg:hidden'}`}
+            >
+              <IdentityHubWordmark className="h-6 w-auto" />
+              <span className="text-[#D4D4D8]">/</span>
+            </Link>
             <h1 className="text-xl font-semibold tracking-tight text-[#18181B] truncate">
               {title}
             </h1>

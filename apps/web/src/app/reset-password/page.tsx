@@ -3,7 +3,8 @@
 import React, { useState, Suspense } from 'react';
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
-import { AlertCircle, CheckCircle2, Loader2, Shield } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Loader2 } from 'lucide-react';
+import { IdentityHubMark } from '@identityhub/ui';
 import { api } from '@/lib/api';
 
 function ResetPasswordContent() {
@@ -43,9 +44,7 @@ function ResetPasswordContent() {
       <div className="w-full max-w-[400px] bg-white border border-[#E4E4E7] rounded-[14px] shadow-sm overflow-hidden">
         <div className="p-7 space-y-5">
           <div className="text-center space-y-1.5">
-            <div className="w-10 h-10 rounded-xl bg-[#6C47FF] text-white mx-auto flex items-center justify-center">
-              <Shield className="w-5 h-5" />
-            </div>
+            <IdentityHubMark className="w-11 h-11 mx-auto" />
             <h1 className="text-lg font-semibold text-[#18181B]">Choose a new password</h1>
             <p className="text-xs text-[#71717A]">
               All previous active sessions will be revoked after changing your password.

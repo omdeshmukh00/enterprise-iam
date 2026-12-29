@@ -214,8 +214,28 @@ export const adminApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  changeOwnEmail: (payload: { newEmail: string; currentPassword: string }) =>
+  sendOwnEmailOtp: (payload: { newEmail: string; currentPassword: string }) =>
+    request<{ success: boolean; message: string }>('/admin/auth/email/otp', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  changeOwnEmail: (payload: { newEmail: string; currentPassword: string; otpCode: string }) =>
     request<{ superAdmin: SuperAdminProfile }>('/admin/auth/email', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  sendOwnPasswordOtp: (payload: { currentPassword: string }) =>
+    request<{ success: boolean; message: string }>('/admin/auth/password/otp', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  changeOwnPassword: (payload: {
+    currentPassword: string;
+    newPassword: string;
+    confirmPassword: string;
+    otpCode: string;
+  }) =>
+    request<{ success: boolean; message: string }>('/admin/auth/password', {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),

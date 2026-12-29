@@ -17,6 +17,8 @@ import {
   Link2,
   Menu,
   Palette,
+  PanelLeftClose,
+  PanelLeftOpen,
   Search,
   Settings,
   ShieldCheck,
@@ -24,7 +26,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { AccountDropdown, Skeleton } from '@identityhub/ui';
+import { AccountDropdown, IdentityHubWordmark, Skeleton } from '@identityhub/ui';
 import { useAuth } from '@/context/AuthContext';
 import { useApplication } from '@/context/ApplicationContext';
 import { dashboardApi, type ApplicationSummary } from '@/lib/api';
@@ -71,6 +73,7 @@ export function AppWorkspaceShell({ children }: { children: React.ReactNode }) {
   const [searchQuery, setSearchQuery] = useState('');
   const [searchIndex, setSearchIndex] = useState(0);
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
 
   useEffect(() => {
     if (!authLoading && !user) {
@@ -139,6 +142,22 @@ export function AppWorkspaceShell({ children }: { children: React.ReactNode }) {
   const sidebarContent = (
     <div className="flex flex-col h-full justify-between p-3.5 overflow-y-auto">
       <div className="space-y-4">
+        {/* Top Wordmark & Collapse */}
+        <div className="flex items-center justify-between gap-2 px-1">
+          <Link href="/apps" className="flex items-center">
+            <IdentityHubWordmark className="h-6 w-auto" />
+          </Link>
+          <button
+            type="button"
+            onClick={() => setSidebarCollapsed(true)}
+            title="Collapse sidebar"
+            aria-label="Collapse sidebar"
+            className="hidden lg:inline-flex p-1 rounded-lg text-[#71717A] hover:text-[#18181B] hover:bg-[#EFEFEF] transition-colors"
+          >
+            <PanelLeftClose className="w-4 h-4" />
+          </button>
+        </div>
+
         {/* Application Header & Switcher */}
         <div className="relative">
           <button
@@ -270,9 +289,11 @@ export function AppWorkspaceShell({ children }: { children: React.ReactNode }) {
   return (
     <div className="min-h-screen bg-[#F6F6F6] text-[#18181B] flex">
       {/* Desktop Fixed Sidebar */}
-      <aside className="hidden lg:block w-[264px] shrink-0 bg-[#F6F6F6] border-r border-[#E4E4E7] sticky top-0 h-screen">
-        {sidebarContent}
-      </aside>
+      {!sidebarCollapsed && (
+        <aside className="hidden lg:block w-[264px] shrink-0 bg-[#F6F6F6] border-r border-[#E4E4E7] sticky top-0 h-screen">
+          {sidebarContent}
+        </aside>
+      )}
 
       {/* Mobile Drawer */}
       {mobileOpen && (
@@ -306,6 +327,24 @@ export function AppWorkspaceShell({ children }: { children: React.ReactNode }) {
             >
               <Menu className="w-4 h-4" />
             </button>
+            {sidebarCollapsed && (
+              <button
+                type="button"
+                onClick={() => setSidebarCollapsed(false)}
+                title="Expand sidebar"
+                aria-label="Expand sidebar"
+                className="hidden lg:inline-flex p-1.5 rounded-lg border border-[#E4E4E7] bg-white hover:bg-[#EFEFEF] text-[#71717A] hover:text-[#18181B]"
+              >
+                <PanelLeftOpen className="w-4 h-4" />
+              </button>
+            )}
+            <Link
+              href="/apps"
+              className={`flex items-center gap-2.5 shrink-0 ${sidebarCollapsed ? '' : 'lg:hidden'}`}
+            >
+              <IdentityHubWordmark className="h-5 w-auto" />
+              <span className="text-[#D4D4D8]">/</span>
+            </Link>
 
             <div className="relative">
               <button

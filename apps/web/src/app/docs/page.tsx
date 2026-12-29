@@ -1,17 +1,18 @@
 import React from 'react';
 import Link from 'next/link';
-import { ArrowLeft, Code2, KeyRound, Layers, Shield, ShieldCheck } from 'lucide-react';
+import { ArrowLeft, Code2, KeyRound, Layers, ShieldCheck } from 'lucide-react';
+import { IdentityHubWordmark } from '@identityhub/ui';
 
 export default function DocsOverviewPage() {
   return (
     <div className="min-h-screen bg-[#F6F6F6] text-[#18181B]">
       <header className="border-b border-[#E4E4E7] bg-white">
         <div className="max-w-5xl mx-auto px-6 h-14 flex items-center justify-between">
-          <Link href="/" className="flex items-center gap-2 text-sm font-semibold">
-            <div className="w-7 h-7 rounded-lg bg-[#6C47FF] text-white flex items-center justify-center">
-              <Shield className="w-4 h-4" />
-            </div>
-            <span>IdentityHub Documentation</span>
+          <Link href="/" className="flex items-center gap-2.5 text-sm font-semibold">
+            <IdentityHubWordmark className="h-6 w-auto" />
+            <span className="px-2 py-0.5 rounded bg-[#F6F6F6] border border-[#E4E4E7] text-[11px] font-medium text-[#71717A]">
+              Docs
+            </span>
           </Link>
           <Link
             href="/"

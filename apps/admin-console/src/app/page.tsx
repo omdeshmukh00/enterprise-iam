@@ -17,17 +17,18 @@ import {
   Loader2,
   LogOut,
   Menu,
+  PanelLeftClose,
+  PanelLeftOpen,
   RefreshCw,
   Search,
   Settings,
-  Shield,
   ShieldAlert,
   ShieldCheck,
   UserCog,
   Users,
   X,
 } from 'lucide-react';
-import { Skeleton, useToast } from '@identityhub/ui';
+import { IdentityHubWordmark, Skeleton, useToast } from '@identityhub/ui';
 import {
   adminApi,
   type AdminApplicationItem,
@@ -89,6 +90,7 @@ export default function AdminConsolePage() {
 
   const [section, setSection] = useState<AdminSection>('overview');
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [loadingData, setLoadingData] = useState(false);
   const [syncingDb, setSyncingDb] = useState(false);
 
@@ -205,23 +207,31 @@ export default function AdminConsolePage() {
   const sidebarContent = (
     <div className="flex flex-col h-full justify-between p-4 overflow-y-auto">
       <div className="space-y-5">
-        <div className="flex items-center justify-between px-1">
-          <div className="flex items-center gap-2.5">
-            <div className="w-7 h-7 rounded-lg bg-[#6C47FF] text-white flex items-center justify-center">
-              <Shield className="w-4 h-4" />
-            </div>
-            <div>
-              <p className="text-xs font-semibold text-[#18181B] leading-tight">IdentityHub</p>
-              <p className="text-[10px] text-[#71717A] leading-tight">Administrative Console</p>
-            </div>
+        <div className="flex items-center justify-between gap-2 px-1">
+          <div className="space-y-0.5 min-w-0">
+            <IdentityHubWordmark className="h-10 w-auto" />
+            <p className="text-[10px] text-[#71717A] leading-tight pl-0.5">
+              Administrative Console
+            </p>
           </div>
-          <button
-            type="button"
-            onClick={() => setMobileOpen(false)}
-            className="lg:hidden p-1 text-[#71717A]"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => setSidebarCollapsed(true)}
+              title="Collapse sidebar"
+              aria-label="Collapse sidebar"
+              className="hidden lg:inline-flex p-1.5 rounded-lg text-[#71717A] hover:text-[#18181B] hover:bg-[#EFEFEF] transition-colors"
+            >
+              <PanelLeftClose className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setMobileOpen(false)}
+              className="lg:hidden p-1 text-[#71717A]"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         <nav className="space-y-0.5">
@@ -297,9 +307,11 @@ export default function AdminConsolePage() {
 
   return (
     <div className="min-h-screen bg-[#F6F6F6] text-[#18181B] flex">
-      <aside className="hidden lg:block w-[264px] shrink-0 bg-[#F6F6F6] border-r border-[#E4E4E7] sticky top-0 h-screen">
-        {sidebarContent}
-      </aside>
+      {!sidebarCollapsed && (
+        <aside className="hidden lg:block w-[264px] shrink-0 bg-[#F6F6F6] border-r border-[#E4E4E7] sticky top-0 h-screen">
+          {sidebarContent}
+        </aside>
+      )}
 
       {mobileOpen && (
         <div className="fixed inset-0 z-40 lg:hidden flex">
@@ -316,10 +328,26 @@ export default function AdminConsolePage() {
             <button
               type="button"
               onClick={() => setMobileOpen(true)}
+              aria-label="Open menu"
               className="lg:hidden p-1.5 rounded-lg border border-[#E4E4E7] bg-white"
             >
               <Menu className="w-4 h-4" />
             </button>
+            {sidebarCollapsed && (
+              <button
+                type="button"
+                onClick={() => setSidebarCollapsed(false)}
+                title="Expand sidebar"
+                aria-label="Expand sidebar"
+                className="hidden lg:inline-flex p-1.5 rounded-lg border border-[#E4E4E7] bg-white hover:bg-[#EFEFEF] text-[#71717A] hover:text-[#18181B]"
+              >
+                <PanelLeftOpen className="w-4 h-4" />
+              </button>
+            )}
+            <div className={`flex items-center gap-3 ${sidebarCollapsed ? '' : 'lg:hidden'}`}>
+              <IdentityHubWordmark className="h-9 w-auto" />
+              <span className="text-[#D4D4D8]">/</span>
+            </div>
             <h1 className="text-base font-semibold text-[#18181B]">{activeNav.label}</h1>
           </div>
 

@@ -3,7 +3,8 @@
 import React, { useEffect, useState, Suspense } from 'react';
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
-import { AlertCircle, CheckCircle2, Loader2, Shield } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Loader2 } from 'lucide-react';
+import { IdentityHubMark } from '@identityhub/ui';
 import { api } from '@/lib/api';
 
 function VerifyEmailContent() {
@@ -49,9 +50,7 @@ function VerifyEmailContent() {
     <div className="min-h-screen application-grid-background flex items-center justify-center p-4">
       <div className="w-full max-w-[400px] bg-white border border-[#E4E4E7] rounded-[14px] shadow-sm overflow-hidden">
         <div className="p-7 space-y-5 text-center">
-          <div className="w-10 h-10 rounded-xl bg-[#6C47FF] text-white mx-auto flex items-center justify-center">
-            <Shield className="w-5 h-5" />
-          </div>
+          <IdentityHubMark className="w-11 h-11 mx-auto" />
 
           {isLoading ? (
             <div className="py-6 flex flex-col items-center gap-2">

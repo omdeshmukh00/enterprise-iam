@@ -1,8 +1,8 @@
 'use client';
 
 import React, { useState } from 'react';
-import { Check, Loader2, Pencil, Plus, Shield, Trash2, UserPlus, X } from 'lucide-react';
-import { useToast } from '@identityhub/ui';
+import { Check, Loader2, Pencil, Plus, Trash2, UserPlus, X } from 'lucide-react';
+import { IdentityHubMark, useToast } from '@identityhub/ui';
 import { adminApi, type SuperAdminProfile, type SuperAdminRole } from '@/lib/api';
 
 interface SuperAdminDirectorySectionProps {
@@ -75,7 +75,7 @@ export function SuperAdminDirectorySection({
       <div className="bg-white border border-[#E4E4E7] rounded-[14px] p-5 flex flex-wrap items-center justify-between gap-4 shadow-2xs">
         <div className="space-y-1">
           <div className="flex items-center gap-2">
-            <Shield className="w-4 h-4 text-[#6C47FF]" />
+            <IdentityHubMark className="w-5 h-5" />
             <h2 className="text-sm font-semibold text-[#18181B]">
               Isolated Superadmin Directory (<code className="font-mono">superadmin_users</code>)
             </h2>

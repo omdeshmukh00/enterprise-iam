@@ -4,6 +4,7 @@ import React, { Suspense } from 'react';
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
 import { ArrowLeft, ShieldAlert } from 'lucide-react';
+import { IdentityHubMark } from '@identityhub/ui';
 
 const DASHBOARD_URL = (process.env.NEXT_PUBLIC_DASHBOARD_URL || 'http://localhost:3002/apps').replace(
   /\/$/,
@@ -53,8 +54,10 @@ function AccessDeniedContent() {
           </div>
         </div>
 
-        <div className="px-6 py-3 border-t border-[#E4E4E7] bg-[#F6F6F6]/70 text-center text-[11px] text-[#71717A]">
-          Secured by <span className="font-semibold text-[#18181B]">IdentityHub</span>
+        <div className="px-6 py-3 border-t border-[#E4E4E7] bg-[#F6F6F6]/70 flex items-center justify-center gap-1.5 text-[11px] text-[#71717A]">
+          <span>Secured by</span>
+          <IdentityHubMark className="w-3.5 h-3.5" />
+          <span className="font-semibold text-[#18181B]">IdentityHub</span>
         </div>
       </div>
     </div>

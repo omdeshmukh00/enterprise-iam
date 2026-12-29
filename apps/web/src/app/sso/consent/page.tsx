@@ -2,7 +2,8 @@
 
 import React, { useEffect, useState, Suspense } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { AlertCircle, Check, Loader2, Lock, Shield } from 'lucide-react';
+import { AlertCircle, Check, Loader2 } from 'lucide-react';
+import { IdentityHubMark } from '@identityhub/ui';
 import { api, type OrgBranding } from '@/lib/api';
 import { useAuth } from '@/context/AuthContext';
 
@@ -114,12 +115,16 @@ function ConsentContent() {
       >
         <div className="p-7 space-y-5">
           <div className="text-center space-y-1.5">
-            <div
-              className="w-10 h-10 rounded-xl text-white flex items-center justify-center mx-auto"
-              style={{ backgroundColor: primaryColor }}
-            >
-              <Lock className="w-4 h-4" />
-            </div>
+            {branding?.logoUrl ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src={branding.logoUrl}
+                alt={branding.name}
+                className="w-10 h-10 rounded-xl object-cover mx-auto border border-[#E4E4E7]"
+              />
+            ) : (
+              <IdentityHubMark className="w-11 h-11 mx-auto" />
+            )}
             <h1 className="text-lg font-semibold text-[#18181B]">
               Authorize {branding?.clientName || branding?.name || clientId}
             </h1>
@@ -177,7 +182,7 @@ function ConsentContent() {
 
         <div className="px-6 py-3 border-t border-[#E4E4E7] bg-[#F6F6F6]/70 flex items-center justify-center gap-1.5 text-[11px] text-[#71717A]">
           <span>Secured by</span>
-          <Shield className="w-3.5 h-3.5 text-[#6C47FF]" />
+          <IdentityHubMark className="w-3.5 h-3.5" />
           <span className="font-semibold text-[#18181B]">IdentityHub</span>
         </div>
       </div>

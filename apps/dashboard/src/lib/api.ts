@@ -165,10 +165,26 @@ export const dashboardApi = {
         method: 'PATCH',
         body: JSON.stringify(payload),
       }),
+    sendEmailOtp: (payload: { newEmail: string; currentPassword: string }) =>
+      request<{ success: boolean; message: string }>('/users/me/email/otp', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    changeEmail: (payload: { newEmail: string; currentPassword: string; otpCode: string }) =>
+      request<{ user: User; message: string }>('/users/me/email', {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }),
+    sendPasswordOtp: (payload: { currentPassword: string }) =>
+      request<{ success: boolean; message: string }>('/users/me/password/otp', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
     changePassword: (payload: {
       currentPassword: string;
       newPassword: string;
       confirmPassword: string;
+      otpCode: string;
     }) =>
       request<{ message: string }>('/users/me/password', {
         method: 'PATCH',

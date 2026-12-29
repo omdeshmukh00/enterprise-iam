@@ -8,6 +8,10 @@ export const metadata: Metadata = {
   title: 'IdentityHub — Authentication for Every Application',
   description:
     'Build secure authentication, manage organizations, and connect applications with a centralized identity platform.',
+  icons: {
+    icon: '/brand/identityhub-icon.png',
+    apple: '/brand/identityhub-icon.png',
+  },
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {

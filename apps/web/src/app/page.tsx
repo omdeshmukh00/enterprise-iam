@@ -12,11 +12,11 @@ import {
   Laptop,
   Lock,
   Palette,
-  Shield,
   ShieldCheck,
   Terminal,
+  Users,
 } from 'lucide-react';
-import { AccountDropdown, HostedAuthCard } from '@identityhub/ui';
+import { AccountDropdown, HostedAuthCard, IdentityHubMark, IdentityHubWordmark } from '@identityhub/ui';
 import { useAuth } from '@/context/AuthContext';
 
 const DASHBOARD_URL = (process.env.NEXT_PUBLIC_DASHBOARD_URL || 'http://localhost:3002/apps').replace(
@@ -57,7 +57,7 @@ const FEATURES = [
   {
     title: 'Role-based access control',
     description: 'Server-enforced platform roles separated cleanly from department service permissions.',
-    icon: Shield,
+    icon: Users,
   },
   {
     title: 'White-label authentication',
@@ -84,13 +84,8 @@ export default function LandingPage() {
       <header className="sticky top-0 z-30 bg-[#F6F6F6]/90 backdrop-blur border-b border-[#E4E4E7]">
         <div className="max-w-6xl mx-auto px-5 sm:px-6 h-16 flex items-center justify-between gap-4">
           <div className="flex items-center gap-7">
-            <Link href="/" className="flex items-center gap-2.5">
-              <div className="w-7 h-7 rounded-lg bg-[#6C47FF] text-white flex items-center justify-center shadow-2xs">
-                <Shield className="w-4 h-4" />
-              </div>
-              <span className="text-sm font-semibold tracking-tight text-[#18181B]">
-                IdentityHub
-              </span>
+            <Link href="/" className="flex items-center">
+              <IdentityHubWordmark className="h-7 w-auto" />
             </Link>
 
             <nav className="hidden md:flex items-center gap-6 text-xs font-medium text-[#71717A]">
@@ -285,8 +280,9 @@ export default function LandingPage() {
         </div>
       </section>
 
-      <footer className="border-t border-[#E4E4E7] py-6 text-center text-xs text-[#71717A]">
-        IdentityHub Multi-Tenant IAM Platform · OpenID Connect · OAuth 2.0 + PKCE S256
+      <footer className="border-t border-[#E4E4E7] py-6 text-center text-xs text-[#71717A] flex items-center justify-center gap-2">
+        <IdentityHubMark className="w-4 h-4" />
+        <span>IdentityHub Multi-Tenant IAM Platform · OpenID Connect · OAuth 2.0 + PKCE S256</span>
       </footer>
     </div>
   );
