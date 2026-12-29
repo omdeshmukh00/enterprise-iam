@@ -1,0 +1,29 @@
+@import '@fontsource/inter/latin-400.css';
+@import '@fontsource/inter/latin-500.css';
+@import '@fontsource/inter/latin-600.css';
+@import '@fontsource/inter/latin-700.css';
+
+:root {
+  --background: #F6F6F6;
+  --sidebar-background: #F6F6F6;
+  --card-background: #FFFFFF;
+  --foreground: #18181B;
+  --muted-foreground: #71717A;
+  --border: #E4E4E7;
+  --primary: #6C47FF;
+  --primary-hover: #5935E8;
+  --secondary: #EFEFEF;
+  --success: #16A34A;
+  --warning: #F59E0B;
+  --destructive: #DC2626;
+  --dot-color: #D4D4D8;
+}
+
+.application-grid-background {
+  background-color: #F6F6F6;
+  background-image: radial-gradient(
+    #D4D4D8 0.85px,
+    transparent 0.85px
+  );
+  background-size: 16px 16px;
+}
