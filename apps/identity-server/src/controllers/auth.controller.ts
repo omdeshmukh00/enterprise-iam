@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { Request, Response, NextFunction } from 'express';
 import { AuthService } from '../services/auth.service.js';
 import { VerificationService } from '../services/verification.service.js';
@@ -5,8 +6,31 @@ import { PasswordResetService } from '../services/passwordReset.service.js';
 import { SessionService } from '../services/session.service.js';
 import { TotpService } from '../services/totp.service.js';
 import { AuthorizationService } from '../services/authorization.service.js';
+import { ForbiddenError } from '../utils/errors.js';
 import { getClientIp, getUserAgent, toSafeUser } from '../utils/helpers.js';
 import { env } from '../config/env.js';
+
+function signOAuthState(payload: Record<string, unknown>): string {
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const key = env.SECURITY_SECRET || env.APP_ENCRYPTION_KEY || `dev:${env.PORT}`;
+  const sig = crypto.createHmac('sha256', key).update(encoded).digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+function verifyOAuthState<T = Record<string, unknown>>(token: string): T | null {
+  const [encoded, sig] = (token || '').split('.');
+  if (!encoded || !sig) return null;
+  const key = env.SECURITY_SECRET || env.APP_ENCRYPTION_KEY || `dev:${env.PORT}`;
+  const expected = crypto.createHmac('sha256', key).update(encoded).digest('base64url');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    return JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as T;
+  } catch {
+    return null;
+  }
+}
 
 export class AuthController {
   public static async register(req: Request, res: Response, next: NextFunction) {
@@ -41,6 +65,18 @@ export class AuthController {
             requiresTotp: true,
             mfaToken: result.mfaToken,
             message: 'Enter the 6-digit code from your authenticator app to finish signing in.',
+          },
+        });
+      }
+
+      if (result.requiresMfaSetup) {
+        return res.status(200).json({
+          success: true,
+          data: {
+            requiresMfaSetup: true,
+            totpSetup: result.totpSetup,
+            user: result.user,
+            message: 'This application requires multi-factor authentication. Complete authenticator setup to continue.',
           },
         });
       }
@@ -97,7 +133,7 @@ export class AuthController {
       res.status(200).json({
         success: true,
         data: {
-          message: 'All active sessions have been revoked.',
+          message: 'All active sessions and application tokens have been revoked.',
         },
       });
     } catch (err) {
@@ -188,7 +224,7 @@ export class AuthController {
     try {
       const ip = getClientIp(req);
       const ua = getUserAgent(req);
-      const result = await AuthService.sendLoginOtp(req.body.email, ip, ua);
+      const result = await AuthService.sendLoginOtp(req.body.email, ip, ua, req.body.clientId);
 
       res.status(200).json({
         success: true,
@@ -207,7 +243,8 @@ export class AuthController {
         req.body.email,
         req.body.code,
         ip,
-        ua
+        ua,
+        req.body.clientId
       );
 
       if (result.requiresTotp) {
@@ -217,6 +254,18 @@ export class AuthController {
             requiresTotp: true,
             mfaToken: result.mfaToken,
             message: 'Enter the 6-digit code from your authenticator app to finish signing in.',
+          },
+        });
+      }
+
+      if (result.requiresMfaSetup) {
+        return res.status(200).json({
+          success: true,
+          data: {
+            requiresMfaSetup: true,
+            totpSetup: result.totpSetup,
+            user: result.user,
+            message: 'Multi-factor authentication enrollment is required before signing in.',
           },
         });
       }
@@ -239,11 +288,13 @@ export class AuthController {
     try {
       const ip = getClientIp(req);
       const ua = getUserAgent(req);
+      const identifier = req.body.identifier || req.body.email;
       const { user, rawToken } = await AuthService.verifyTotpLogin(
-        req.body.email,
+        identifier,
         req.body.code,
         ip,
-        ua
+        ua,
+        req.body.clientId
       );
 
       SessionService.setSessionCookie(res, rawToken);
@@ -277,7 +328,7 @@ export class AuthController {
         success: true,
         data: {
           user,
-          message: 'Authenticated successfully via password and TOTP.',
+          message: 'Authenticated successfully.',
         },
       });
     } catch (err) {
@@ -338,6 +389,20 @@ export class AuthController {
     }
   }
 
+  public static async regenerateRecoveryCodes(req: Request, res: Response, next: NextFunction) {
+    try {
+      const result = await TotpService.regenerateRecoveryCodes(
+        req.user!.id,
+        req.body.password,
+        getClientIp(req),
+        getUserAgent(req)
+      );
+      res.status(200).json({ success: true, data: result });
+    } catch (err) {
+      next(err);
+    }
+  }
+
   public static async disableTotp(req: Request, res: Response, next: NextFunction) {
     try {
       const ip = getClientIp(req);
@@ -353,6 +418,150 @@ export class AuthController {
       res.status(200).json({
         success: true,
         data: result,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  public static async startGoogleOAuth(req: Request, res: Response) {
+    if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET) {
+      return res.status(501).json({
+        success: false,
+        error: {
+          code: 'GOOGLE_OAUTH_NOT_CONFIGURED',
+          message: 'Configure GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in apps/identity-server/.env to enable live Google login.',
+        },
+      });
+    }
+
+    const clientId = typeof req.query.client_id === 'string' ? req.query.client_id : '';
+    const returnTo = typeof req.query.return_to === 'string' ? req.query.return_to : '';
+    const state = signOAuthState({ clientId, returnTo, exp: Date.now() + 10 * 60 * 1000 });
+
+    const googleUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+    googleUrl.searchParams.set('client_id', env.GOOGLE_CLIENT_ID);
+    googleUrl.searchParams.set('redirect_uri', env.GOOGLE_REDIRECT_URI);
+    googleUrl.searchParams.set('response_type', 'code');
+    googleUrl.searchParams.set('scope', 'openid email profile');
+    googleUrl.searchParams.set('state', state);
+    googleUrl.searchParams.set('access_type', 'offline');
+    googleUrl.searchParams.set('prompt', 'select_account');
+
+    return res.redirect(googleUrl.toString());
+  }
+
+  public static async googleOAuthCallback(req: Request, res: Response, next: NextFunction) {
+    const frontendUrl = (env.FRONTEND_URL || 'http://localhost:3001').replace(/\/$/, '');
+    const dashboardUrl = (env.DASHBOARD_URL || 'http://localhost:3002').replace(/\/$/, '');
+
+    try {
+      const code = typeof req.query.code === 'string' ? req.query.code : '';
+      const stateStr = typeof req.query.state === 'string' ? req.query.state : '';
+      const state = verifyOAuthState<{ clientId?: string; returnTo?: string; exp: number }>(stateStr);
+
+      if (!code || !state || state.exp < Date.now() || !env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET) {
+        return res.redirect(`${frontendUrl}/login?error=${encodeURIComponent('Google OAuth callback validation failed.')}`);
+      }
+
+      const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          code,
+          client_id: env.GOOGLE_CLIENT_ID,
+          client_secret: env.GOOGLE_CLIENT_SECRET,
+          redirect_uri: env.GOOGLE_REDIRECT_URI,
+          grant_type: 'authorization_code',
+        }),
+      });
+      const tokenData = (await tokenRes.json()) as { access_token?: string };
+      if (!tokenRes.ok || !tokenData.access_token) {
+        return res.redirect(`${frontendUrl}/login?error=${encodeURIComponent('Failed to exchange Google OAuth code.')}`);
+      }
+
+      const uiRes = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
+        headers: { Authorization: `Bearer ${tokenData.access_token}` },
+      });
+      const profile = (await uiRes.json()) as {
+        sub: string;
+        email: string;
+        given_name?: string;
+        family_name?: string;
+        email_verified?: boolean;
+      };
+
+      const result = await AuthService.authenticateWithGoogle(
+        {
+          googleId: profile.sub,
+          email: profile.email,
+          firstName: profile.given_name || 'Google',
+          lastName: profile.family_name || 'User',
+          emailVerified: profile.email_verified,
+          clientId: state.clientId,
+        },
+        getClientIp(req),
+        getUserAgent(req)
+      );
+
+      if (result.requiresTotp) {
+        const q = new URLSearchParams({ mfa_token: result.mfaToken });
+        if (state.returnTo) q.set('return_to', state.returnTo);
+        return res.redirect(`${frontendUrl}/login?${q.toString()}`);
+      }
+
+      if (result.requiresMfaSetup) {
+        const q = new URLSearchParams({ setup_token: result.totpSetup.setupToken || '' });
+        if (state.returnTo) q.set('return_to', state.returnTo);
+        return res.redirect(`${frontendUrl}/login?${q.toString()}`);
+      }
+
+      SessionService.setSessionCookie(res, result.rawToken);
+      return res.redirect(state.returnTo || dashboardUrl);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  public static async googleMockAuth(req: Request, res: Response, next: NextFunction) {
+    try {
+      if (env.NODE_ENV !== 'test' && !env.ALLOW_MOCK_GOOGLE_OAUTH) {
+        throw new ForbiddenError('Mock Google authentication is disabled outside tests.', 'FORBIDDEN');
+      }
+
+      const result = await AuthService.authenticateWithGoogle(
+        req.body,
+        getClientIp(req),
+        getUserAgent(req)
+      );
+
+      if (result.requiresTotp) {
+        return res.status(200).json({
+          success: true,
+          data: {
+            requiresTotp: true,
+            mfaToken: result.mfaToken,
+            message: 'Enter your authenticator code to finish Google sign-in.',
+          },
+        });
+      }
+
+      if (result.requiresMfaSetup) {
+        return res.status(200).json({
+          success: true,
+          data: {
+            requiresMfaSetup: true,
+            totpSetup: result.totpSetup,
+            user: result.user,
+            message: 'MFA enrollment required.',
+          },
+        });
+      }
+
+      SessionService.setSessionCookie(res, result.rawToken);
+      return res.status(200).json({
+        success: true,
+        data: { user: result.user, message: 'Authenticated via Google OAuth.' },
       });
     } catch (err) {
       next(err);

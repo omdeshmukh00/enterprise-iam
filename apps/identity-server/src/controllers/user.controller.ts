@@ -76,16 +76,12 @@ export class UserController {
 
   public static async getSessions(req: Request, res: Response, next: NextFunction) {
     try {
-      const sessions = await SessionService.getUserSessions(req.user!.id);
-      const enriched = sessions.map((s) => ({
-        ...s,
-        isCurrent: s.id === req.session?.id,
-      }));
+      const sessions = await SessionService.getUserSessions(req.user!.id, req.session?.id);
 
       res.status(200).json({
         success: true,
         data: {
-          sessions: enriched,
+          sessions,
         },
       });
     } catch (err) {

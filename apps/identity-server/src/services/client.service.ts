@@ -1,29 +1,28 @@
-import { prisma } from '../config/database.js';
+import { OAuthClient } from '@prisma/client';
 import { ResilientStore } from '../db/resilientStore.js';
 import { hashToken } from '../utils/tokens.js';
-import { BadRequestError, NotFoundError, UnauthorizedError, ForbiddenError } from '../utils/errors.js';
-import { OAuthClient } from '@prisma/client';
+import { BadRequestError, ForbiddenError, NotFoundError, UnauthorizedError } from '../utils/errors.js';
 
 export interface CreateClientDTO {
   clientId: string;
+  appname?: string | null;
   name: string;
   clientSecret?: string;
   clientType?: 'PUBLIC' | 'CONFIDENTIAL';
   redirectUris: string[];
+  logoutUris?: string[];
   allowedScopes: string[];
   isActive?: boolean;
   isFirstParty?: boolean;
   organizationId?: string | null;
+  applicationId?: string | null;
+  environmentId?: string | null;
   ownerUserId?: string | null;
 }
 
 export class ClientService {
-  /**
-   * Registers a new OAuth client. Client secret is hashed if provided.
-   */
   public static async registerClient(data: CreateClientDTO): Promise<OAuthClient> {
     const existing = await ResilientStore.oauthClients.findByClientId(data.clientId);
-
     if (existing) {
       throw new BadRequestError(`Client with ID ${data.clientId} already exists.`, 'CLIENT_EXISTS');
     }
@@ -34,108 +33,112 @@ export class ClientService {
     return ResilientStore.oauthClients.upsert({
       id: data.clientId,
       clientId: data.clientId,
+      appname: data.appname ?? null,
       name: data.name,
       clientSecretHash,
       clientType: data.clientType || 'PUBLIC',
       redirectUris: data.redirectUris,
+      logoutUris: data.logoutUris ?? [],
       allowedScopes: data.allowedScopes,
       isActive: data.isActive !== undefined ? data.isActive : true,
       isFirstParty: data.isFirstParty ?? false,
       organizationId: data.organizationId ?? null,
+      applicationId: data.applicationId ?? null,
+      environmentId: data.environmentId ?? null,
       ownerUserId: data.ownerUserId ?? null,
+      version: 1,
       createdAt: now,
       updatedAt: now,
     });
   }
 
-  /**
-   * Retrieves a client by clientId (with MongoDB failover).
-   */
-  public static async getClientByClientId(clientId: string): Promise<OAuthClient | null> {
-    return ResilientStore.oauthClients.findByClientId(clientId);
+  public static async getClientByIdentifier(identifier: string): Promise<OAuthClient | null> {
+    return ResilientStore.oauthClients.findByClientIdOrAppname(identifier);
   }
 
-  /**
-   * Validates client exists and is active.
-   */
-  public static async validateClient(clientId: string): Promise<OAuthClient> {
-    if (!clientId) {
-      throw new BadRequestError('client_id is required.', 'INVALID_CLIENT');
+  public static async validateClient(identifier: string): Promise<OAuthClient> {
+    if (!identifier) {
+      throw new BadRequestError('client_id or appname is required.', 'INVALID_CLIENT');
     }
 
-    const client = await this.getClientByClientId(clientId);
+    const client = await this.getClientByIdentifier(identifier);
     if (!client) {
-      throw new UnauthorizedError(`Unknown client: ${clientId}`, 'INVALID_CLIENT');
+      throw new UnauthorizedError(`Unknown client: ${identifier}`, 'INVALID_CLIENT');
     }
 
     if (!client.isActive) {
-      throw new ForbiddenError(`Client ${clientId} is currently disabled.`, 'CLIENT_DISABLED');
+      throw new ForbiddenError(`Client ${client.clientId} is currently disabled.`, 'CLIENT_DISABLED');
     }
 
     return client;
   }
 
-  /**
-   * Validates that the requested redirect URI exactly matches one of the registered URIs.
-   */
   public static validateRedirectUri(client: OAuthClient, redirectUri: string): boolean {
     if (!redirectUri) return false;
     return client.redirectUris.includes(redirectUri);
   }
 
-  /**
-   * Validates that requested scopes are allowed for this client.
-   */
   public static validateScopes(client: OAuthClient, requestedScopes: string[]): boolean {
     if (!requestedScopes || requestedScopes.length === 0) return true;
     return requestedScopes.every((scope) => client.allowedScopes.includes(scope));
   }
 
-  /**
-   * Verifies client secret for confidential clients.
-   */
-  public static verifyClientSecret(client: OAuthClient, clientSecret: string): boolean {
-    if (!client.clientSecretHash) return false;
+  public static async verifyClientSecret(client: OAuthClient, clientSecret: string): Promise<boolean> {
+    if (!clientSecret) return false;
     const computedHash = hashToken(clientSecret);
-    return client.clientSecretHash === computedHash;
+
+    if (client.clientSecretHash && client.clientSecretHash === computedHash) {
+      return true;
+    }
+
+    const cred = await ResilientStore.credentials.findBySecretHash(computedHash);
+    if (cred && cred.clientId === client.clientId && cred.isActive && cred.revokedAt === null) {
+      void ResilientStore.credentials.upsert({
+        ...cred,
+        lastUsedAt: new Date(),
+        updatedAt: new Date(),
+      });
+      return true;
+    }
+
+    return false;
   }
 
-  /**
-   * Update active/disabled status.
-   */
   public static async setClientStatus(clientId: string, isActive: boolean): Promise<OAuthClient> {
-    return prisma.oAuthClient.update({
-      where: { clientId },
-      data: { isActive },
+    const client = await ResilientStore.oauthClients.findByClientId(clientId);
+    if (!client) {
+      throw new NotFoundError(`Client ${clientId} not found.`, 'CLIENT_NOT_FOUND');
+    }
+
+    return ResilientStore.oauthClients.upsert({
+      ...client,
+      isActive,
+      version: (client.version ?? 1) + 1,
+      updatedAt: new Date(),
     });
   }
 
-  /**
-   * List all registered clients (safe representation without secret hashes).
-   */
   public static async listClients() {
-    return prisma.oAuthClient.findMany({
-      orderBy: { createdAt: 'desc' },
-      select: {
-        id: true,
-        clientId: true,
-        name: true,
-        clientType: true,
-        isFirstParty: true,
-        organizationId: true,
-        ownerUserId: true,
-        redirectUris: true,
-        allowedScopes: true,
-        isActive: true,
-        createdAt: true,
-        updatedAt: true,
-      },
-    });
+    const clients = await ResilientStore.oauthClients.listAll();
+    return clients.map((c) => ({
+      id: c.id,
+      clientId: c.clientId,
+      appname: c.appname,
+      name: c.name,
+      clientType: c.clientType,
+      isFirstParty: c.isFirstParty,
+      organizationId: c.organizationId,
+      applicationId: c.applicationId,
+      ownerUserId: c.ownerUserId,
+      redirectUris: c.redirectUris,
+      logoutUris: c.logoutUris,
+      allowedScopes: c.allowedScopes,
+      isActive: c.isActive,
+      createdAt: c.createdAt,
+      updatedAt: c.updatedAt,
+    }));
   }
 
-  /**
-   * Ensures default development clients exist in database.
-   */
   public static async ensureDefaultDevelopmentClients(): Promise<void> {
     const clients: CreateClientDTO[] = [
       {
@@ -144,8 +147,8 @@ export class ClientService {
         clientType: 'PUBLIC',
         redirectUris: [
           'http://localhost:3000/api/auth/callback',
-          'http://localhost:3000/sso/callback',
-          'http://localhost:3000/login',
+          'http://localhost:3001/api/auth/callback',
+          'http://localhost:3002/api/auth/callback',
         ],
         allowedScopes: ['openid', 'profile', 'email', 'admin'],
         isActive: true,
@@ -155,9 +158,7 @@ export class ClientService {
         clientId: 'identityhub-crm',
         name: 'IdentityHub CRM',
         clientType: 'PUBLIC',
-        redirectUris: [
-          'http://localhost:3001/api/auth/callback',
-        ],
+        redirectUris: ['http://localhost:3001/api/auth/callback'],
         allowedScopes: ['openid', 'profile', 'email'],
         isActive: true,
         isFirstParty: false,
@@ -166,9 +167,7 @@ export class ClientService {
         clientId: 'identityhub-analytics',
         name: 'IdentityHub Analytics',
         clientType: 'PUBLIC',
-        redirectUris: [
-          'http://localhost:3002/api/auth/callback',
-        ],
+        redirectUris: ['http://localhost:3002/api/auth/callback'],
         allowedScopes: ['openid', 'profile', 'email'],
         isActive: true,
         isFirstParty: false,
@@ -179,15 +178,20 @@ export class ClientService {
       await ResilientStore.oauthClients.upsert({
         id: c.clientId,
         clientId: c.clientId,
+        appname: c.appname ?? null,
         name: c.name,
         clientSecretHash: null,
         clientType: c.clientType || 'PUBLIC',
         redirectUris: c.redirectUris,
+        logoutUris: c.logoutUris ?? [],
         allowedScopes: c.allowedScopes,
         isActive: c.isActive ?? true,
         isFirstParty: c.isFirstParty ?? false,
         organizationId: c.organizationId ?? null,
+        applicationId: c.applicationId ?? null,
+        environmentId: c.environmentId ?? null,
         ownerUserId: c.ownerUserId ?? null,
+        version: 1,
         createdAt: new Date(),
         updatedAt: new Date(),
       });

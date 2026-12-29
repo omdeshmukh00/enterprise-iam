@@ -1,7 +1,8 @@
 import { Router, Request, Response } from 'express';
 import { checkDatabaseConnection } from '../config/database.js';
 import { checkMongoHealth, checkPostgresHealth } from '../db/mongo.js';
-import { getPendingSyncCount } from '../db/resilientStore.js';
+import { getLastSyncAt } from '../db/syncManager.js';
+import { getPendingSyncCount, ResilientStore } from '../db/resilientStore.js';
 import { EmailService } from '../services/email.service.js';
 import { env } from '../config/env.js';
 
@@ -18,26 +19,39 @@ router.get('/health', (_req: Request, res: Response) => {
 
 /**
  * GET /api/health
- * Live status and latency for both PostgreSQL (Supabase) and MongoDB.
+ * Live status, latency, failover mode, and persistent sync telemetry for PostgreSQL + MongoDB.
  */
 router.get('/api/health', async (_req: Request, res: Response) => {
+  await ResilientStore.sync.ensureHydrated();
+
   const [postgres, mongodb] = await Promise.all([
     checkPostgresHealth(),
     checkMongoHealth(),
   ]);
 
+  let pendingCount = getPendingSyncCount();
+  if (postgres.healthy && pendingCount > 0) {
+    const replayRes = await ResilientStore.sync.replayPending();
+    pendingCount = replayRes.remaining;
+  }
+
   const anyDatabaseHealthy = postgres.healthy || mongodb.healthy;
+  const currentPrimary = postgres.healthy ? 'postgresql' : 'mongodb';
+  const failoverMode = !postgres.healthy && mongodb.healthy;
 
   res.status(anyDatabaseHealthy ? 200 : 503).json({
     success: anyDatabaseHealthy,
     service: 'identity-server',
     version: env.APP_VERSION,
     status: postgres.healthy && mongodb.healthy ? 'healthy' : anyDatabaseHealthy ? 'degraded' : 'down',
+    currentPrimary,
+    failoverMode,
+    pendingSyncCount: pendingCount,
+    lastSyncAt: getLastSyncAt(),
     databases: {
       postgres,
       mongodb,
     },
-    pendingSyncCount: getPendingSyncCount(),
     timestamp: new Date().toISOString(),
   });
 });
@@ -78,12 +92,8 @@ router.get('/health/email', async (_req: Request, res: Response) => {
   res.status(result.connected ? 200 : 503).json({
     success: result.connected,
     service: 'identity-server',
-    smtp: {
-      status: result.connected ? 'connected' : 'error',
-      host: env.SMTP_HOST,
-      port: env.SMTP_PORT,
-      details: result.message,
-    },
+    smtpConnected: result.connected,
+    message: result.message,
   });
 });
 

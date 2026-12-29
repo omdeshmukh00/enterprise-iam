@@ -1,5 +1,5 @@
-import { prisma } from '../config/database.js';
 import { env } from '../config/env.js';
+import { ResilientStore } from '../db/resilientStore.js';
 import { generateSecureToken, hashToken } from '../utils/tokens.js';
 import { BadRequestError } from '../utils/errors.js';
 import { PasswordService } from './password.service.js';
@@ -8,36 +8,19 @@ import { AuditService } from './audit.service.js';
 import { EmailService } from './email.service.js';
 
 export class PasswordResetService {
-  /**
-   * Request a password reset. Prevents user enumeration by always returning success.
-   */
   public static async requestPasswordReset(
     email: string,
     ipAddress?: string,
     userAgent?: string
   ): Promise<{ success: boolean; message: string }> {
-    const user = await prisma.user.findUnique({
-      where: { email: email.toLowerCase() },
-    });
+    const user = await ResilientStore.users.findByEmail(email.toLowerCase());
 
     if (user && user.status === 'ACTIVE') {
       const rawToken = generateSecureToken(32);
       const tokenHash = hashToken(rawToken);
-      const expiresAt = new Date(Date.now() + 60 * 60 * 1000); // 1 hour
+      const expiresAt = new Date(Date.now() + 60 * 60 * 1000);
 
-      // Invalidate existing unused tokens for this user
-      await prisma.passwordResetToken.updateMany({
-        where: { userId: user.id, usedAt: null },
-        data: { usedAt: new Date() },
-      });
-
-      await prisma.passwordResetToken.create({
-        data: {
-          userId: user.id,
-          tokenHash,
-          expiresAt,
-        },
-      });
+      await ResilientStore.passwordResetTokens.invalidateAndCreate(user.id, tokenHash, expiresAt);
 
       const resetUrl = `${env.PASSWORD_RESET_URL}?token=${rawToken}`;
 
@@ -64,10 +47,6 @@ export class PasswordResetService {
     };
   }
 
-  /**
-   * Resets password using a validated one-time token.
-   * Invalidates token and revokes all active sessions for the user.
-   */
   public static async resetPassword(
     rawToken: string,
     newPassword: string,
@@ -79,10 +58,7 @@ export class PasswordResetService {
     }
 
     const tokenHash = hashToken(rawToken);
-    const tokenRecord = await prisma.passwordResetToken.findUnique({
-      where: { tokenHash },
-      include: { user: true },
-    });
+    const tokenRecord = await ResilientStore.passwordResetTokens.findByTokenHashWithUser(tokenHash);
 
     if (!tokenRecord) {
       throw new BadRequestError('Invalid or unrecognized password reset token', 'INVALID_TOKEN');
@@ -92,7 +68,7 @@ export class PasswordResetService {
       throw new BadRequestError('This password reset link has already been used', 'TOKEN_ALREADY_USED');
     }
 
-    if (tokenRecord.expiresAt <= new Date()) {
+    if (new Date(tokenRecord.expiresAt) <= new Date()) {
       throw new BadRequestError(
         'This password reset link has expired. Please request a new one.',
         'TOKEN_EXPIRED'
@@ -101,22 +77,11 @@ export class PasswordResetService {
 
     const newPasswordHash = await PasswordService.hashPassword(newPassword);
 
-    // Atomically invalidate token and update password
-    await prisma.$transaction([
-      prisma.passwordResetToken.update({
-        where: { id: tokenRecord.id },
-        data: { usedAt: new Date() },
-      }),
-      prisma.user.update({
-        where: { id: tokenRecord.userId },
-        data: { passwordHash: newPasswordHash },
-      }),
-    ]);
+    await ResilientStore.passwordResetTokens.markUsed(tokenRecord.id);
+    await ResilientStore.users.update(tokenRecord.userId, { passwordHash: newPasswordHash });
 
-    // Invalidate all existing sessions
     await SessionService.revokeAllUserSessions(tokenRecord.userId);
 
-    // Record audit event
     await AuditService.logEvent({
       actorUserId: tokenRecord.userId,
       action: 'PASSWORD_RESET_COMPLETED',
@@ -127,7 +92,6 @@ export class PasswordResetService {
       userAgent,
     });
 
-    // Send security notification email
     await EmailService.sendPasswordChangedEmail(
       tokenRecord.user.email,
       `${tokenRecord.user.firstName} ${tokenRecord.user.lastName}`,

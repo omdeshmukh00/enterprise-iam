@@ -30,6 +30,10 @@ function sanitize(data: unknown): unknown {
     'secret',
     'cookie',
     'authorization',
+    'otpcode',
+    'recoverycode',
+    'credential',
+    'privatekey',
   ];
 
   const sanitized: Record<string, unknown> = {};

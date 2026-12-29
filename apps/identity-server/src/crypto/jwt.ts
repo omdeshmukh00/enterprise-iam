@@ -22,7 +22,7 @@ export interface SignJwtOptions {
 
 export interface VerifyJwtOptions {
   issuer?: string;
-  audience?: string;
+  audience?: string | string[];
   clockToleranceSeconds?: number;
 }
 
@@ -131,9 +131,10 @@ export function verifyJwt<T extends JwtPayload = JwtPayload>(
 
   // Check audience
   if (options.audience) {
+    const allowedAudiences = Array.isArray(options.audience) ? options.audience : [options.audience];
     const audArray = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
-    if (!audArray.includes(options.audience)) {
-      throw new Error(`JWT audience mismatch (expected: ${options.audience})`);
+    if (!allowedAudiences.some((expected) => audArray.includes(expected))) {
+      throw new Error(`JWT audience mismatch (expected one of: ${allowedAudiences.join(', ')})`);
     }
   }
 

@@ -1,28 +1,72 @@
 import crypto from 'crypto';
 import {
+  Application,
+  ApplicationAuthenticationConfig,
+  ApplicationBranding,
+  ApplicationCredential,
+  ApplicationEnvironment,
+  ApplicationSession,
   EmailVerificationToken,
+  LoginOtp,
+  Membership,
+  MfaEnrollment,
   OAuthAuthorizationCode,
   OAuthClient,
   OAuthConsent,
+  OAuthRefreshToken,
   Organization,
-  Membership,
+  OrganizationInvitation,
+  PasswordResetToken,
+  Service,
+  ServiceAccess,
   Session,
+  SuperAdminRole,
+  SuperAdminSession,
+  SuperAdminUser,
   User,
+  UserStatus,
 } from '@prisma/client';
 import { prisma } from '../config/database.js';
-import { env } from '../config/env.js';
 import { logger } from '../utils/logger.js';
+import { getMongoCollection, markMongoHealth, markPostgresHealth } from './mongo.js';
 import {
-  getMongoCollection,
-  isPostgresHealthy,
-  markPostgresHealth,
-  markMongoHealth,
-} from './mongo.js';
+  ensureSyncQueueHydrated,
+  flushInFlightMirrors,
+  getPendingSyncCount,
+  getPendingSyncQueue,
+  handlePostgresFailure,
+  isForeignKeyError,
+  isPostgresTransientError,
+  mirrorToMongo,
+  pendingSyncMap,
+  readTimeoutMs,
+  readWithFailover,
+  recordPendingSync,
+  resetPostgresCircuitBreaker,
+  setResilientTimeouts,
+  shouldTryPostgres,
+  stripMongoId,
+  trackMirror,
+  triggerSyncReplay,
+  withTimeout,
+  writeEntityWithFailover,
+  writeTimeoutMs,
+} from './failoverHelpers.js';
+
+export {
+  getPendingSyncCount,
+  getPendingSyncQueue,
+  isPostgresTransientError,
+  resetPostgresCircuitBreaker,
+  setResilientTimeouts,
+  triggerSyncReplay,
+};
 
 export interface AuditLogDoc {
   id: string;
   timestamp: Date;
   actorUserId: string | null;
+  actorSuperAdminId?: string | null;
   action: string;
   resourceType: string;
   resourceId: string | null;
@@ -30,194 +74,6 @@ export interface AuditLogDoc {
   ipAddress: string | null;
   userAgent: string | null;
   metadata: Record<string, unknown> | null;
-}
-
-export interface PendingSyncItem {
-  id: string;
-  collection: string;
-  operation: 'upsert' | 'delete';
-  queuedAt: string;
-  payload?: Record<string, unknown>;
-}
-
-const TRANSIENT_PRISMA_CODES = new Set(['P1001', 'P1002', 'P1008', 'P1017', 'P2024']);
-
-function isForeignKeyError(err: unknown): boolean {
-  return Boolean(err && typeof err === 'object' && (err as { code?: string }).code === 'P2003');
-}
-
-let readTimeoutMs = env.DB_READ_TIMEOUT_MS || 1500;
-let writeTimeoutMs = env.DB_WRITE_TIMEOUT_MS || 3000;
-let postgresRetryAfterMs = 0;
-const POSTGRES_COOLDOWN_MS = 10_000;
-
-const pendingSyncMap = new Map<string, PendingSyncItem>();
-const pendingCollections = new Set<string>();
-const inFlightMirrors = new Set<Promise<void>>();
-
-export function setResilientTimeouts(options: { readMs?: number; writeMs?: number }) {
-  if (typeof options.readMs === 'number') readTimeoutMs = options.readMs;
-  if (typeof options.writeMs === 'number') writeTimeoutMs = options.writeMs;
-}
-
-export function resetPostgresCircuitBreaker() {
-  postgresRetryAfterMs = 0;
-  pendingSyncMap.clear();
-  pendingCollections.clear();
-  markPostgresHealth(true, null);
-}
-
-export function getPendingSyncQueue(): PendingSyncItem[] {
-  return Array.from(pendingSyncMap.values());
-}
-
-export function getPendingSyncCount(): number {
-  return pendingSyncMap.size;
-}
-
-function recordPendingSync(
-  collection: string,
-  id: string,
-  operation: 'upsert' | 'delete',
-  payload?: Record<string, unknown>
-) {
-  pendingCollections.add(collection);
-  pendingSyncMap.set(`${collection}:${id}`, {
-    id,
-    collection,
-    operation,
-    queuedAt: new Date().toISOString(),
-    payload,
-  });
-}
-
-async function flushInFlightMirrors(): Promise<void> {
-  if (inFlightMirrors.size === 0) return;
-  await Promise.allSettled(Array.from(inFlightMirrors));
-}
-
-function trackMirror(promise: Promise<void>) {
-  inFlightMirrors.add(promise);
-  void promise.finally(() => {
-    inFlightMirrors.delete(promise);
-  });
-}
-
-function stripMongoId<T extends Record<string, any>>(doc: T | null): Omit<T, '_id'> | null {
-  if (!doc) return null;
-  const { _id, ...rest } = doc;
-  return rest as Omit<T, '_id'>;
-}
-
-export function isPostgresTransientError(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const anyErr = err as { code?: string; message?: string; name?: string };
-  if (anyErr.code && TRANSIENT_PRISMA_CODES.has(anyErr.code)) return true;
-  if (anyErr.code === 'DB_TIMEOUT') return true;
-
-  const msg = (anyErr.message || '').toLowerCase();
-  return (
-    msg.includes('timed out') ||
-    msg.includes("can't reach database server") ||
-    msg.includes('connection terminated') ||
-    msg.includes('econnrefused') ||
-    msg.includes('etimedout') ||
-    msg.includes('server closed the connection') ||
-    msg.includes('prisma client could not') ||
-    anyErr.name === 'PrismaClientInitializationError'
-  );
-}
-
-async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<T>((_, reject) => {
-        timer = setTimeout(() => {
-          const err = new Error(`${label} timed out after ${ms}ms`) as Error & { code?: string };
-          err.code = 'DB_TIMEOUT';
-          reject(err);
-        }, ms);
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-}
-
-function shouldTryPostgres(): boolean {
-  if (!isPostgresHealthy() && Date.now() < postgresRetryAfterMs) {
-    return false;
-  }
-  return true;
-}
-
-function handlePostgresFailure(err: unknown, context: string) {
-  const message = err instanceof Error ? err.message : String(err);
-  postgresRetryAfterMs = Date.now() + POSTGRES_COOLDOWN_MS;
-  markPostgresHealth(false, null, message);
-  logger.warn(`PostgreSQL unavailable in ${context}; failing over to MongoDB`, { error: message });
-}
-
-async function readWithFailover<T>(
-  context: string,
-  collection: string,
-  pgFn: () => Promise<T | null>,
-  mongoFn: () => Promise<T | null>
-): Promise<T | null> {
-  // If this collection has un-synced failover mutations, read from MongoDB first so stale Postgres rows are not returned
-  if (pendingCollections.has(collection)) {
-    await flushInFlightMirrors();
-    const mongoRes = await mongoFn();
-    if (mongoRes !== null) {
-      return mongoRes;
-    }
-  }
-
-  if (shouldTryPostgres()) {
-    const start = Date.now();
-    try {
-      const result = await withTimeout(pgFn(), readTimeoutMs, `Postgres ${context}`);
-      markPostgresHealth(true, Date.now() - start);
-      if (result !== null) {
-        return result;
-      }
-      if (pendingSyncMap.size > 0) {
-        await flushInFlightMirrors();
-        return await mongoFn();
-      }
-      return null;
-    } catch (err) {
-      if (!isPostgresTransientError(err)) {
-        throw err;
-      }
-      handlePostgresFailure(err, context);
-    }
-  }
-
-  await flushInFlightMirrors();
-  return mongoFn();
-}
-
-function mirrorToMongo(collectionName: string, doc: Record<string, any>, uniqueField = 'id') {
-  const p = (async () => {
-    try {
-      const col = await getMongoCollection(collectionName);
-      if (!col) return;
-      await col.updateOne(
-        { [uniqueField]: doc[uniqueField] },
-        { $set: doc },
-        { upsert: true }
-      );
-      markMongoHealth(true);
-    } catch (err) {
-      logger.warn(`Async MongoDB mirror failed for ${collectionName}`, {
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-  })();
-  trackMirror(p);
 }
 
 export const ResilientStore = {
@@ -249,8 +105,45 @@ export const ResilientStore = {
       );
     },
 
+    async findByUsername(username: string): Promise<User | null> {
+      const normalized = username.toLowerCase().trim();
+      return readWithFailover(
+        'users.findByUsername',
+        'users',
+        () => prisma.user.findUnique({ where: { username: normalized } }),
+        async () => {
+          const col = await getMongoCollection<User>('users');
+          if (!col) return null;
+          return stripMongoId(await col.findOne({ username: normalized })) as User | null;
+        }
+      );
+    },
+
+    async findByGoogleId(googleId: string): Promise<User | null> {
+      return readWithFailover(
+        'users.findByGoogleId',
+        'users',
+        () => prisma.user.findUnique({ where: { googleId } }),
+        async () => {
+          const col = await getMongoCollection<User>('users');
+          if (!col) return null;
+          return stripMongoId(await col.findOne({ googleId })) as User | null;
+        }
+      );
+    },
+
+    async findByIdentifier(identifier: string): Promise<User | null> {
+      const clean = identifier.toLowerCase().trim();
+      if (clean.includes('@')) {
+        return this.findByEmail(clean);
+      }
+      return (await this.findByUsername(clean)) || (await this.findByEmail(clean));
+    },
+
     async create(data: {
       email: string;
+      username?: string | null;
+      googleId?: string | null;
       passwordHash: string;
       firstName: string;
       lastName: string;
@@ -263,6 +156,8 @@ export const ResilientStore = {
       const doc: User = {
         id: crypto.randomUUID(),
         email: data.email.toLowerCase().trim(),
+        username: data.username ? data.username.toLowerCase().trim() : null,
+        googleId: data.googleId ?? null,
         passwordHash: data.passwordHash,
         firstName: data.firstName,
         lastName: data.lastName,
@@ -276,39 +171,26 @@ export const ResilientStore = {
         totpVerifiedAt: null,
         totpLastUsedStep: null,
         lastLoginAt: null,
+        version: 1,
         createdAt: now,
         updatedAt: now,
       };
 
-      if (shouldTryPostgres()) {
-        const start = Date.now();
-        try {
-          const created = await withTimeout(
-            prisma.user.create({ data: doc }),
-            writeTimeoutMs,
-            'Postgres users.create'
-          );
-          markPostgresHealth(true, Date.now() - start);
-          void mirrorToMongo('users', created);
-          return created;
-        } catch (err) {
-          if (!isPostgresTransientError(err)) throw err;
-          handlePostgresFailure(err, 'users.create');
-        }
-      }
-
-      const col = await getMongoCollection<User>('users');
-      if (!col) throw new Error('Both PostgreSQL and MongoDB are unavailable.');
-      await col.updateOne({ email: doc.email }, { $setOnInsert: doc }, { upsert: true });
-      const stored = stripMongoId(await col.findOne({ email: doc.email })) as User;
-      recordPendingSync('users', stored.id, 'upsert', stored as unknown as Record<string, unknown>);
-      return stored;
+      return writeEntityWithFailover({
+        context: 'users.create',
+        collection: 'users',
+        recordKey: doc.id,
+        doc,
+        pgWrite: () => prisma.user.create({ data: doc }),
+      });
     },
 
     async update(id: string, patch: Partial<User>): Promise<User> {
-      const updatedPatch = { ...patch, updatedAt: new Date() };
+      const current = await this.findById(id);
+      const nextVersion = (current?.version ?? 1) + 1;
+      const updatedPatch = { ...patch, version: nextVersion, updatedAt: new Date() };
 
-      if (shouldTryPostgres()) {
+      if (shouldTryPostgres() && !pendingSyncMap.has(`users:${id}`)) {
         const start = Date.now();
         try {
           const updated = await withTimeout(
@@ -317,7 +199,7 @@ export const ResilientStore = {
             'Postgres users.update'
           );
           markPostgresHealth(true, Date.now() - start);
-          void mirrorToMongo('users', updated);
+          mirrorToMongo('users', updated);
           return updated;
         } catch (err) {
           if (!isPostgresTransientError(err)) throw err;
@@ -330,8 +212,79 @@ export const ResilientStore = {
       await col.updateOne({ id }, { $set: updatedPatch });
       const updated = stripMongoId(await col.findOne({ id })) as User | null;
       if (!updated) throw new Error(`User ${id} not found in MongoDB failover store.`);
-      recordPendingSync('users', id, 'upsert', updatedPatch as Record<string, unknown>);
+      recordPendingSync('users', id, 'upsert', updated as unknown as Record<string, unknown>, nextVersion);
       return updated;
+    },
+
+    async listAll(options?: { limit?: number; offset?: number; search?: string; status?: string }) {
+      const limit = options?.limit ?? 50;
+      const offset = options?.offset ?? 0;
+      const search = options?.search?.trim();
+      const status = options?.status as 'ACTIVE' | 'SUSPENDED' | undefined;
+
+      const res = await readWithFailover(
+        'users.listAll',
+        'users',
+        async () => {
+          const where: Record<string, any> = {};
+          if (status) where.status = status;
+          if (search) {
+            where.OR = [
+              { email: { contains: search, mode: 'insensitive' } },
+              { username: { contains: search, mode: 'insensitive' } },
+              { firstName: { contains: search, mode: 'insensitive' } },
+              { lastName: { contains: search, mode: 'insensitive' } },
+            ];
+          }
+          const [users, total] = await Promise.all([
+            prisma.user.findMany({ where, orderBy: { createdAt: 'desc' }, take: limit, skip: offset }),
+            prisma.user.count({ where }),
+          ]);
+          return { users, total };
+        },
+        async () => {
+          const col = await getMongoCollection<User>('users');
+          if (!col) return { users: [], total: 0 };
+          const filter: Record<string, any> = {};
+          if (status) filter.status = status;
+          if (search) {
+            const re = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+            filter.$or = [{ email: re }, { username: re }, { firstName: re }, { lastName: re }];
+          }
+          const [users, total] = await Promise.all([
+            col.find(filter).sort({ createdAt: -1 }).skip(offset).limit(limit).toArray(),
+            col.countDocuments(filter),
+          ]);
+          return { users: users.map((u) => stripMongoId(u) as User), total };
+        }
+      );
+      return res ?? { users: [], total: 0 };
+    },
+
+    async getCounts(): Promise<{ totalUsers: number; activeUsers: number; suspendedUsers: number }> {
+      const res = await readWithFailover(
+        'users.getCounts',
+        'users',
+        async () => {
+          const [totalUsers, activeUsers, suspendedUsers] = await Promise.all([
+            prisma.user.count(),
+            prisma.user.count({ where: { status: 'ACTIVE' } }),
+            prisma.user.count({ where: { status: 'SUSPENDED' } }),
+          ]);
+          return { totalUsers, activeUsers, suspendedUsers };
+        },
+        async () => {
+          const col = await getMongoCollection<User>('users');
+          if (!col) return { totalUsers: 0, activeUsers: 0, suspendedUsers: 0 };
+          const [totalUsers, activeUsers, suspendedUsers] = await Promise.all([
+            col.countDocuments({}),
+            col.countDocuments({ status: 'ACTIVE' }),
+            col.countDocuments({ status: 'SUSPENDED' }),
+          ]);
+          return { totalUsers, activeUsers, suspendedUsers };
+        }
+      );
+      return res ?? { totalUsers: 0, activeUsers: 0, suspendedUsers: 0 };
     },
   },
 
@@ -356,43 +309,17 @@ export const ResilientStore = {
         userAgent: data.userAgent ?? null,
       };
 
-      if (shouldTryPostgres() && !pendingSyncMap.has(`users:${data.userId}`)) {
-        const start = Date.now();
-        try {
-          const created = await withTimeout(
-            prisma.session.create({ data: doc }),
-            writeTimeoutMs,
-            'Postgres sessions.create'
-          );
-          markPostgresHealth(true, Date.now() - start);
-          trackMirror(
-            (async () => {
-              const col = await getMongoCollection<Session>('sessions');
-              if (col) await col.updateOne({ id: created.id }, { $set: created }, { upsert: true });
-            })()
-          );
-          return created;
-        } catch (err) {
-          if (isForeignKeyError(err)) {
-            // Parent user exists only in MongoDB failover store
-          } else if (!isPostgresTransientError(err)) {
-            throw err;
-          } else {
-            handlePostgresFailure(err, 'sessions.create');
-          }
-        }
-      }
-
-      const col = await getMongoCollection<Session>('sessions');
-      if (!col) throw new Error('Both PostgreSQL and MongoDB are unavailable.');
-      await col.insertOne(doc);
-      recordPendingSync('sessions', doc.id, 'upsert', doc as unknown as Record<string, unknown>);
-      return doc;
+      return writeEntityWithFailover({
+        context: 'sessions.create',
+        collection: 'sessions',
+        recordKey: doc.id,
+        doc,
+        allowFkSkip: true,
+        pgWrite: () => prisma.session.create({ data: doc }),
+      });
     },
 
-    async findByTokenHashWithUser(
-      tokenHash: string
-    ): Promise<{ session: Session; user: User } | null> {
+    async findByTokenHashWithUser(tokenHash: string): Promise<{ session: Session; user: User } | null> {
       return readWithFailover(
         'sessions.findByTokenHashWithUser',
         'sessions',
@@ -418,20 +345,71 @@ export const ResilientStore = {
       );
     },
 
+    async listActiveForUser(userId: string): Promise<Session[]> {
+      const now = new Date();
+      const rows = await readWithFailover(
+        'sessions.listActiveForUser',
+        'sessions',
+        () =>
+          prisma.session.findMany({
+            where: { userId, revokedAt: null, expiresAt: { gt: now } },
+            orderBy: { lastActiveAt: 'desc' },
+          }),
+        async () => {
+          const col = await getMongoCollection<Session>('sessions');
+          if (!col) return [];
+          const docs = await col
+            .find({ userId, revokedAt: null, expiresAt: { $gt: now } })
+            .sort({ lastActiveAt: -1 })
+            .toArray();
+          return docs.map((d) => stripMongoId(d) as Session);
+        }
+      );
+      return rows ?? [];
+    },
+
+    async listAllActive(limit = 50): Promise<Array<Session & { user?: Pick<User, 'id' | 'email' | 'firstName' | 'lastName'> }>> {
+      const now = new Date();
+      const rows = await readWithFailover(
+        'sessions.listAllActive',
+        'sessions',
+        () =>
+          prisma.session.findMany({
+            where: { revokedAt: null, expiresAt: { gt: now } },
+            include: { user: { select: { id: true, email: true, firstName: true, lastName: true } } },
+            orderBy: { lastActiveAt: 'desc' },
+            take: limit,
+          }),
+        async () => {
+          const col = await getMongoCollection<Session>('sessions');
+          const uCol = await getMongoCollection<User>('users');
+          if (!col) return [];
+          const docs = await col
+            .find({ revokedAt: null, expiresAt: { $gt: now } })
+            .sort({ lastActiveAt: -1 })
+            .limit(limit)
+            .toArray();
+          const uIds = docs.map((d) => d.userId);
+          const users = uCol && uIds.length > 0 ? await uCol.find({ id: { $in: uIds } }).toArray() : [];
+          const uMap = new Map(users.map((u) => [u.id, { id: u.id, email: u.email, firstName: u.firstName, lastName: u.lastName }]));
+          return docs.map((d) => ({ ...(stripMongoId(d) as Session), user: uMap.get(d.userId) }));
+        }
+      );
+      return rows ?? [];
+    },
+
     async updateById(id: string, patch: Partial<Session>): Promise<void> {
-      if (shouldTryPostgres()) {
+      if (shouldTryPostgres() && !pendingSyncMap.has(`sessions:${id}`)) {
         const start = Date.now();
         try {
-          await withTimeout(
-            prisma.session.update({ where: { id }, data: patch }),
-            writeTimeoutMs,
-            'Postgres sessions.updateById'
-          );
+          await withTimeout(prisma.session.update({ where: { id }, data: patch }), writeTimeoutMs, 'Postgres sessions.updateById');
           markPostgresHealth(true, Date.now() - start);
-          void (async () => {
-            const col = await getMongoCollection<Session>('sessions');
-            if (col) await col.updateOne({ id }, { $set: patch });
-          })();
+          trackMirror(
+            (async () => {
+              const col = await getMongoCollection<Session>('sessions');
+              if (col) await col.updateOne({ id }, { $set: patch });
+            })()
+          );
           return;
         } catch (err) {
           if (!isPostgresTransientError(err)) throw err;
@@ -454,10 +432,7 @@ export const ResilientStore = {
         const start = Date.now();
         try {
           await withTimeout(
-            prisma.session.updateMany({
-              where: { tokenHash, revokedAt: null },
-              data: { revokedAt },
-            }),
+            prisma.session.updateMany({ where: { tokenHash, revokedAt: null }, data: { revokedAt } }),
             writeTimeoutMs,
             'Postgres sessions.revokeByTokenHash'
           );
@@ -471,18 +446,15 @@ export const ResilientStore = {
 
       const mirrorPromise = (async () => {
         const col = await getMongoCollection<Session>('sessions');
-        if (col) {
-          await col.updateMany({ tokenHash, revokedAt: null }, { $set: { revokedAt } });
-        }
+        if (col) await col.updateMany({ tokenHash, revokedAt: null }, { $set: { revokedAt } });
       })();
 
       if (handledByPg) {
-        void mirrorPromise;
+        trackMirror(mirrorPromise);
       } else {
         await mirrorPromise;
-        recordPendingSync('sessions', tokenHash, 'upsert', { revokedAt });
+        recordPendingSync('sessions', `tokenHash:${tokenHash}`, 'upsert', { revokedAt });
       }
-
       return true;
     },
 
@@ -498,11 +470,7 @@ export const ResilientStore = {
       if (shouldTryPostgres()) {
         const start = Date.now();
         try {
-          await withTimeout(
-            prisma.session.updateMany({ where, data: { revokedAt } }),
-            writeTimeoutMs,
-            'Postgres sessions.revokeById'
-          );
+          await withTimeout(prisma.session.updateMany({ where, data: { revokedAt } }), writeTimeoutMs, 'Postgres sessions.revokeById');
           markPostgresHealth(true, Date.now() - start);
           handledByPg = true;
         } catch (err) {
@@ -513,13 +481,11 @@ export const ResilientStore = {
 
       const mirrorPromise = (async () => {
         const col = await getMongoCollection<Session>('sessions');
-        if (col) {
-          await col.updateMany(where, { $set: { revokedAt } });
-        }
+        if (col) await col.updateMany(where, { $set: { revokedAt } });
       })();
 
       if (handledByPg) {
-        void mirrorPromise;
+        trackMirror(mirrorPromise);
       } else {
         await mirrorPromise;
         recordPendingSync('sessions', sessionId, 'upsert', { revokedAt });
@@ -537,11 +503,7 @@ export const ResilientStore = {
         try {
           const result = await withTimeout(
             prisma.session.updateMany({
-              where: {
-                userId,
-                revokedAt: null,
-                ...(exceptSessionId ? { id: { not: exceptSessionId } } : {}),
-              },
+              where: { userId, revokedAt: null, ...(exceptSessionId ? { id: { not: exceptSessionId } } : {}) },
               data: { revokedAt },
             }),
             writeTimeoutMs,
@@ -560,24 +522,562 @@ export const ResilientStore = {
         const col = await getMongoCollection<Session>('sessions');
         if (!col) return 0;
         const res = await col.updateMany(
-          {
-            userId,
-            revokedAt: null,
-            ...(exceptSessionId ? { id: { $ne: exceptSessionId } } : {}),
-          },
+          { userId, revokedAt: null, ...(exceptSessionId ? { id: { $ne: exceptSessionId } } : {}) },
           { $set: { revokedAt } }
         );
         return res.modifiedCount;
       })();
 
       if (handledByPg) {
-        void mirrorPromise;
+        trackMirror(mirrorPromise.then(() => undefined));
       } else {
         count = await mirrorPromise;
         recordPendingSync('sessions', `user:${userId}`, 'upsert', { revokedAt });
       }
-
       return count;
+    },
+  },
+
+  superAdmins: {
+    async findById(id: string): Promise<SuperAdminUser | null> {
+      return readWithFailover(
+        'superAdmins.findById',
+        'superadmin_users',
+        () => prisma.superAdminUser.findUnique({ where: { id } }),
+        async () => {
+          const col = await getMongoCollection<SuperAdminUser>('superadmin_users');
+          if (!col) return null;
+          return stripMongoId(await col.findOne({ id })) as SuperAdminUser | null;
+        }
+      );
+    },
+
+    async findByEmail(email: string): Promise<SuperAdminUser | null> {
+      const normalized = email.toLowerCase().trim();
+      return readWithFailover(
+        'superAdmins.findByEmail',
+        'superadmin_users',
+        () => prisma.superAdminUser.findUnique({ where: { email: normalized } }),
+        async () => {
+          const col = await getMongoCollection<SuperAdminUser>('superadmin_users');
+          if (!col) return null;
+          return stripMongoId(await col.findOne({ email: normalized })) as SuperAdminUser | null;
+        }
+      );
+    },
+
+    async listAll(): Promise<SuperAdminUser[]> {
+      const rows = await readWithFailover(
+        'superAdmins.listAll',
+        'superadmin_users',
+        () => prisma.superAdminUser.findMany({ orderBy: { createdAt: 'asc' } }),
+        async () => {
+          const col = await getMongoCollection<SuperAdminUser>('superadmin_users');
+          if (!col) return [];
+          const docs = await col.find({}).sort({ createdAt: 1 }).toArray();
+          return docs.map((d) => stripMongoId(d) as SuperAdminUser);
+        }
+      );
+      return rows ?? [];
+    },
+
+    async create(data: {
+      email: string;
+      passwordHash: string;
+      firstName: string;
+      lastName: string;
+      role?: SuperAdminRole;
+      status?: UserStatus;
+      createdById?: string | null;
+    }): Promise<SuperAdminUser> {
+      const now = new Date();
+      const doc: SuperAdminUser = {
+        id: crypto.randomUUID(),
+        email: data.email.toLowerCase().trim(),
+        passwordHash: data.passwordHash,
+        firstName: data.firstName.trim(),
+        lastName: data.lastName.trim(),
+        role: data.role ?? 'VIEWER',
+        status: data.status ?? 'ACTIVE',
+        createdById: data.createdById ?? null,
+        lastLoginAt: null,
+        version: 1,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      return writeEntityWithFailover({
+        context: 'superAdmins.create',
+        collection: 'superadmin_users',
+        recordKey: doc.id,
+        doc,
+        allowFkSkip: true,
+        pgWrite: () => prisma.superAdminUser.create({ data: doc }),
+      });
+    },
+
+    async update(id: string, patch: Partial<SuperAdminUser>): Promise<SuperAdminUser> {
+      const current = await this.findById(id);
+      const nextVersion = (current?.version ?? 1) + 1;
+      const updatedPatch = { ...patch, version: nextVersion, updatedAt: new Date() };
+
+      if (shouldTryPostgres() && !pendingSyncMap.has(`superadmin_users:${id}`)) {
+        const start = Date.now();
+        try {
+          const updated = await withTimeout(
+            prisma.superAdminUser.update({ where: { id }, data: updatedPatch }),
+            writeTimeoutMs,
+            'Postgres superAdmins.update'
+          );
+          markPostgresHealth(true, Date.now() - start);
+          mirrorToMongo('superadmin_users', updated);
+          return updated;
+        } catch (err) {
+          if (!isPostgresTransientError(err)) throw err;
+          handlePostgresFailure(err, 'superAdmins.update');
+        }
+      }
+
+      const col = await getMongoCollection<SuperAdminUser>('superadmin_users');
+      if (!col) throw new Error('Both PostgreSQL and MongoDB are unavailable.');
+      await col.updateOne({ id }, { $set: updatedPatch });
+      const updated = stripMongoId(await col.findOne({ id })) as SuperAdminUser | null;
+      if (!updated) throw new Error(`Superadmin ${id} not found in MongoDB failover store.`);
+      recordPendingSync(
+        'superadmin_users',
+        id,
+        'upsert',
+        updated as unknown as Record<string, unknown>,
+        nextVersion
+      );
+      return updated;
+    },
+
+    async delete(id: string): Promise<void> {
+      let handledByPg = false;
+      if (shouldTryPostgres()) {
+        const start = Date.now();
+        try {
+          await withTimeout(
+            prisma.superAdminUser.deleteMany({ where: { id } }),
+            writeTimeoutMs,
+            'Postgres superAdmins.delete'
+          );
+          markPostgresHealth(true, Date.now() - start);
+          handledByPg = true;
+        } catch (err) {
+          if (!isPostgresTransientError(err)) throw err;
+          handlePostgresFailure(err, 'superAdmins.delete');
+        }
+      }
+
+      const mirrorPromise = (async () => {
+        const col = await getMongoCollection<SuperAdminUser>('superadmin_users');
+        if (col) await col.deleteOne({ id });
+        const sCol = await getMongoCollection<SuperAdminSession>('superadmin_sessions');
+        if (sCol) await sCol.deleteMany({ superAdminId: id });
+      })();
+
+      if (handledByPg) {
+        trackMirror(mirrorPromise);
+      } else {
+        await mirrorPromise;
+        recordPendingSync('superadmin_users', id, 'delete', { id });
+      }
+    },
+  },
+
+  superAdminSessions: {
+    async create(data: {
+      superAdminId: string;
+      tokenHash: string;
+      expiresAt: Date;
+      ipAddress?: string | null;
+      userAgent?: string | null;
+    }): Promise<SuperAdminSession> {
+      const now = new Date();
+      const doc: SuperAdminSession = {
+        id: crypto.randomUUID(),
+        superAdminId: data.superAdminId,
+        tokenHash: data.tokenHash,
+        expiresAt: data.expiresAt,
+        lastActiveAt: now,
+        createdAt: now,
+        revokedAt: null,
+        ipAddress: data.ipAddress ?? null,
+        userAgent: data.userAgent ?? null,
+      };
+
+      return writeEntityWithFailover({
+        context: 'superAdminSessions.create',
+        collection: 'superadmin_sessions',
+        recordKey: doc.id,
+        doc,
+        allowFkSkip: true,
+        pgWrite: () => prisma.superAdminSession.create({ data: doc }),
+      });
+    },
+
+    async findByTokenHashWithSuperAdmin(
+      tokenHash: string
+    ): Promise<{ session: SuperAdminSession; superAdmin: SuperAdminUser } | null> {
+      return readWithFailover(
+        'superAdminSessions.findByTokenHashWithSuperAdmin',
+        'superadmin_sessions',
+        async () => {
+          const row = await prisma.superAdminSession.findUnique({
+            where: { tokenHash },
+            include: { superAdmin: true },
+          });
+          if (!row) return null;
+          const { superAdmin, ...session } = row;
+          return { session, superAdmin };
+        },
+        async () => {
+          const sCol = await getMongoCollection<SuperAdminSession>('superadmin_sessions');
+          const aCol = await getMongoCollection<SuperAdminUser>('superadmin_users');
+          if (!sCol || !aCol) return null;
+          const session = stripMongoId(await sCol.findOne({ tokenHash })) as SuperAdminSession | null;
+          if (!session) return null;
+          const superAdmin = stripMongoId(
+            await aCol.findOne({ id: session.superAdminId })
+          ) as SuperAdminUser | null;
+          if (!superAdmin) return null;
+          return { session, superAdmin };
+        }
+      );
+    },
+
+    async updateById(id: string, patch: Partial<SuperAdminSession>): Promise<void> {
+      if (shouldTryPostgres() && !pendingSyncMap.has(`superadmin_sessions:${id}`)) {
+        const start = Date.now();
+        try {
+          await withTimeout(
+            prisma.superAdminSession.update({ where: { id }, data: patch }),
+            writeTimeoutMs,
+            'Postgres superAdminSessions.updateById'
+          );
+          markPostgresHealth(true, Date.now() - start);
+          trackMirror(
+            (async () => {
+              const col = await getMongoCollection<SuperAdminSession>('superadmin_sessions');
+              if (col) await col.updateOne({ id }, { $set: patch });
+            })()
+          );
+          return;
+        } catch (err) {
+          if (!isPostgresTransientError(err)) throw err;
+          handlePostgresFailure(err, 'superAdminSessions.updateById');
+        }
+      }
+
+      const col = await getMongoCollection<SuperAdminSession>('superadmin_sessions');
+      if (col) {
+        await col.updateOne({ id }, { $set: patch });
+        recordPendingSync('superadmin_sessions', id, 'upsert', patch as Record<string, unknown>);
+      }
+    },
+
+    async revokeByTokenHash(tokenHash: string): Promise<boolean> {
+      const revokedAt = new Date();
+      let handledByPg = false;
+
+      if (shouldTryPostgres()) {
+        const start = Date.now();
+        try {
+          await withTimeout(
+            prisma.superAdminSession.updateMany({ where: { tokenHash, revokedAt: null }, data: { revokedAt } }),
+            writeTimeoutMs,
+            'Postgres superAdminSessions.revokeByTokenHash'
+          );
+          markPostgresHealth(true, Date.now() - start);
+          handledByPg = true;
+        } catch (err) {
+          if (!isPostgresTransientError(err)) throw err;
+          handlePostgresFailure(err, 'superAdminSessions.revokeByTokenHash');
+        }
+      }
+
+      const mirrorPromise = (async () => {
+        const col = await getMongoCollection<SuperAdminSession>('superadmin_sessions');
+        if (col) await col.updateMany({ tokenHash, revokedAt: null }, { $set: { revokedAt } });
+      })();
+
+      if (handledByPg) {
+        trackMirror(mirrorPromise);
+      } else {
+        await mirrorPromise;
+        recordPendingSync('superadmin_sessions', `tokenHash:${tokenHash}`, 'upsert', { revokedAt });
+      }
+      return true;
+    },
+
+    async revokeAllForSuperAdmin(superAdminId: string, exceptSessionId?: string): Promise<number> {
+      const revokedAt = new Date();
+      let count = 0;
+      let handledByPg = false;
+
+      if (shouldTryPostgres()) {
+        const start = Date.now();
+        try {
+          const result = await withTimeout(
+            prisma.superAdminSession.updateMany({
+              where: {
+                superAdminId,
+                revokedAt: null,
+                ...(exceptSessionId ? { id: { not: exceptSessionId } } : {}),
+              },
+              data: { revokedAt },
+            }),
+            writeTimeoutMs,
+            'Postgres superAdminSessions.revokeAllForSuperAdmin'
+          );
+          markPostgresHealth(true, Date.now() - start);
+          count = result.count;
+          handledByPg = true;
+        } catch (err) {
+          if (!isPostgresTransientError(err)) throw err;
+          handlePostgresFailure(err, 'superAdminSessions.revokeAllForSuperAdmin');
+        }
+      }
+
+      const mirrorPromise = (async () => {
+        const col = await getMongoCollection<SuperAdminSession>('superadmin_sessions');
+        if (!col) return 0;
+        const res = await col.updateMany(
+          { superAdminId, revokedAt: null, ...(exceptSessionId ? { id: { $ne: exceptSessionId } } : {}) },
+          { $set: { revokedAt } }
+        );
+        return res.modifiedCount;
+      })();
+
+      if (handledByPg) {
+        trackMirror(mirrorPromise.then(() => undefined));
+      } else {
+        count = await mirrorPromise;
+        recordPendingSync('superadmin_sessions', `superAdmin:${superAdminId}`, 'upsert', { revokedAt });
+      }
+      return count;
+    },
+  },
+
+  loginOtps: {
+    async invalidateAndCreate(email: string, codeHash: string, expiresAt: Date): Promise<LoginOtp> {
+      const normalized = email.toLowerCase().trim();
+      const now = new Date();
+      const doc: LoginOtp = {
+        id: crypto.randomUUID(),
+        email: normalized,
+        codeHash,
+        attempts: 0,
+        expiresAt,
+        usedAt: null,
+        createdAt: now,
+      };
+
+      if (shouldTryPostgres()) {
+        const start = Date.now();
+        try {
+          await withTimeout(
+            prisma.loginOtp.updateMany({ where: { email: normalized, usedAt: null }, data: { usedAt: now } }),
+            writeTimeoutMs,
+            'Postgres loginOtps.invalidate'
+          );
+          const created = await withTimeout(
+            prisma.loginOtp.create({ data: doc }),
+            writeTimeoutMs,
+            'Postgres loginOtps.create'
+          );
+          markPostgresHealth(true, Date.now() - start);
+          trackMirror(
+            (async () => {
+              const col = await getMongoCollection<LoginOtp>('login_otps');
+              if (col) {
+                await col.updateMany({ email: normalized, usedAt: null }, { $set: { usedAt: now } });
+                await col.updateOne({ id: created.id }, { $set: created }, { upsert: true });
+              }
+            })()
+          );
+          return created;
+        } catch (err) {
+          if (!isPostgresTransientError(err)) throw err;
+          handlePostgresFailure(err, 'loginOtps.create');
+        }
+      }
+
+      const col = await getMongoCollection<LoginOtp>('login_otps');
+      if (!col) throw new Error('Both PostgreSQL and MongoDB are unavailable.');
+      await col.updateMany({ email: normalized, usedAt: null }, { $set: { usedAt: now } });
+      await col.insertOne(doc);
+      recordPendingSync('login_otps', doc.id, 'upsert', doc as unknown as Record<string, unknown>);
+      return doc;
+    },
+
+    async findLatestUnusedForEmail(email: string): Promise<LoginOtp | null> {
+      const normalized = email.toLowerCase().trim();
+      return readWithFailover(
+        'loginOtps.findLatest',
+        'login_otps',
+        () => prisma.loginOtp.findFirst({ where: { email: normalized, usedAt: null }, orderBy: { createdAt: 'desc' } }),
+        async () => {
+          const col = await getMongoCollection<LoginOtp>('login_otps');
+          if (!col) return null;
+          return stripMongoId(
+            await col.findOne({ email: normalized, usedAt: null }, { sort: { createdAt: -1 } })
+          ) as LoginOtp | null;
+        }
+      );
+    },
+
+    async markUsed(id: string): Promise<void> {
+      const usedAt = new Date();
+      let handledByPg = false;
+      if (shouldTryPostgres()) {
+        try {
+          await withTimeout(prisma.loginOtp.updateMany({ where: { id }, data: { usedAt } }), writeTimeoutMs, 'Postgres loginOtps.markUsed');
+          handledByPg = true;
+        } catch (err) {
+          if (!isPostgresTransientError(err)) throw err;
+          handlePostgresFailure(err, 'loginOtps.markUsed');
+        }
+      }
+      const col = await getMongoCollection<LoginOtp>('login_otps');
+      if (col) await col.updateOne({ id }, { $set: { usedAt } });
+      if (!handledByPg) recordPendingSync('login_otps', id, 'upsert', { usedAt });
+    },
+
+    async incrementAttempts(id: string, nextAttempts: number, invalidate = false): Promise<void> {
+      const patch = invalidate ? { attempts: nextAttempts, usedAt: new Date() } : { attempts: nextAttempts };
+      let handledByPg = false;
+      if (shouldTryPostgres()) {
+        try {
+          await withTimeout(prisma.loginOtp.updateMany({ where: { id }, data: patch }), writeTimeoutMs, 'Postgres loginOtps.attempts');
+          handledByPg = true;
+        } catch (err) {
+          if (!isPostgresTransientError(err)) throw err;
+          handlePostgresFailure(err, 'loginOtps.attempts');
+        }
+      }
+      const col = await getMongoCollection<LoginOtp>('login_otps');
+      if (col) await col.updateOne({ id }, { $set: patch });
+      if (!handledByPg) recordPendingSync('login_otps', id, 'upsert', patch);
+    },
+  },
+
+  passwordResetTokens: {
+    async invalidateAndCreate(userId: string, tokenHash: string, expiresAt: Date): Promise<PasswordResetToken> {
+      const now = new Date();
+      const doc: PasswordResetToken = {
+        id: crypto.randomUUID(),
+        userId,
+        tokenHash,
+        expiresAt,
+        usedAt: null,
+        createdAt: now,
+      };
+      if (shouldTryPostgres() && !pendingSyncMap.has(`users:${userId}`)) {
+        try {
+          await withTimeout(
+            prisma.passwordResetToken.updateMany({ where: { userId, usedAt: null }, data: { usedAt: now } }),
+            writeTimeoutMs,
+            'Postgres passwordReset.invalidate'
+          );
+          const created = await withTimeout(prisma.passwordResetToken.create({ data: doc }), writeTimeoutMs, 'Postgres passwordReset.create');
+          trackMirror(
+            (async () => {
+              const col = await getMongoCollection<PasswordResetToken>('password_reset_tokens');
+              if (col) {
+                await col.updateMany({ userId, usedAt: null }, { $set: { usedAt: now } });
+                await col.updateOne({ id: created.id }, { $set: created }, { upsert: true });
+              }
+            })()
+          );
+          return created;
+        } catch (err) {
+          if (!isPostgresTransientError(err)) throw err;
+          handlePostgresFailure(err, 'passwordReset.create');
+        }
+      }
+      const col = await getMongoCollection<PasswordResetToken>('password_reset_tokens');
+      if (!col) throw new Error('Both PostgreSQL and MongoDB are unavailable.');
+      await col.updateMany({ userId, usedAt: null }, { $set: { usedAt: now } });
+      await col.insertOne(doc);
+      recordPendingSync('password_reset_tokens', doc.id, 'upsert', doc as unknown as Record<string, unknown>);
+      return doc;
+    },
+
+    async findByTokenHashWithUser(tokenHash: string): Promise<(PasswordResetToken & { user: User }) | null> {
+      return readWithFailover(
+        'passwordReset.find',
+        'password_reset_tokens',
+        () => prisma.passwordResetToken.findUnique({ where: { tokenHash }, include: { user: true } }),
+        async () => {
+          const col = await getMongoCollection<PasswordResetToken>('password_reset_tokens');
+          const uCol = await getMongoCollection<User>('users');
+          if (!col || !uCol) return null;
+          const rec = stripMongoId(await col.findOne({ tokenHash })) as PasswordResetToken | null;
+          if (!rec) return null;
+          const user = stripMongoId(await uCol.findOne({ id: rec.userId })) as User | null;
+          return user ? { ...rec, user } : null;
+        }
+      );
+    },
+
+    async markUsed(id: string): Promise<void> {
+      const usedAt = new Date();
+      let handledByPg = false;
+      if (shouldTryPostgres()) {
+        try {
+          await withTimeout(prisma.passwordResetToken.update({ where: { id }, data: { usedAt } }), writeTimeoutMs, 'Postgres passwordReset.markUsed');
+          handledByPg = true;
+        } catch (err) {
+          if (!isPostgresTransientError(err)) throw err;
+          handlePostgresFailure(err, 'passwordReset.markUsed');
+        }
+      }
+      const col = await getMongoCollection<PasswordResetToken>('password_reset_tokens');
+      if (col) await col.updateOne({ id }, { $set: { usedAt } });
+      if (!handledByPg) recordPendingSync('password_reset_tokens', id, 'upsert', { usedAt });
+    },
+  },
+
+  mfaEnrollments: {
+    async findByUserId(userId: string): Promise<MfaEnrollment | null> {
+      return readWithFailover(
+        'mfaEnrollments.findByUserId',
+        'mfa_enrollments',
+        () => prisma.mfaEnrollment.findUnique({ where: { userId } }),
+        async () => {
+          const col = await getMongoCollection<MfaEnrollment>('mfa_enrollments');
+          if (!col) return null;
+          return stripMongoId(await col.findOne({ userId })) as MfaEnrollment | null;
+        }
+      );
+    },
+
+    async upsert(enrollment: MfaEnrollment): Promise<MfaEnrollment> {
+      return writeEntityWithFailover({
+        context: 'mfaEnrollments.upsert',
+        collection: 'mfa_enrollments',
+        recordKey: enrollment.userId,
+        uniqueField: 'userId',
+        doc: enrollment,
+        allowFkSkip: true,
+        pgWrite: () =>
+          prisma.mfaEnrollment.upsert({
+            where: { userId: enrollment.userId },
+            create: enrollment,
+            update: {
+              totpEnabled: enrollment.totpEnabled,
+              secretEncrypted: enrollment.secretEncrypted,
+              pendingSecretEncrypted: enrollment.pendingSecretEncrypted,
+              recoveryCodeHashes: enrollment.recoveryCodeHashes,
+              verifiedAt: enrollment.verifiedAt,
+              lastUsedStep: enrollment.lastUsedStep,
+              version: enrollment.version,
+            },
+          }),
+      });
     },
   },
 
@@ -625,39 +1125,29 @@ export const ResilientStore = {
     },
 
     async upsert(org: Organization): Promise<Organization> {
-      if (shouldTryPostgres()) {
-        const start = Date.now();
-        try {
-          const saved = await withTimeout(
-            prisma.organization.upsert({
-              where: { slug: org.slug },
-              create: org,
-              update: {
-                name: org.name,
-                logoUrl: org.logoUrl,
-                primaryColor: org.primaryColor,
-                loginTitle: org.loginTitle,
-                requireMfa: org.requireMfa,
-                isActive: org.isActive,
-              },
-            }),
-            writeTimeoutMs,
-            'Postgres organizations.upsert'
-          );
-          markPostgresHealth(true, Date.now() - start);
-          void mirrorToMongo('organizations', saved);
-          return saved;
-        } catch (err) {
-          if (!isPostgresTransientError(err)) throw err;
-          handlePostgresFailure(err, 'organizations.upsert');
-        }
-      }
-
-      const col = await getMongoCollection<Organization>('organizations');
-      if (!col) throw new Error('Both PostgreSQL and MongoDB are unavailable.');
-      await col.updateOne({ slug: org.slug }, { $set: org }, { upsert: true });
-      recordPendingSync('organizations', org.id, 'upsert', org as unknown as Record<string, unknown>);
-      return org;
+      return writeEntityWithFailover({
+        context: 'organizations.upsert',
+        collection: 'organizations',
+        recordKey: org.id,
+        uniqueField: 'id',
+        doc: org,
+        mongoFilter: { slug: org.slug },
+        pgWrite: () =>
+          prisma.organization.upsert({
+            where: { slug: org.slug },
+            create: org,
+            update: {
+              name: org.name,
+              applicationId: org.applicationId,
+              logoUrl: org.logoUrl,
+              primaryColor: org.primaryColor,
+              loginTitle: org.loginTitle,
+              requireMfa: org.requireMfa,
+              isActive: org.isActive,
+              version: org.version,
+            },
+          }),
+      });
     },
   },
 
@@ -666,10 +1156,7 @@ export const ResilientStore = {
       return readWithFailover(
         'memberships.findByUserAndOrg',
         'memberships',
-        () =>
-          prisma.membership.findUnique({
-            where: { userId_organizationId: { userId, organizationId } },
-          }),
+        () => prisma.membership.findUnique({ where: { userId_organizationId: { userId, organizationId } } }),
         async () => {
           const col = await getMongoCollection<Membership>('memberships');
           if (!col) return null;
@@ -679,77 +1166,62 @@ export const ResilientStore = {
     },
 
     async upsert(membership: Membership): Promise<Membership> {
+      return writeEntityWithFailover({
+        context: 'memberships.upsert',
+        collection: 'memberships',
+        recordKey: membership.id,
+        uniqueField: 'id',
+        doc: membership,
+        allowFkSkip: true,
+        mongoFilter: { userId: membership.userId, organizationId: membership.organizationId },
+        pgWrite: () =>
+          prisma.membership.upsert({
+            where: { userId_organizationId: { userId: membership.userId, organizationId: membership.organizationId } },
+            create: membership,
+            update: {
+              role: membership.role,
+              permissions: membership.permissions,
+              department: membership.department,
+              allowedServices: membership.allowedServices,
+              version: membership.version,
+            },
+          }),
+      });
+    },
+
+    async remove(id: string): Promise<void> {
+      let handledByPg = false;
       if (shouldTryPostgres()) {
-        const start = Date.now();
         try {
-          const saved = await withTimeout(
-            prisma.membership.upsert({
-              where: {
-                userId_organizationId: {
-                  userId: membership.userId,
-                  organizationId: membership.organizationId,
-                },
-              },
-              create: membership,
-              update: {
-                role: membership.role,
-                permissions: membership.permissions,
-                department: membership.department,
-                allowedServices: membership.allowedServices,
-              },
-            }),
-            writeTimeoutMs,
-            'Postgres memberships.upsert'
-          );
-          markPostgresHealth(true, Date.now() - start);
-          void mirrorToMongo('memberships', saved);
-          return saved;
+          await withTimeout(prisma.membership.deleteMany({ where: { id } }), writeTimeoutMs, 'Postgres memberships.remove');
+          handledByPg = true;
         } catch (err) {
           if (!isPostgresTransientError(err)) throw err;
-          handlePostgresFailure(err, 'memberships.upsert');
+          handlePostgresFailure(err, 'memberships.remove');
         }
       }
-
       const col = await getMongoCollection<Membership>('memberships');
-      if (!col) throw new Error('Both PostgreSQL and MongoDB are unavailable.');
-      await col.updateOne(
-        { userId: membership.userId, organizationId: membership.organizationId },
-        { $set: membership },
-        { upsert: true }
-      );
-      recordPendingSync(
-        'memberships',
-        membership.id,
-        'upsert',
-        membership as unknown as Record<string, unknown>
-      );
-      return membership;
+      if (col) await col.deleteMany({ id });
+      if (!handledByPg) recordPendingSync('memberships', id, 'delete');
     },
 
     async listForUser(userId: string): Promise<Array<Membership & { organization: Organization }>> {
       const rows = await readWithFailover(
         'memberships.listForUser',
         'memberships',
-        () =>
-          prisma.membership.findMany({
-            where: { userId },
-            include: { organization: true },
-            orderBy: { createdAt: 'desc' },
-          }),
+        () => prisma.membership.findMany({ where: { userId }, include: { organization: true }, orderBy: { createdAt: 'desc' } }),
         async () => {
           const memCol = await getMongoCollection<Membership>('memberships');
           const orgCol = await getMongoCollection<Organization>('organizations');
           if (!memCol || !orgCol) return [];
           const mems = await memCol.find({ userId }).sort({ createdAt: -1 }).toArray();
           const orgIds = mems.map((m) => m.organizationId);
-          const orgs =
-            orgIds.length > 0 ? await orgCol.find({ id: { $in: orgIds } }).toArray() : [];
+          const orgs = orgIds.length > 0 ? await orgCol.find({ id: { $in: orgIds } }).toArray() : [];
           const orgMap = new Map(orgs.map((o) => [o.id, stripMongoId(o) as Organization]));
           return mems
             .map((m) => {
               const org = orgMap.get(m.organizationId);
-              if (!org) return null;
-              return { ...(stripMongoId(m) as Membership), organization: org };
+              return org ? { ...(stripMongoId(m) as Membership), organization: org } : null;
             })
             .filter((item): item is Membership & { organization: Organization } => item !== null);
         }
@@ -759,7 +1231,7 @@ export const ResilientStore = {
 
     async listByOrganization(
       organizationId: string
-    ): Promise<Array<Membership & { user: Pick<User, 'id' | 'email' | 'firstName' | 'lastName' | 'status' | 'role'> }>> {
+    ): Promise<Array<Membership & { user: Pick<User, 'id' | 'email' | 'username' | 'firstName' | 'lastName' | 'status' | 'role'> }>> {
       const rows = await readWithFailover(
         'memberships.listByOrganization',
         'memberships',
@@ -767,16 +1239,7 @@ export const ResilientStore = {
           prisma.membership.findMany({
             where: { organizationId },
             include: {
-              user: {
-                select: {
-                  id: true,
-                  email: true,
-                  firstName: true,
-                  lastName: true,
-                  status: true,
-                  role: true,
-                },
-              },
+              user: { select: { id: true, email: true, username: true, firstName: true, lastName: true, status: true, role: true } },
             },
             orderBy: { createdAt: 'asc' },
           }),
@@ -786,35 +1249,477 @@ export const ResilientStore = {
           if (!memCol || !userCol) return [];
           const mems = await memCol.find({ organizationId }).sort({ createdAt: 1 }).toArray();
           const userIds = mems.map((m) => m.userId);
-          const users =
-            userIds.length > 0 ? await userCol.find({ id: { $in: userIds } }).toArray() : [];
+          const users = userIds.length > 0 ? await userCol.find({ id: { $in: userIds } }).toArray() : [];
           const userMap = new Map(users.map((u) => [u.id, stripMongoId(u) as User]));
           return mems
             .map((m) => {
-              const user = userMap.get(m.userId);
-              if (!user) return null;
+              const u = userMap.get(m.userId);
+              if (!u) return null;
               return {
                 ...(stripMongoId(m) as Membership),
-                user: {
-                  id: user.id,
-                  email: user.email,
-                  firstName: user.firstName,
-                  lastName: user.lastName,
-                  status: user.status,
-                  role: user.role,
-                },
+                user: { id: u.id, email: u.email, username: u.username ?? null, firstName: u.firstName, lastName: u.lastName, status: u.status, role: u.role },
               };
             })
-            .filter(
-              (
-                item
-              ): item is Membership & {
-                user: Pick<User, 'id' | 'email' | 'firstName' | 'lastName' | 'status' | 'role'>;
-              } => item !== null
-            );
+            .filter((x): x is any => x !== null);
         }
       );
       return rows ?? [];
+    },
+  },
+
+  invitations: {
+    async listByOrganization(organizationId: string): Promise<OrganizationInvitation[]> {
+      const rows = await readWithFailover(
+        'invitations.listByOrg',
+        'organization_invitations',
+        () => prisma.organizationInvitation.findMany({ where: { organizationId }, orderBy: { createdAt: 'desc' } }),
+        async () => {
+          const col = await getMongoCollection<OrganizationInvitation>('organization_invitations');
+          if (!col) return [];
+          const docs = await col.find({ organizationId }).sort({ createdAt: -1 }).toArray();
+          return docs.map((d) => stripMongoId(d) as OrganizationInvitation);
+        }
+      );
+      return rows ?? [];
+    },
+
+    async findByTokenHash(tokenHash: string): Promise<OrganizationInvitation | null> {
+      return readWithFailover(
+        'invitations.findByTokenHash',
+        'organization_invitations',
+        () => prisma.organizationInvitation.findUnique({ where: { tokenHash } }),
+        async () => {
+          const col = await getMongoCollection<OrganizationInvitation>('organization_invitations');
+          if (!col) return null;
+          return stripMongoId(await col.findOne({ tokenHash })) as OrganizationInvitation | null;
+        }
+      );
+    },
+
+    async upsert(inv: OrganizationInvitation): Promise<OrganizationInvitation> {
+      return writeEntityWithFailover({
+        context: 'invitations.upsert',
+        collection: 'organization_invitations',
+        recordKey: inv.id,
+        doc: inv,
+        allowFkSkip: true,
+        pgWrite: () =>
+          prisma.organizationInvitation.upsert({
+            where: { id: inv.id },
+            create: inv,
+            update: {
+              role: inv.role,
+              department: inv.department,
+              allowedServices: inv.allowedServices,
+              status: inv.status,
+              acceptedAt: inv.acceptedAt,
+            },
+          }),
+      });
+    },
+  },
+
+  applications: {
+    async findById(id: string): Promise<Application | null> {
+      return readWithFailover(
+        'applications.findById',
+        'applications',
+        () => prisma.application.findUnique({ where: { id } }),
+        async () => {
+          const col = await getMongoCollection<Application>('applications');
+          if (!col) return null;
+          return stripMongoId(await col.findOne({ id })) as Application | null;
+        }
+      );
+    },
+
+    async findBySlug(slug: string): Promise<Application | null> {
+      return readWithFailover(
+        'applications.findBySlug',
+        'applications',
+        () => prisma.application.findUnique({ where: { slug: slug.toLowerCase() } }),
+        async () => {
+          const col = await getMongoCollection<Application>('applications');
+          if (!col) return null;
+          return stripMongoId(await col.findOne({ slug: slug.toLowerCase() })) as Application | null;
+        }
+      );
+    },
+
+    async listByOwner(ownerUserId: string): Promise<Application[]> {
+      const rows = await readWithFailover(
+        'applications.listByOwner',
+        'applications',
+        () => prisma.application.findMany({ where: { ownerUserId }, orderBy: { updatedAt: 'desc' } }),
+        async () => {
+          const col = await getMongoCollection<Application>('applications');
+          if (!col) return [];
+          const docs = await col.find({ ownerUserId }).sort({ updatedAt: -1 }).toArray();
+          return docs.map((d) => stripMongoId(d) as Application);
+        }
+      );
+      return rows ?? [];
+    },
+
+    async listAll(): Promise<Application[]> {
+      const rows = await readWithFailover(
+        'applications.listAll',
+        'applications',
+        () => prisma.application.findMany({ orderBy: { updatedAt: 'desc' } }),
+        async () => {
+          const col = await getMongoCollection<Application>('applications');
+          if (!col) return [];
+          const docs = await col.find({}).sort({ updatedAt: -1 }).toArray();
+          return docs.map((d) => stripMongoId(d) as Application);
+        }
+      );
+      return rows ?? [];
+    },
+
+    async upsert(app: Application): Promise<Application> {
+      return writeEntityWithFailover({
+        context: 'applications.upsert',
+        collection: 'applications',
+        recordKey: app.id,
+        doc: app,
+        allowFkSkip: true,
+        pgWrite: () =>
+          prisma.application.upsert({
+            where: { id: app.id },
+            create: app,
+            update: {
+              name: app.name,
+              slug: app.slug,
+              applicationType: app.applicationType,
+              logoUrl: app.logoUrl,
+              isActive: app.isActive,
+              version: app.version,
+            },
+          }),
+      });
+    },
+
+    async deleteById(id: string): Promise<void> {
+      let handledByPg = false;
+      if (shouldTryPostgres()) {
+        try {
+          await withTimeout(prisma.application.deleteMany({ where: { id } }), writeTimeoutMs, 'Postgres applications.delete');
+          handledByPg = true;
+        } catch (err) {
+          if (!isPostgresTransientError(err)) throw err;
+          handlePostgresFailure(err, 'applications.delete');
+        }
+      }
+      const col = await getMongoCollection<Application>('applications');
+      if (col) await col.deleteMany({ id });
+      if (!handledByPg) recordPendingSync('applications', id, 'delete');
+    },
+  },
+
+  applicationEnvironments: {
+    async listByApplication(applicationId: string): Promise<ApplicationEnvironment[]> {
+      const rows = await readWithFailover(
+        'appEnvs.list',
+        'application_environments',
+        () => prisma.applicationEnvironment.findMany({ where: { applicationId }, orderBy: { createdAt: 'asc' } }),
+        async () => {
+          const col = await getMongoCollection<ApplicationEnvironment>('application_environments');
+          if (!col) return [];
+          const docs = await col.find({ applicationId }).sort({ createdAt: 1 }).toArray();
+          return docs.map((d) => stripMongoId(d) as ApplicationEnvironment);
+        }
+      );
+      return rows ?? [];
+    },
+
+    async upsert(envDoc: ApplicationEnvironment): Promise<ApplicationEnvironment> {
+      return writeEntityWithFailover({
+        context: 'appEnvs.upsert',
+        collection: 'application_environments',
+        recordKey: envDoc.id,
+        doc: envDoc,
+        allowFkSkip: true,
+        pgWrite: () =>
+          prisma.applicationEnvironment.upsert({
+            where: { id: envDoc.id },
+            create: envDoc,
+            update: { domain: envDoc.domain, isActive: envDoc.isActive },
+          }),
+      });
+    },
+  },
+
+  authConfigs: {
+    async findByApplicationId(applicationId: string): Promise<ApplicationAuthenticationConfig | null> {
+      return readWithFailover(
+        'authConfigs.findByApp',
+        'application_authentication_configs',
+        () => prisma.applicationAuthenticationConfig.findUnique({ where: { applicationId } }),
+        async () => {
+          const col = await getMongoCollection<ApplicationAuthenticationConfig>('application_authentication_configs');
+          if (!col) return null;
+          return stripMongoId(await col.findOne({ applicationId })) as ApplicationAuthenticationConfig | null;
+        }
+      );
+    },
+
+    async upsert(cfg: ApplicationAuthenticationConfig): Promise<ApplicationAuthenticationConfig> {
+      return writeEntityWithFailover({
+        context: 'authConfigs.upsert',
+        collection: 'application_authentication_configs',
+        recordKey: cfg.applicationId,
+        uniqueField: 'applicationId',
+        doc: cfg,
+        allowFkSkip: true,
+        pgWrite: () =>
+          prisma.applicationAuthenticationConfig.upsert({
+            where: { applicationId: cfg.applicationId },
+            create: cfg,
+            update: {
+              identifiersEmail: cfg.identifiersEmail,
+              identifiersUsername: cfg.identifiersUsername,
+              methodPassword: cfg.methodPassword,
+              methodEmailOtp: cfg.methodEmailOtp,
+              methodAuthenticator: cfg.methodAuthenticator,
+              methodGoogle: cfg.methodGoogle,
+              mfaEnabled: cfg.mfaEnabled,
+              mfaRequired: cfg.mfaRequired,
+              version: cfg.version,
+            },
+          }),
+      });
+    },
+  },
+
+  brandings: {
+    async findByApplicationId(applicationId: string): Promise<ApplicationBranding | null> {
+      return readWithFailover(
+        'brandings.findByApp',
+        'application_brandings',
+        () => prisma.applicationBranding.findUnique({ where: { applicationId } }),
+        async () => {
+          const col = await getMongoCollection<ApplicationBranding>('application_brandings');
+          if (!col) return null;
+          return stripMongoId(await col.findOne({ applicationId })) as ApplicationBranding | null;
+        }
+      );
+    },
+
+    async findByOrganizationId(organizationId: string): Promise<ApplicationBranding | null> {
+      return readWithFailover(
+        'brandings.findByOrg',
+        'application_brandings',
+        () => prisma.applicationBranding.findUnique({ where: { organizationId } }),
+        async () => {
+          const col = await getMongoCollection<ApplicationBranding>('application_brandings');
+          if (!col) return null;
+          return stripMongoId(await col.findOne({ organizationId })) as ApplicationBranding | null;
+        }
+      );
+    },
+
+    async upsert(branding: ApplicationBranding): Promise<ApplicationBranding> {
+      return writeEntityWithFailover({
+        context: 'brandings.upsert',
+        collection: 'application_brandings',
+        recordKey: branding.id,
+        doc: branding,
+        allowFkSkip: true,
+        pgWrite: () =>
+          prisma.applicationBranding.upsert({
+            where: { id: branding.id },
+            create: branding as any,
+            update: {
+              appName: branding.appName,
+              orgName: branding.orgName,
+              logoUrl: branding.logoUrl,
+              faviconUrl: branding.faviconUrl,
+              primaryColor: branding.primaryColor,
+              buttonColor: branding.buttonColor,
+              cardTitle: branding.cardTitle,
+              cardSubtitle: branding.cardSubtitle,
+              backgroundColor: branding.backgroundColor,
+              borderRadius: branding.borderRadius,
+              enabledMethods: branding.enabledMethods as any,
+              allowSignup: branding.allowSignup,
+              allowForgotPassword: branding.allowForgotPassword,
+              version: branding.version,
+            },
+          }),
+      });
+    },
+  },
+
+  services: {
+    async findByClientId(oauthClientId: string): Promise<Service | null> {
+      return readWithFailover(
+        'services.findByClient',
+        'services',
+        () => prisma.service.findUnique({ where: { oauthClientId } }),
+        async () => {
+          const col = await getMongoCollection<Service>('services');
+          if (!col) return null;
+          return stripMongoId(await col.findOne({ oauthClientId })) as Service | null;
+        }
+      );
+    },
+
+    async findByAppname(appname: string): Promise<Service | null> {
+      return readWithFailover(
+        'services.findByAppname',
+        'services',
+        () => prisma.service.findUnique({ where: { appname } }),
+        async () => {
+          const col = await getMongoCollection<Service>('services');
+          if (!col) return null;
+          return stripMongoId(await col.findOne({ appname })) as Service | null;
+        }
+      );
+    },
+
+    async listByOrganization(organizationId: string): Promise<Service[]> {
+      const rows = await readWithFailover(
+        'services.listByOrg',
+        'services',
+        () => prisma.service.findMany({ where: { organizationId }, orderBy: { createdAt: 'asc' } }),
+        async () => {
+          const col = await getMongoCollection<Service>('services');
+          if (!col) return [];
+          const docs = await col.find({ organizationId }).sort({ createdAt: 1 }).toArray();
+          return docs.map((d) => stripMongoId(d) as Service);
+        }
+      );
+      return rows ?? [];
+    },
+
+    async upsert(svc: Service): Promise<Service> {
+      return writeEntityWithFailover({
+        context: 'services.upsert',
+        collection: 'services',
+        recordKey: svc.id,
+        doc: svc,
+        allowFkSkip: true,
+        pgWrite: () =>
+          prisma.service.upsert({
+            where: { id: svc.id },
+            create: svc,
+            update: {
+              name: svc.name,
+              appUrl: svc.appUrl,
+              logoutUrl: svc.logoutUrl,
+              logoUrl: svc.logoUrl,
+              accessPolicy: svc.accessPolicy,
+              isActive: svc.isActive,
+              version: svc.version,
+            },
+          }),
+      });
+    },
+  },
+
+  serviceAccesses: {
+    async findByServiceAndUser(serviceId: string, userId: string): Promise<ServiceAccess | null> {
+      return readWithFailover(
+        'serviceAccesses.find',
+        'service_accesses',
+        () => prisma.serviceAccess.findUnique({ where: { serviceId_userId: { serviceId, userId } } }),
+        async () => {
+          const col = await getMongoCollection<ServiceAccess>('service_accesses');
+          if (!col) return null;
+          return stripMongoId(await col.findOne({ serviceId, userId })) as ServiceAccess | null;
+        }
+      );
+    },
+
+    async listByServiceIds(serviceIds: string[]): Promise<ServiceAccess[]> {
+      if (serviceIds.length === 0) return [];
+      const rows = await readWithFailover(
+        'serviceAccesses.list',
+        'service_accesses',
+        () => prisma.serviceAccess.findMany({ where: { serviceId: { in: serviceIds } } }),
+        async () => {
+          const col = await getMongoCollection<ServiceAccess>('service_accesses');
+          if (!col) return [];
+          const docs = await col.find({ serviceId: { $in: serviceIds } }).toArray();
+          return docs.map((d) => stripMongoId(d) as ServiceAccess);
+        }
+      );
+      return rows ?? [];
+    },
+
+    async upsert(access: ServiceAccess): Promise<ServiceAccess> {
+      return writeEntityWithFailover({
+        context: 'serviceAccesses.upsert',
+        collection: 'service_accesses',
+        recordKey: `${access.serviceId}:${access.userId}`,
+        doc: access,
+        allowFkSkip: true,
+        mongoFilter: { serviceId: access.serviceId, userId: access.userId },
+        pgWrite: () =>
+          prisma.serviceAccess.upsert({
+            where: { serviceId_userId: { serviceId: access.serviceId, userId: access.userId } },
+            create: access,
+            update: {
+              granted: access.granted,
+              revokedAt: access.revokedAt,
+              membershipId: access.membershipId,
+              grantedByUserId: access.grantedByUserId,
+              version: access.version,
+            },
+          }),
+      });
+    },
+  },
+
+  credentials: {
+    async findBySecretHash(secretHash: string): Promise<ApplicationCredential | null> {
+      return readWithFailover(
+        'credentials.findByHash',
+        'application_credentials',
+        () => prisma.applicationCredential.findUnique({ where: { secretHash } }),
+        async () => {
+          const col = await getMongoCollection<ApplicationCredential>('application_credentials');
+          if (!col) return null;
+          return stripMongoId(await col.findOne({ secretHash })) as ApplicationCredential | null;
+        }
+      );
+    },
+
+    async listByClientIds(clientIds: string[]): Promise<ApplicationCredential[]> {
+      if (clientIds.length === 0) return [];
+      const rows = await readWithFailover(
+        'credentials.listByClients',
+        'application_credentials',
+        () => prisma.applicationCredential.findMany({ where: { clientId: { in: clientIds } }, orderBy: { createdAt: 'desc' } }),
+        async () => {
+          const col = await getMongoCollection<ApplicationCredential>('application_credentials');
+          if (!col) return [];
+          const docs = await col.find({ clientId: { $in: clientIds } }).sort({ createdAt: -1 }).toArray();
+          return docs.map((d) => stripMongoId(d) as ApplicationCredential);
+        }
+      );
+      return rows ?? [];
+    },
+
+    async upsert(cred: ApplicationCredential): Promise<ApplicationCredential> {
+      return writeEntityWithFailover({
+        context: 'credentials.upsert',
+        collection: 'application_credentials',
+        recordKey: cred.id,
+        doc: cred,
+        allowFkSkip: true,
+        pgWrite: () =>
+          prisma.applicationCredential.upsert({
+            where: { id: cred.id },
+            create: cred,
+            update: {
+              isActive: cred.isActive,
+              lastUsedAt: cred.lastUsedAt,
+              rotatedAt: cred.rotatedAt,
+              revokedAt: cred.revokedAt,
+            },
+          }),
+      });
     },
   },
 
@@ -828,6 +1733,26 @@ export const ResilientStore = {
           const col = await getMongoCollection<OAuthClient>('oauth_clients');
           if (!col) return null;
           return stripMongoId(await col.findOne({ clientId })) as OAuthClient | null;
+        }
+      );
+    },
+
+    async findByClientIdOrAppname(identifier: string): Promise<OAuthClient | null> {
+      const trimmed = identifier.trim();
+      if (!trimmed) return null;
+      return readWithFailover(
+        'oauthClients.findByIdOrAppname',
+        'oauth_clients',
+        () =>
+          prisma.oAuthClient.findFirst({
+            where: { OR: [{ clientId: trimmed }, { appname: trimmed }] },
+          }),
+        async () => {
+          const col = await getMongoCollection<OAuthClient>('oauth_clients');
+          if (!col) return null;
+          return stripMongoId(
+            await col.findOne({ $or: [{ clientId: trimmed }, { appname: trimmed }] })
+          ) as OAuthClient | null;
         }
       );
     },
@@ -847,22 +1772,45 @@ export const ResilientStore = {
       return rows ?? [];
     },
 
+    async findByApplicationId(applicationId: string): Promise<OAuthClient[]> {
+      const rows = await readWithFailover(
+        'oauthClients.findByAppId',
+        'oauth_clients',
+        () => prisma.oAuthClient.findMany({ where: { applicationId }, orderBy: { createdAt: 'asc' } }),
+        async () => {
+          const col = await getMongoCollection<OAuthClient>('oauth_clients');
+          if (!col) return [];
+          const docs = await col.find({ applicationId }).sort({ createdAt: 1 }).toArray();
+          return docs.map((d) => stripMongoId(d) as OAuthClient);
+        }
+      );
+      return rows ?? [];
+    },
+
     async findByOwnerUserId(ownerUserId: string): Promise<OAuthClient[]> {
       const rows = await readWithFailover(
         'oauthClients.findByOwnerUserId',
         'oauth_clients',
-        () =>
-          prisma.oAuthClient.findMany({
-            where: { ownerUserId, organizationId: null },
-            orderBy: { createdAt: 'desc' },
-          }),
+        () => prisma.oAuthClient.findMany({ where: { ownerUserId, organizationId: null }, orderBy: { createdAt: 'desc' } }),
         async () => {
           const col = await getMongoCollection<OAuthClient>('oauth_clients');
           if (!col) return [];
-          const docs = await col
-            .find({ ownerUserId, organizationId: null })
-            .sort({ createdAt: -1 })
-            .toArray();
+          const docs = await col.find({ ownerUserId, organizationId: null }).sort({ createdAt: -1 }).toArray();
+          return docs.map((d) => stripMongoId(d) as OAuthClient);
+        }
+      );
+      return rows ?? [];
+    },
+
+    async listAll(): Promise<OAuthClient[]> {
+      const rows = await readWithFailover(
+        'oauthClients.listAll',
+        'oauth_clients',
+        () => prisma.oAuthClient.findMany({ orderBy: { createdAt: 'desc' } }),
+        async () => {
+          const col = await getMongoCollection<OAuthClient>('oauth_clients');
+          if (!col) return [];
+          const docs = await col.find({}).sort({ createdAt: -1 }).toArray();
           return docs.map((d) => stripMongoId(d) as OAuthClient);
         }
       );
@@ -870,47 +1818,35 @@ export const ResilientStore = {
     },
 
     async upsert(client: OAuthClient): Promise<OAuthClient> {
-      if (shouldTryPostgres()) {
-        const start = Date.now();
-        try {
-          const saved = await withTimeout(
-            prisma.oAuthClient.upsert({
-              where: { clientId: client.clientId },
-              create: client,
-              update: {
-                name: client.name,
-                clientType: client.clientType,
-                clientSecretHash: client.clientSecretHash,
-                redirectUris: client.redirectUris,
-                allowedScopes: client.allowedScopes,
-                isActive: client.isActive,
-                isFirstParty: client.isFirstParty,
-                organizationId: client.organizationId,
-                ownerUserId: client.ownerUserId,
-              },
-            }),
-            writeTimeoutMs,
-            'Postgres oauthClients.upsert'
-          );
-          markPostgresHealth(true, Date.now() - start);
-          void mirrorToMongo('oauth_clients', saved, 'clientId');
-          return saved;
-        } catch (err) {
-          if (!isPostgresTransientError(err)) throw err;
-          handlePostgresFailure(err, 'oauthClients.upsert');
-        }
-      }
-
-      const col = await getMongoCollection<OAuthClient>('oauth_clients');
-      if (!col) throw new Error('Both PostgreSQL and MongoDB are unavailable.');
-      await col.updateOne({ clientId: client.clientId }, { $set: client }, { upsert: true });
-      recordPendingSync(
-        'oauth_clients',
-        client.clientId,
-        'upsert',
-        client as unknown as Record<string, unknown>
-      );
-      return client;
+      return writeEntityWithFailover({
+        context: 'oauthClients.upsert',
+        collection: 'oauth_clients',
+        recordKey: client.clientId,
+        uniqueField: 'clientId',
+        doc: client,
+        allowFkSkip: true,
+        pgWrite: () =>
+          prisma.oAuthClient.upsert({
+            where: { clientId: client.clientId },
+            create: client,
+            update: {
+              name: client.name,
+              appname: client.appname,
+              clientType: client.clientType,
+              clientSecretHash: client.clientSecretHash,
+              redirectUris: client.redirectUris,
+              logoutUris: client.logoutUris,
+              allowedScopes: client.allowedScopes,
+              isActive: client.isActive,
+              isFirstParty: client.isFirstParty,
+              organizationId: client.organizationId,
+              applicationId: client.applicationId,
+              environmentId: client.environmentId,
+              ownerUserId: client.ownerUserId,
+              version: client.version,
+            },
+          }),
+      });
     },
   },
 
@@ -919,10 +1855,7 @@ export const ResilientStore = {
       return readWithFailover(
         'oauthConsents.findByUserAndClient',
         'oauth_consents',
-        () =>
-          prisma.oAuthConsent.findUnique({
-            where: { userId_clientId: { userId, clientId } },
-          }),
+        () => prisma.oAuthConsent.findUnique({ where: { userId_clientId: { userId, clientId } } }),
         async () => {
           const col = await getMongoCollection<OAuthConsent>('oauth_consents');
           if (!col) return null;
@@ -938,54 +1871,32 @@ export const ResilientStore = {
         userId,
         clientId,
         scopes,
+        version: 1,
         createdAt: now,
         updatedAt: now,
         revokedAt: null,
       };
-
-      if (shouldTryPostgres()) {
-        const start = Date.now();
-        try {
-          const saved = await withTimeout(
-            prisma.oAuthConsent.upsert({
-              where: { userId_clientId: { userId, clientId } },
-              create: doc,
-              update: { scopes, revokedAt: null },
-            }),
-            writeTimeoutMs,
-            'Postgres oauthConsents.upsert'
-          );
-          markPostgresHealth(true, Date.now() - start);
-          void mirrorToMongo('oauth_consents', saved);
-          return saved;
-        } catch (err) {
-          if (!isPostgresTransientError(err)) throw err;
-          handlePostgresFailure(err, 'oauthConsents.upsert');
-        }
-      }
-
-      const col = await getMongoCollection<OAuthConsent>('oauth_consents');
-      if (!col) throw new Error('Both PostgreSQL and MongoDB are unavailable.');
-      await col.updateOne(
-        { userId, clientId },
-        {
-          $set: { scopes, revokedAt: null, updatedAt: now },
-          $setOnInsert: { id: doc.id, userId, clientId, createdAt: now },
-        },
-        { upsert: true }
-      );
-      const saved = stripMongoId(await col.findOne({ userId, clientId })) as OAuthConsent;
-      recordPendingSync('oauth_consents', saved.id, 'upsert', saved as unknown as Record<string, unknown>);
-      return saved;
+      return writeEntityWithFailover({
+        context: 'oauthConsents.upsert',
+        collection: 'oauth_consents',
+        recordKey: doc.id,
+        doc,
+        allowFkSkip: true,
+        mongoFilter: { userId, clientId },
+        pgWrite: () =>
+          prisma.oAuthConsent.upsert({
+            where: { userId_clientId: { userId, clientId } },
+            create: doc,
+            update: { scopes, revokedAt: null, version: { increment: 1 } },
+          }),
+      });
     },
 
-    async listWithClientForUser(
-      userId: string
-    ): Promise<Array<OAuthConsent & { client: OAuthClient | null }>> {
+    async listWithClientForUser(userId: string): Promise<Array<OAuthConsent & { client: OAuthClient | null }>> {
       const rows = await readWithFailover(
         'oauthConsents.listWithClientForUser',
         'oauth_consents',
-        async () =>
+        () =>
           prisma.oAuthConsent.findMany({
             where: { userId, revokedAt: null },
             include: { client: true },
@@ -995,20 +1906,11 @@ export const ResilientStore = {
           const consentsCol = await getMongoCollection<OAuthConsent>('oauth_consents');
           const clientsCol = await getMongoCollection<OAuthClient>('oauth_clients');
           if (!consentsCol) return [];
-          const consents = await consentsCol
-            .find({ userId, revokedAt: null })
-            .sort({ updatedAt: -1 })
-            .toArray();
+          const consents = await consentsCol.find({ userId, revokedAt: null }).sort({ updatedAt: -1 }).toArray();
           const clientIds = consents.map((c) => c.clientId);
-          const clients =
-            clientsCol && clientIds.length > 0
-              ? await clientsCol.find({ clientId: { $in: clientIds } }).toArray()
-              : [];
+          const clients = clientsCol && clientIds.length > 0 ? await clientsCol.find({ clientId: { $in: clientIds } }).toArray() : [];
           const clientMap = new Map(clients.map((cl) => [cl.clientId, stripMongoId(cl) as OAuthClient]));
-          return consents.map((c) => ({
-            ...(stripMongoId(c) as OAuthConsent),
-            client: clientMap.get(c.clientId) ?? null,
-          }));
+          return consents.map((c) => ({ ...(stripMongoId(c) as OAuthConsent), client: clientMap.get(c.clientId) ?? null }));
         }
       );
       return rows ?? [];
@@ -1023,13 +1925,9 @@ export const ResilientStore = {
         try {
           await withTimeout(
             prisma.$transaction([
-              prisma.oAuthRefreshToken.updateMany({
-                where: { userId, clientId, revokedAt: null },
-                data: { revokedAt },
-              }),
-              prisma.oAuthConsent.deleteMany({
-                where: { userId, clientId },
-              }),
+              prisma.oAuthRefreshToken.updateMany({ where: { userId, clientId, revokedAt: null }, data: { revokedAt } }),
+              prisma.applicationSession.updateMany({ where: { userId, clientId, revokedAt: null }, data: { revokedAt } }),
+              prisma.oAuthConsent.deleteMany({ where: { userId, clientId } }),
             ]),
             writeTimeoutMs,
             'Postgres oauthConsents.deleteAndRevokeTokens'
@@ -1045,24 +1943,18 @@ export const ResilientStore = {
       const mongoWork = (async () => {
         const consentsCol = await getMongoCollection<OAuthConsent>('oauth_consents');
         const refreshCol = await getMongoCollection('oauth_refresh_tokens');
-        if (refreshCol) {
-          await refreshCol.updateMany(
-            { userId, clientId, revokedAt: null },
-            { $set: { revokedAt } }
-          );
-        }
-        if (consentsCol) {
-          await consentsCol.deleteMany({ userId, clientId });
-        }
+        const appSessCol = await getMongoCollection<ApplicationSession>('application_sessions');
+        if (refreshCol) await refreshCol.updateMany({ userId, clientId, revokedAt: null }, { $set: { revokedAt } });
+        if (appSessCol) await appSessCol.updateMany({ userId, clientId, revokedAt: null }, { $set: { revokedAt } });
+        if (consentsCol) await consentsCol.deleteMany({ userId, clientId });
       })();
 
       if (handledByPg) {
-        void mongoWork;
+        trackMirror(mongoWork);
       } else {
         await mongoWork;
         recordPendingSync('oauth_consents', `${userId}:${clientId}`, 'delete');
       }
-
       return true;
     },
   },
@@ -1093,60 +1985,29 @@ export const ResilientStore = {
         usedAt: null,
         createdAt: new Date(),
       };
-
-      if (shouldTryPostgres()) {
-        const start = Date.now();
-        try {
-          const created = await withTimeout(
-            prisma.oAuthAuthorizationCode.create({ data: doc }),
-            writeTimeoutMs,
-            'Postgres oauthCodes.create'
-          );
-          markPostgresHealth(true, Date.now() - start);
-          void mirrorToMongo('oauth_authorization_codes', created);
-          return created;
-        } catch (err) {
-          if (!isPostgresTransientError(err)) throw err;
-          handlePostgresFailure(err, 'oauthCodes.create');
-        }
-      }
-
-      const col = await getMongoCollection<OAuthAuthorizationCode>('oauth_authorization_codes');
-      if (!col) throw new Error('Both PostgreSQL and MongoDB are unavailable.');
-      await col.insertOne(doc);
-      recordPendingSync(
-        'oauth_authorization_codes',
-        doc.id,
-        'upsert',
-        doc as unknown as Record<string, unknown>
-      );
-      return doc;
+      return writeEntityWithFailover({
+        context: 'oauthCodes.create',
+        collection: 'oauth_authorization_codes',
+        recordKey: doc.id,
+        doc,
+        allowFkSkip: true,
+        pgWrite: () => prisma.oAuthAuthorizationCode.create({ data: doc }),
+      });
     },
 
-    async findByCodeHashWithUser(
-      codeHash: string
-    ): Promise<(OAuthAuthorizationCode & { user: User }) | null> {
+    async findByCodeHashWithUser(codeHash: string): Promise<(OAuthAuthorizationCode & { user: User }) | null> {
       return readWithFailover(
         'oauthCodes.findByCodeHashWithUser',
         'oauth_authorization_codes',
-        () =>
-          prisma.oAuthAuthorizationCode.findUnique({
-            where: { codeHash },
-            include: { user: true },
-          }),
+        () => prisma.oAuthAuthorizationCode.findUnique({ where: { codeHash }, include: { user: true } }),
         async () => {
-          const codesCol = await getMongoCollection<OAuthAuthorizationCode>(
-            'oauth_authorization_codes'
-          );
+          const codesCol = await getMongoCollection<OAuthAuthorizationCode>('oauth_authorization_codes');
           const usersCol = await getMongoCollection<User>('users');
           if (!codesCol || !usersCol) return null;
-          const codeDoc = stripMongoId(
-            await codesCol.findOne({ codeHash })
-          ) as OAuthAuthorizationCode | null;
+          const codeDoc = stripMongoId(await codesCol.findOne({ codeHash })) as OAuthAuthorizationCode | null;
           if (!codeDoc) return null;
           const user = stripMongoId(await usersCol.findOne({ id: codeDoc.userId })) as User | null;
-          if (!user) return null;
-          return { ...codeDoc, user };
+          return user ? { ...codeDoc, user } : null;
         }
       );
     },
@@ -1159,10 +2020,7 @@ export const ResilientStore = {
         const start = Date.now();
         try {
           const res = await withTimeout(
-            prisma.oAuthAuthorizationCode.updateMany({
-              where: { id },
-              data: { usedAt },
-            }),
+            prisma.oAuthAuthorizationCode.updateMany({ where: { id, usedAt: null }, data: { usedAt } }),
             writeTimeoutMs,
             'Postgres oauthCodes.markUsed'
           );
@@ -1188,6 +2046,242 @@ export const ResilientStore = {
     },
   },
 
+  oauthRefreshTokens: {
+    async create(data: {
+      tokenHash: string;
+      clientId: string;
+      userId: string;
+      scopes: string[];
+      expiresAt: Date;
+    }): Promise<OAuthRefreshToken> {
+      const doc: OAuthRefreshToken = {
+        id: crypto.randomUUID(),
+        tokenHash: data.tokenHash,
+        clientId: data.clientId,
+        userId: data.userId,
+        scopes: data.scopes,
+        expiresAt: data.expiresAt,
+        revokedAt: null,
+        replacedByTokenHash: null,
+        createdAt: new Date(),
+      };
+      return writeEntityWithFailover({
+        context: 'oauthRefreshTokens.create',
+        collection: 'oauth_refresh_tokens',
+        recordKey: doc.tokenHash,
+        uniqueField: 'tokenHash',
+        doc,
+        allowFkSkip: true,
+        pgWrite: () => prisma.oAuthRefreshToken.create({ data: doc }),
+      });
+    },
+
+    async findByTokenHashWithUser(tokenHash: string): Promise<(OAuthRefreshToken & { user: User }) | null> {
+      return readWithFailover(
+        'oauthRefreshTokens.find',
+        'oauth_refresh_tokens',
+        () => prisma.oAuthRefreshToken.findUnique({ where: { tokenHash }, include: { user: true } }),
+        async () => {
+          const col = await getMongoCollection<OAuthRefreshToken>('oauth_refresh_tokens');
+          const uCol = await getMongoCollection<User>('users');
+          if (!col || !uCol) return null;
+          const doc = stripMongoId(await col.findOne({ tokenHash })) as OAuthRefreshToken | null;
+          if (!doc) return null;
+          const user = stripMongoId(await uCol.findOne({ id: doc.userId })) as User | null;
+          return user ? { ...doc, user } : null;
+        }
+      );
+    },
+
+    async markRotated(id: string, tokenHash: string, replacedByTokenHash: string): Promise<void> {
+      const revokedAt = new Date();
+      let handledByPg = false;
+      if (shouldTryPostgres()) {
+        try {
+          await withTimeout(
+            prisma.oAuthRefreshToken.updateMany({ where: { id }, data: { revokedAt, replacedByTokenHash } }),
+            writeTimeoutMs,
+            'Postgres oauthRefreshTokens.markRotated'
+          );
+          handledByPg = true;
+        } catch (err) {
+          if (!isPostgresTransientError(err)) throw err;
+          handlePostgresFailure(err, 'oauthRefreshTokens.markRotated');
+        }
+      }
+      const col = await getMongoCollection<OAuthRefreshToken>('oauth_refresh_tokens');
+      if (col) await col.updateOne({ id }, { $set: { revokedAt, replacedByTokenHash } });
+      if (!handledByPg) {
+        recordPendingSync('oauth_refresh_tokens', tokenHash, 'upsert', {
+          tokenHash,
+          revokedAt,
+          replacedByTokenHash,
+        });
+      }
+    },
+
+    async revokeForUserAndClient(userId: string, clientId?: string): Promise<void> {
+      const revokedAt = new Date();
+      const where: Record<string, any> = { userId, revokedAt: null };
+      if (clientId) where.clientId = clientId;
+      if (shouldTryPostgres()) {
+        try {
+          await withTimeout(
+            prisma.oAuthRefreshToken.updateMany({ where, data: { revokedAt } }),
+            writeTimeoutMs,
+            'Postgres oauthRefreshTokens.revoke'
+          );
+        } catch (err) {
+          if (isPostgresTransientError(err)) handlePostgresFailure(err, 'oauthRefreshTokens.revoke');
+        }
+      }
+      const col = await getMongoCollection<OAuthRefreshToken>('oauth_refresh_tokens');
+      if (col) await col.updateMany(where, { $set: { revokedAt } });
+    },
+  },
+
+  applicationSessions: {
+    async create(doc: ApplicationSession): Promise<ApplicationSession> {
+      return writeEntityWithFailover({
+        context: 'appSessions.create',
+        collection: 'application_sessions',
+        recordKey: doc.id,
+        doc,
+        allowFkSkip: true,
+        pgWrite: () => prisma.applicationSession.create({ data: doc }),
+      });
+    },
+
+    async findById(id: string): Promise<ApplicationSession | null> {
+      return readWithFailover(
+        'appSessions.findById',
+        'application_sessions',
+        () => prisma.applicationSession.findUnique({ where: { id } }),
+        async () => {
+          const col = await getMongoCollection<ApplicationSession>('application_sessions');
+          if (!col) return null;
+          return stripMongoId(await col.findOne({ id })) as ApplicationSession | null;
+        }
+      );
+    },
+
+    async listActiveForUser(userId: string, clientId?: string): Promise<ApplicationSession[]> {
+      const now = new Date();
+      const rows = await readWithFailover(
+        'appSessions.listForUser',
+        'application_sessions',
+        () =>
+          prisma.applicationSession.findMany({
+            where: { userId, revokedAt: null, expiresAt: { gt: now }, ...(clientId ? { clientId } : {}) },
+            orderBy: { lastActiveAt: 'desc' },
+          }),
+        async () => {
+          const col = await getMongoCollection<ApplicationSession>('application_sessions');
+          if (!col) return [];
+          const docs = await col
+            .find({ userId, revokedAt: null, expiresAt: { $gt: now }, ...(clientId ? { clientId } : {}) })
+            .sort({ lastActiveAt: -1 })
+            .toArray();
+          return docs.map((d) => stripMongoId(d) as ApplicationSession);
+        }
+      );
+      return rows ?? [];
+    },
+
+    async listActiveForClientIds(clientIds: string[]): Promise<ApplicationSession[]> {
+      if (clientIds.length === 0) return [];
+      const now = new Date();
+      const rows = await readWithFailover(
+        'appSessions.listForClients',
+        'application_sessions',
+        () =>
+          prisma.applicationSession.findMany({
+            where: { clientId: { in: clientIds }, revokedAt: null, expiresAt: { gt: now } },
+            orderBy: { lastActiveAt: 'desc' },
+          }),
+        async () => {
+          const col = await getMongoCollection<ApplicationSession>('application_sessions');
+          if (!col) return [];
+          const docs = await col
+            .find({ clientId: { $in: clientIds }, revokedAt: null, expiresAt: { $gt: now } })
+            .sort({ lastActiveAt: -1 })
+            .toArray();
+          return docs.map((d) => stripMongoId(d) as ApplicationSession);
+        }
+      );
+      return rows ?? [];
+    },
+
+    async revokeById(id: string, userId?: string): Promise<boolean> {
+      const revokedAt = new Date();
+      const where: Record<string, any> = { id, revokedAt: null, ...(userId ? { userId } : {}) };
+      let handledByPg = false;
+      if (shouldTryPostgres()) {
+        try {
+          await withTimeout(
+            prisma.applicationSession.updateMany({ where, data: { revokedAt } }),
+            writeTimeoutMs,
+            'Postgres appSessions.revokeById'
+          );
+          handledByPg = true;
+        } catch (err) {
+          if (!isPostgresTransientError(err)) throw err;
+          handlePostgresFailure(err, 'appSessions.revokeById');
+        }
+      }
+      const col = await getMongoCollection<ApplicationSession>('application_sessions');
+      if (col) await col.updateMany(where, { $set: { revokedAt } });
+      if (!handledByPg) recordPendingSync('application_sessions', id, 'upsert', { revokedAt });
+      return true;
+    },
+
+    async revokeByUserAndClient(userId: string, clientId: string): Promise<number> {
+      const revokedAt = new Date();
+      let count = 0;
+      if (shouldTryPostgres()) {
+        try {
+          const r = await withTimeout(
+            prisma.applicationSession.updateMany({ where: { userId, clientId, revokedAt: null }, data: { revokedAt } }),
+            writeTimeoutMs,
+            'Postgres appSessions.revokeByUserAndClient'
+          );
+          count = r.count;
+        } catch (err) {
+          if (isPostgresTransientError(err)) handlePostgresFailure(err, 'appSessions.revokeByUserAndClient');
+        }
+      }
+      const col = await getMongoCollection<ApplicationSession>('application_sessions');
+      if (col) {
+        const mr = await col.updateMany({ userId, clientId, revokedAt: null }, { $set: { revokedAt } });
+        if (mr.modifiedCount > count) count = mr.modifiedCount;
+      }
+      return count;
+    },
+
+    async revokeAllForUser(userId: string): Promise<number> {
+      const revokedAt = new Date();
+      let count = 0;
+      if (shouldTryPostgres()) {
+        try {
+          const r = await withTimeout(
+            prisma.applicationSession.updateMany({ where: { userId, revokedAt: null }, data: { revokedAt } }),
+            writeTimeoutMs,
+            'Postgres appSessions.revokeAllForUser'
+          );
+          count = r.count;
+        } catch (err) {
+          if (isPostgresTransientError(err)) handlePostgresFailure(err, 'appSessions.revokeAllForUser');
+        }
+      }
+      const col = await getMongoCollection<ApplicationSession>('application_sessions');
+      if (col) {
+        const mr = await col.updateMany({ userId, revokedAt: null }, { $set: { revokedAt } });
+        if (mr.modifiedCount > count) count = mr.modifiedCount;
+      }
+      return count;
+    },
+  },
+
   verificationTokens: {
     async createForUser(
       userId: string,
@@ -1210,10 +2304,7 @@ export const ResilientStore = {
         const start = Date.now();
         try {
           await withTimeout(
-            prisma.emailVerificationToken.updateMany({
-              where: { userId, usedAt: null },
-              data: { usedAt: now },
-            }),
+            prisma.emailVerificationToken.updateMany({ where: { userId, usedAt: null }, data: { usedAt: now } }),
             writeTimeoutMs,
             'Postgres verificationTokens.invalidate'
           );
@@ -1225,9 +2316,7 @@ export const ResilientStore = {
           markPostgresHealth(true, Date.now() - start);
           trackMirror(
             (async () => {
-              const col = await getMongoCollection<EmailVerificationToken>(
-                'email_verification_tokens'
-              );
+              const col = await getMongoCollection<EmailVerificationToken>('email_verification_tokens');
               if (col) {
                 await col.updateMany({ userId, usedAt: null }, { $set: { usedAt: now } });
                 await col.updateOne({ id: created.id }, { $set: created }, { upsert: true });
@@ -1247,12 +2336,7 @@ export const ResilientStore = {
       if (!col) throw new Error('Both PostgreSQL and MongoDB are unavailable.');
       await col.updateMany({ userId, usedAt: null }, { $set: { usedAt: now } });
       await col.insertOne(doc);
-      recordPendingSync(
-        'email_verification_tokens',
-        doc.id,
-        'upsert',
-        doc as unknown as Record<string, unknown>
-      );
+      recordPendingSync('email_verification_tokens', doc.id, 'upsert', doc as unknown as Record<string, unknown>);
       return doc;
     },
 
@@ -1280,10 +2364,7 @@ export const ResilientStore = {
             }
             return rec;
           }
-          return prisma.emailVerificationToken.findUnique({
-            where: { tokenHash },
-            include: { user: true },
-          });
+          return prisma.emailVerificationToken.findUnique({ where: { tokenHash }, include: { user: true } });
         },
         async () => {
           const col = await getMongoCollection<EmailVerificationToken>('email_verification_tokens');
@@ -1291,26 +2372,21 @@ export const ResilientStore = {
           if (!col || !usersCol) return null;
           let rec: EmailVerificationToken | null = null;
           if (isOtp) {
-            rec = stripMongoId(
-              await col.findOne({ otpCode: identifier, usedAt: null }, { sort: { createdAt: -1 } })
-            ) as EmailVerificationToken | null;
+            rec = stripMongoId(await col.findOne({ otpCode: identifier, usedAt: null }, { sort: { createdAt: -1 } })) as EmailVerificationToken | null;
             if (!rec) {
-              rec = stripMongoId(
-                await col.findOne({ otpCode: identifier }, { sort: { createdAt: -1 } })
-              ) as EmailVerificationToken | null;
+              rec = stripMongoId(await col.findOne({ otpCode: identifier }, { sort: { createdAt: -1 } })) as EmailVerificationToken | null;
             }
           } else {
             rec = stripMongoId(await col.findOne({ tokenHash })) as EmailVerificationToken | null;
           }
           if (!rec) return null;
           const user = stripMongoId(await usersCol.findOne({ id: rec.userId })) as User | null;
-          if (!user) return null;
-          return { ...rec, user };
+          return user ? { ...rec, user } : null;
         }
       );
     },
 
-    async markUsedAndVerifyUser(tokenId: string, userId: string): Promise<void> {
+    async markVerified(tokenId: string, userId: string): Promise<void> {
       const now = new Date();
       let handledByPg = false;
 
@@ -1319,23 +2395,17 @@ export const ResilientStore = {
         try {
           await withTimeout(
             prisma.$transaction([
-              prisma.emailVerificationToken.update({
-                where: { id: tokenId },
-                data: { usedAt: now },
-              }),
-              prisma.user.update({
-                where: { id: userId },
-                data: { emailVerified: true, emailVerifiedAt: now },
-              }),
+              prisma.emailVerificationToken.update({ where: { id: tokenId }, data: { usedAt: now } }),
+              prisma.user.update({ where: { id: userId }, data: { emailVerified: true, emailVerifiedAt: now } }),
             ]),
             writeTimeoutMs,
-            'Postgres verificationTokens.markUsedAndVerifyUser'
+            'Postgres verificationTokens.markVerified'
           );
           markPostgresHealth(true, Date.now() - start);
           handledByPg = true;
         } catch (err) {
           if (!isPostgresTransientError(err)) throw err;
-          handlePostgresFailure(err, 'verificationTokens.markUsedAndVerifyUser');
+          handlePostgresFailure(err, 'verificationTokens.markVerified');
         }
       }
 
@@ -1344,10 +2414,7 @@ export const ResilientStore = {
         const usersCol = await getMongoCollection<User>('users');
         if (col) await col.updateOne({ id: tokenId }, { $set: { usedAt: now } });
         if (usersCol) {
-          await usersCol.updateOne(
-            { id: userId },
-            { $set: { emailVerified: true, emailVerifiedAt: now, updatedAt: now } }
-          );
+          await usersCol.updateOne({ id: userId }, { $set: { emailVerified: true, emailVerifiedAt: now, updatedAt: now } });
         }
       })();
 
@@ -1365,11 +2432,11 @@ export const ResilientStore = {
     writeAsync(entry: Omit<AuditLogDoc, 'id' | 'timestamp'>): AuditLogDoc {
       const doc: AuditLogDoc = {
         ...entry,
+        actorSuperAdminId: entry.actorSuperAdminId ?? null,
         id: crypto.randomUUID(),
         timestamp: new Date(),
       };
 
-      // Primary high-speed async write to MongoDB
       void (async () => {
         try {
           const col = await getMongoCollection<AuditLogDoc>('audit_logs');
@@ -1385,7 +2452,6 @@ export const ResilientStore = {
         }
       })();
 
-      // Non-blocking mirror to Postgres when healthy
       if (shouldTryPostgres()) {
         void (async () => {
           try {
@@ -1394,6 +2460,7 @@ export const ResilientStore = {
                 id: doc.id,
                 timestamp: doc.timestamp,
                 actorUserId: doc.actorUserId,
+                actorSuperAdminId: doc.actorSuperAdminId ?? null,
                 action: doc.action,
                 resourceType: doc.resourceType,
                 resourceId: doc.resourceId,
@@ -1404,7 +2471,7 @@ export const ResilientStore = {
               },
             });
           } catch {
-            // Do not fail or block request on audit log mirror errors
+            // Non-blocking mirror errors ignored
           }
         })();
       }
@@ -1413,38 +2480,25 @@ export const ResilientStore = {
     },
 
     async findForUser(userId: string, limit = 20): Promise<AuditLogDoc[]> {
-      // Query MongoDB first for speed, fallback to Postgres if Mongo unavailable/empty
       try {
         const col = await getMongoCollection<AuditLogDoc>('audit_logs');
         if (col) {
           const docs = await col
-            .find({
-              $or: [
-                { actorUserId: userId },
-                { resourceId: userId, resourceType: 'USER' },
-              ],
-            })
+            .find({ $or: [{ actorUserId: userId }, { resourceId: userId, resourceType: 'USER' }] })
             .sort({ timestamp: -1 })
             .limit(limit)
             .toArray();
-          if (docs.length > 0) {
-            return docs.map((d) => stripMongoId(d) as AuditLogDoc);
-          }
+          if (docs.length > 0) return docs.map((d) => stripMongoId(d) as AuditLogDoc);
         }
       } catch {
-        // Fallback to Postgres below
+        // Fallback below
       }
 
       if (shouldTryPostgres()) {
         try {
           const pgLogs = await withTimeout(
             prisma.auditLog.findMany({
-              where: {
-                OR: [
-                  { actorUserId: userId },
-                  { resourceId: userId, resourceType: 'USER' },
-                ],
-              },
+              where: { OR: [{ actorUserId: userId }, { resourceId: userId, resourceType: 'USER' }] },
               orderBy: { timestamp: 'desc' },
               take: limit,
             }),
@@ -1467,44 +2521,29 @@ export const ResilientStore = {
           if (isPostgresTransientError(err)) handlePostgresFailure(err, 'auditLogs.findForUser');
         }
       }
-
       return [];
     },
 
-    async findRecentForUserAndClient(
-      userId: string,
-      clientId: string,
-      limit = 5
-    ): Promise<AuditLogDoc[]> {
+    async findRecentForUserAndClient(userId: string, clientId: string, limit = 5): Promise<AuditLogDoc[]> {
       try {
         const col = await getMongoCollection<AuditLogDoc>('audit_logs');
         if (col) {
           const docs = await col
-            .find({
-              actorUserId: userId,
-              resourceType: 'OAUTH_CLIENT',
-              resourceId: clientId,
-            })
+            .find({ actorUserId: userId, resourceType: 'OAUTH_CLIENT', resourceId: clientId })
             .sort({ timestamp: -1 })
             .limit(limit)
             .toArray();
-          if (docs.length > 0) {
-            return docs.map((d) => stripMongoId(d) as AuditLogDoc);
-          }
+          if (docs.length > 0) return docs.map((d) => stripMongoId(d) as AuditLogDoc);
         }
       } catch {
-        // Fallback to Postgres
+        // Fallback below
       }
 
       if (shouldTryPostgres()) {
         try {
           const pgLogs = await withTimeout(
             prisma.auditLog.findMany({
-              where: {
-                actorUserId: userId,
-                resourceType: 'OAUTH_CLIENT',
-                resourceId: clientId,
-              },
+              where: { actorUserId: userId, resourceType: 'OAUTH_CLIENT', resourceId: clientId },
               orderBy: { timestamp: 'desc' },
               take: limit,
             }),
@@ -1524,13 +2563,132 @@ export const ResilientStore = {
             metadata: (l.metadata as Record<string, unknown> | null) ?? null,
           }));
         } catch (err) {
-          if (isPostgresTransientError(err)) {
-            handlePostgresFailure(err, 'auditLogs.findRecentForUserAndClient');
+          if (isPostgresTransientError(err)) handlePostgresFailure(err, 'auditLogs.findRecentForUserAndClient');
+        }
+      }
+      return [];
+    },
+
+    async findForResourceIds(resourceIds: string[], limit = 25): Promise<AuditLogDoc[]> {
+      if (resourceIds.length === 0) return [];
+      try {
+        const col = await getMongoCollection<AuditLogDoc>('audit_logs');
+        if (col) {
+          const docs = await col.find({ resourceId: { $in: resourceIds } }).sort({ timestamp: -1 }).limit(limit).toArray();
+          if (docs.length > 0) return docs.map((d) => stripMongoId(d) as AuditLogDoc);
+        }
+      } catch {
+        // Fallback below
+      }
+      if (shouldTryPostgres()) {
+        try {
+          const pgLogs = await withTimeout(
+            prisma.auditLog.findMany({ where: { resourceId: { in: resourceIds } }, orderBy: { timestamp: 'desc' }, take: limit }),
+            readTimeoutMs,
+            'Postgres auditLogs.findForResources'
+          );
+          return pgLogs.map((l) => ({
+            id: l.id,
+            timestamp: l.timestamp,
+            actorUserId: l.actorUserId,
+            action: l.action,
+            resourceType: l.resourceType,
+            resourceId: l.resourceId,
+            status: l.status,
+            ipAddress: l.ipAddress,
+            userAgent: l.userAgent,
+            metadata: (l.metadata as Record<string, unknown> | null) ?? null,
+          }));
+        } catch (err) {
+          if (isPostgresTransientError(err)) handlePostgresFailure(err, 'auditLogs.findForResources');
+        }
+      }
+      return [];
+    },
+
+    async findAdminLogs(options?: { limit?: number; offset?: number; action?: string }) {
+      const limit = options?.limit ?? 50;
+      const offset = options?.offset ?? 0;
+      const action = options?.action;
+
+      try {
+        const col = await getMongoCollection<AuditLogDoc>('audit_logs');
+        const uCol = await getMongoCollection<User>('users');
+        const saCol = await getMongoCollection<SuperAdminUser>('superadmin_users');
+        if (col) {
+          const filter: Record<string, any> = action ? { action } : {};
+          const [docs, total] = await Promise.all([
+            col.find(filter).sort({ timestamp: -1 }).skip(offset).limit(limit).toArray(),
+            col.countDocuments(filter),
+          ]);
+          if (docs.length > 0) {
+            const actorIds = docs.map((d) => d.actorUserId).filter((x): x is string => Boolean(x));
+            const saIds = docs.map((d) => d.actorSuperAdminId).filter((x): x is string => Boolean(x));
+            const [users, superAdmins] = await Promise.all([
+              uCol && actorIds.length > 0 ? uCol.find({ id: { $in: actorIds } }).toArray() : Promise.resolve([]),
+              saCol && saIds.length > 0 ? saCol.find({ id: { $in: saIds } }).toArray() : Promise.resolve([]),
+            ]);
+            const uMap = new Map(users.map((u) => [u.id, { id: u.id, email: u.email, firstName: u.firstName, lastName: u.lastName }]));
+            const saMap = new Map(superAdmins.map((sa) => [sa.id, { id: sa.id, email: sa.email, firstName: sa.firstName, lastName: sa.lastName }]));
+            return {
+              logs: docs.map((d) => ({
+                ...(stripMongoId(d) as AuditLogDoc),
+                actor:
+                  (d.actorUserId ? uMap.get(d.actorUserId) : null) ??
+                  (d.actorSuperAdminId ? saMap.get(d.actorSuperAdminId) : null) ??
+                  null,
+              })),
+              total,
+              limit,
+              offset,
+            };
           }
+        }
+      } catch {
+        // Fallback below
+      }
+
+      if (shouldTryPostgres()) {
+        try {
+          const where = action ? { action } : {};
+          const [logs, total] = await withTimeout(
+            Promise.all([
+              prisma.auditLog.findMany({
+                where,
+                orderBy: { timestamp: 'desc' },
+                take: limit,
+                skip: offset,
+                include: {
+                  actor: { select: { id: true, email: true, firstName: true, lastName: true } },
+                  actorSuperAdmin: { select: { id: true, email: true, firstName: true, lastName: true } },
+                },
+              }),
+              prisma.auditLog.count({ where }),
+            ]),
+            readTimeoutMs,
+            'Postgres auditLogs.findAdminLogs'
+          );
+          return {
+            logs: logs.map(({ actorSuperAdmin, actor, ...rest }) => ({
+              ...rest,
+              actor: actor ?? actorSuperAdmin ?? null,
+            })),
+            total,
+            limit,
+            offset,
+          };
+        } catch (err) {
+          if (isPostgresTransientError(err)) handlePostgresFailure(err, 'auditLogs.findAdminLogs');
         }
       }
 
-      return [];
+      return { logs: [], total: 0, limit, offset };
     },
+  },
+
+  sync: {
+    ensureHydrated: ensureSyncQueueHydrated,
+    replayPending: triggerSyncReplay,
+    flushMirrors: flushInFlightMirrors,
   },
 };

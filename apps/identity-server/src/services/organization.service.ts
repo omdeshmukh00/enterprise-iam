@@ -1,6 +1,5 @@
 import crypto from 'crypto';
 import { TenantRole } from '@prisma/client';
-import { prisma } from '../config/database.js';
 import { ResilientStore } from '../db/resilientStore.js';
 import { AuthorizationService } from './authorization.service.js';
 import { AuditService } from './audit.service.js';
@@ -16,18 +15,17 @@ function slugifyName(name: string): string {
 }
 
 export class OrganizationService {
-  /**
-   * Creates a new Organization (tenant) and assigns the creator as OWNER.
-   */
   public static async createOrganization(
     creatorUserId: string,
     data: {
       name: string;
       slug?: string;
+      applicationId?: string | null;
       logoUrl?: string | null;
       primaryColor?: string;
       loginTitle?: string | null;
       requireMfa?: boolean;
+      initialServices?: string[];
     },
     ipAddress?: string,
     userAgent?: string
@@ -45,13 +43,15 @@ export class OrganizationService {
 
     const org = await ResilientStore.organizations.upsert({
       id: orgId,
+      applicationId: data.applicationId ?? null,
       name: data.name.trim(),
       slug,
       logoUrl: data.logoUrl ?? null,
-      primaryColor: data.primaryColor ?? '#0F172A',
+      primaryColor: data.primaryColor ?? '#6C47FF',
       loginTitle: data.loginTitle ?? null,
       requireMfa: data.requireMfa ?? false,
       isActive: true,
+      version: 1,
       createdAt: now,
       updatedAt: now,
     });
@@ -63,7 +63,8 @@ export class OrganizationService {
       role: 'OWNER',
       permissions: [],
       department: 'Executive',
-      allowedServices: ['finance', 'hr', 'admin'],
+      allowedServices: data.initialServices ?? ['main', 'finance', 'hr', 'admin'],
+      version: 1,
       createdAt: now,
       updatedAt: now,
     });
@@ -81,6 +82,7 @@ export class OrganizationService {
 
     return {
       id: org.id,
+      applicationId: org.applicationId,
       name: org.name,
       slug: org.slug,
       logoUrl: org.logoUrl,
@@ -96,46 +98,34 @@ export class OrganizationService {
     };
   }
 
-  /**
-   * Lists only the organizations the authenticated user belongs to (strict tenant isolation).
-   */
   public static async listUserOrganizations(userId: string) {
-    const memberships = await prisma.membership.findMany({
-      where: {
-        userId,
-        organization: { isActive: true },
-      },
-      include: {
-        organization: {
-          include: {
-            _count: { select: { memberships: true } },
-          },
-        },
-      },
-      orderBy: { createdAt: 'desc' },
-    });
+    const memberships = await ResilientStore.memberships.listForUser(userId);
+    const active = memberships.filter((m) => m.organization.isActive);
 
-    return memberships.map((m) => ({
-      id: m.organization.id,
-      name: m.organization.name,
-      slug: m.organization.slug,
-      logoUrl: m.organization.logoUrl,
-      primaryColor: m.organization.primaryColor,
-      loginTitle: m.organization.loginTitle,
-      requireMfa: m.organization.requireMfa,
-      isActive: m.organization.isActive,
-      createdAt: m.organization.createdAt,
-      memberCount: m.organization._count.memberships,
-      role: m.role,
-      department: m.department,
-      allowedServices: m.allowedServices,
-      permissions: AuthorizationService.getTenantPermissions(m.role, m.permissions),
-    }));
+    return Promise.all(
+      active.map(async (m) => {
+        const orgMembers = await ResilientStore.memberships.listByOrganization(m.organization.id);
+        return {
+          id: m.organization.id,
+          applicationId: m.organization.applicationId,
+          name: m.organization.name,
+          slug: m.organization.slug,
+          logoUrl: m.organization.logoUrl,
+          primaryColor: m.organization.primaryColor,
+          loginTitle: m.organization.loginTitle,
+          requireMfa: m.organization.requireMfa,
+          isActive: m.organization.isActive,
+          createdAt: m.organization.createdAt,
+          memberCount: orgMembers.length,
+          role: m.role,
+          department: m.department,
+          allowedServices: m.allowedServices,
+          permissions: AuthorizationService.getTenantPermissions(m.role, m.permissions),
+        };
+      })
+    );
   }
 
-  /**
-   * Updates organization white-label branding and security policy (dual-DB).
-   */
   public static async updateOrganization(
     organizationId: string,
     actorUserId: string,
@@ -161,6 +151,7 @@ export class OrganizationService {
       primaryColor: data.primaryColor !== undefined ? data.primaryColor : current.primaryColor,
       loginTitle: data.loginTitle !== undefined ? data.loginTitle : current.loginTitle,
       requireMfa: data.requireMfa !== undefined ? data.requireMfa : current.requireMfa,
+      version: (current.version ?? 1) + 1,
       updatedAt: new Date(),
     });
 
@@ -178,30 +169,11 @@ export class OrganizationService {
     return updated;
   }
 
-  /**
-   * Gets details and member directory for an organization (caller already verified by tenantGuard).
-   */
   public static async getOrganizationDetails(organizationId: string) {
-    const org = await prisma.organization.findUnique({
-      where: { id: organizationId },
-      include: {
-        memberships: {
-          include: {
-            user: {
-              select: {
-                id: true,
-                email: true,
-                firstName: true,
-                lastName: true,
-                status: true,
-                role: true,
-              },
-            },
-          },
-          orderBy: { createdAt: 'asc' },
-        },
-      },
-    });
+    const [org, memberships] = await Promise.all([
+      ResilientStore.organizations.findById(organizationId),
+      ResilientStore.memberships.listByOrganization(organizationId),
+    ]);
 
     if (!org) {
       throw new NotFoundError('Organization not found.', 'TENANT_NOT_FOUND');
@@ -209,6 +181,7 @@ export class OrganizationService {
 
     return {
       id: org.id,
+      applicationId: org.applicationId,
       name: org.name,
       slug: org.slug,
       logoUrl: org.logoUrl,
@@ -217,10 +190,11 @@ export class OrganizationService {
       requireMfa: org.requireMfa,
       isActive: org.isActive,
       createdAt: org.createdAt,
-      members: org.memberships.map((m) => ({
+      members: memberships.map((m) => ({
         id: m.id,
         userId: m.userId,
         email: m.user.email,
+        username: m.user.username,
         firstName: m.user.firstName,
         lastName: m.user.lastName,
         userStatus: m.user.status,
@@ -234,9 +208,6 @@ export class OrganizationService {
     };
   }
 
-  /**
-   * Adds an existing user to an organization with a specified TenantRole.
-   */
   public static async addMember(
     organizationId: string,
     actorUserId: string,
@@ -259,6 +230,7 @@ export class OrganizationService {
     }
 
     const now = new Date();
+    const allowedServices = options?.allowedServices ?? [];
     const membership = await ResilientStore.memberships.upsert({
       id: crypto.randomUUID(),
       userId: targetUser.id,
@@ -266,10 +238,29 @@ export class OrganizationService {
       role,
       permissions: [],
       department: options?.department ?? null,
-      allowedServices: options?.allowedServices ?? [],
+      allowedServices,
+      version: 1,
       createdAt: now,
       updatedAt: now,
     });
+
+    // Synchronize ServiceAccess records for all existing services in the organization
+    const orgServices = await ResilientStore.services.listByOrganization(organizationId);
+    for (const svc of orgServices) {
+      const granted = allowedServices.includes(svc.serviceKey);
+      await ResilientStore.serviceAccesses.upsert({
+        id: crypto.randomUUID(),
+        serviceId: svc.id,
+        userId: targetUser.id,
+        membershipId: membership.id,
+        granted,
+        grantedByUserId: actorUserId,
+        version: 1,
+        revokedAt: granted ? null : now,
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
 
     await AuditService.logEvent({
       actorUserId,
@@ -286,6 +277,7 @@ export class OrganizationService {
       id: membership.id,
       userId: targetUser.id,
       email: targetUser.email,
+      username: targetUser.username,
       firstName: targetUser.firstName,
       lastName: targetUser.lastName,
       role: membership.role,
@@ -296,9 +288,6 @@ export class OrganizationService {
     };
   }
 
-  /**
-   * Updates a member's TenantRole within an organization.
-   */
   public static async updateMemberRole(
     organizationId: string,
     actorUserId: string,
@@ -315,9 +304,8 @@ export class OrganizationService {
     }
 
     if (existing.role === 'OWNER' && newRole !== 'OWNER') {
-      const ownerCount = await prisma.membership.count({
-        where: { organizationId, role: 'OWNER' },
-      });
+      const members = await ResilientStore.memberships.listByOrganization(organizationId);
+      const ownerCount = members.filter((m) => m.role === 'OWNER').length;
       if (ownerCount <= 1) {
         throw new BadRequestError(
           'Cannot demote the sole organization owner. Assign another OWNER first.',
@@ -326,14 +314,27 @@ export class OrganizationService {
       }
     }
 
+    const updatedAllowed =
+      options?.allowedServices !== undefined ? options.allowedServices : existing.allowedServices;
+
     const updated = await ResilientStore.memberships.upsert({
       ...existing,
       role: newRole,
       department: options?.department !== undefined ? options.department : existing.department,
-      allowedServices:
-        options?.allowedServices !== undefined ? options.allowedServices : existing.allowedServices,
+      allowedServices: updatedAllowed,
+      version: (existing.version ?? 1) + 1,
       updatedAt: new Date(),
     });
+
+    if (options?.allowedServices !== undefined) {
+      await this.syncMemberServiceAccess(
+        organizationId,
+        targetUserId,
+        existing.id,
+        updatedAllowed,
+        actorUserId
+      );
+    }
 
     await AuditService.logEvent({
       actorUserId,
@@ -349,9 +350,33 @@ export class OrganizationService {
     return updated;
   }
 
-  /**
-   * Removes a member from an organization.
-   */
+  public static async syncMemberServiceAccess(
+    organizationId: string,
+    userId: string,
+    membershipId: string,
+    allowedServices: string[],
+    actorUserId?: string
+  ) {
+    const now = new Date();
+    const orgServices = await ResilientStore.services.listByOrganization(organizationId);
+    for (const svc of orgServices) {
+      const existingAccess = await ResilientStore.serviceAccesses.findByServiceAndUser(svc.id, userId);
+      const granted = allowedServices.includes(svc.serviceKey);
+      await ResilientStore.serviceAccesses.upsert({
+        id: existingAccess?.id ?? crypto.randomUUID(),
+        serviceId: svc.id,
+        userId,
+        membershipId,
+        granted,
+        grantedByUserId: actorUserId ?? existingAccess?.grantedByUserId ?? null,
+        version: (existingAccess?.version ?? 0) + 1,
+        revokedAt: granted ? null : now,
+        createdAt: existingAccess?.createdAt ?? now,
+        updatedAt: now,
+      });
+    }
+  }
+
   public static async removeMember(
     organizationId: string,
     actorUserId: string,
@@ -359,23 +384,15 @@ export class OrganizationService {
     ipAddress?: string,
     userAgent?: string
   ) {
-    const existing = await prisma.membership.findUnique({
-      where: {
-        userId_organizationId: {
-          userId: targetUserId,
-          organizationId,
-        },
-      },
-    });
+    const existing = await ResilientStore.memberships.findByUserAndOrg(targetUserId, organizationId);
 
     if (!existing) {
       throw new NotFoundError('Organization membership not found.', 'MEMBERSHIP_NOT_FOUND');
     }
 
     if (existing.role === 'OWNER') {
-      const ownerCount = await prisma.membership.count({
-        where: { organizationId, role: 'OWNER' },
-      });
+      const members = await ResilientStore.memberships.listByOrganization(organizationId);
+      const ownerCount = members.filter((m) => m.role === 'OWNER').length;
       if (ownerCount <= 1) {
         throw new BadRequestError(
           'Cannot remove the sole organization owner.',
@@ -384,7 +401,8 @@ export class OrganizationService {
       }
     }
 
-    await prisma.membership.delete({ where: { id: existing.id } });
+    await this.syncMemberServiceAccess(organizationId, targetUserId, existing.id, [], actorUserId);
+    await ResilientStore.memberships.remove(existing.id);
 
     await AuditService.logEvent({
       actorUserId,

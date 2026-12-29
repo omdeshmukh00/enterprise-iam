@@ -1,10 +1,9 @@
-import { Prisma } from '@prisma/client';
-import { prisma } from '../config/database.js';
 import { ResilientStore } from '../db/resilientStore.js';
 import { logger } from '../utils/logger.js';
 
 export interface CreateAuditLogParams {
   actorUserId?: string | null;
+  actorSuperAdminId?: string | null;
   action: string;
   resourceType: string;
   resourceId?: string | null;
@@ -15,13 +14,11 @@ export interface CreateAuditLogParams {
 }
 
 export class AuditService {
-  /**
-   * Records a security or system audit event to the database.
-   */
   public static async logEvent(params: CreateAuditLogParams) {
     try {
       return ResilientStore.auditLogs.writeAsync({
         actorUserId: params.actorUserId || null,
+        actorSuperAdminId: params.actorSuperAdminId || null,
         action: params.action,
         resourceType: params.resourceType,
         resourceId: params.resourceId || null,
@@ -39,9 +36,6 @@ export class AuditService {
     }
   }
 
-  /**
-   * Retrieves security activity for a specific user (for /users/me/activity).
-   */
   public static async getUserActivity(userId: string, limit = 20) {
     const logs = await ResilientStore.auditLogs.findForUser(userId, limit);
     return logs.map((l) => ({
@@ -55,42 +49,11 @@ export class AuditService {
     }));
   }
 
-  /**
-   * Retrieves all audit logs for the admin console.
-   */
   public static async getAdminAuditLogs(options?: {
     limit?: number;
     offset?: number;
     action?: string;
   }) {
-    const limit = options?.limit ?? 50;
-    const offset = options?.offset ?? 0;
-
-    const where: Prisma.AuditLogWhereInput = {};
-    if (options?.action) {
-      where.action = options.action;
-    }
-
-    const [logs, total] = await Promise.all([
-      prisma.auditLog.findMany({
-        where,
-        orderBy: { timestamp: 'desc' },
-        take: limit,
-        skip: offset,
-        include: {
-          actor: {
-            select: {
-              id: true,
-              email: true,
-              firstName: true,
-              lastName: true,
-            },
-          },
-        },
-      }),
-      prisma.auditLog.count({ where }),
-    ]);
-
-    return { logs, total, limit, offset };
+    return ResilientStore.auditLogs.findAdminLogs(options);
   }
 }

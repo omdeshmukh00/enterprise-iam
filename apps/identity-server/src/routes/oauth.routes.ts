@@ -27,11 +27,14 @@ function buildReturnToUrl(req: Request, stripPromptLogin = false): string {
 
 /**
  * GET /oauth/authorize
- * Pure JSON + Frontend-Redirect Authorization Endpoint with PKCE, Tenant Guard, and Central SSO Session Check
+ * Supports both ?client_id=... and ?appname=... with PKCE, Tenant + Service Guard,
+ * friendly browser Access Denied redirect, and Central SSO Session check.
  */
 router.get('/authorize', async (req: Request, res: Response, next: NextFunction) => {
+  const frontendUrl = (env.FRONTEND_URL || 'http://localhost:3001').replace(/\/$/, '');
+
   try {
-    const clientId = req.query.client_id as string;
+    const clientIdentifier = ((req.query.client_id || req.query.appname) as string) || '';
     const redirectUri = req.query.redirect_uri as string;
     const responseType = req.query.response_type as string;
     const scope = req.query.scope as string;
@@ -42,9 +45,8 @@ router.get('/authorize', async (req: Request, res: Response, next: NextFunction)
     const prompt = req.query.prompt as string;
     const requestedOrgSlug = typeof req.query.org === 'string' ? req.query.org.trim() : '';
 
-    // Validate client and parameters first (never redirect to unregistered redirect URIs)
     const { client, scopes } = await OAuthService.validateAuthorizeRequest({
-      clientId,
+      clientId: clientIdentifier,
       redirectUri,
       responseType,
       scope,
@@ -55,19 +57,14 @@ router.get('/authorize', async (req: Request, res: Response, next: NextFunction)
       prompt,
     });
 
-    // Resolve organization slug for white-label redirect context
     const clientOrg = client.organizationId
       ? await ResilientStore.organizations.findById(client.organizationId)
       : null;
     const orgSlug = clientOrg?.slug || requestedOrgSlug;
 
-    const frontendUrl = (env.FRONTEND_URL || env.ADMIN_CONSOLE_URL || 'http://localhost:3000').replace(/\/$/, '');
-
-    // Check central SSO session
     const ssoToken = getCentralSessionToken(req);
     const sessionContext = ssoToken ? await SessionService.validateSession(ssoToken) : null;
 
-    // 1. No active central SSO session (or prompt=login)
     if (!sessionContext || prompt === 'login') {
       if (prompt === 'none') {
         const errorRedirect = new URL(redirectUri);
@@ -80,6 +77,7 @@ router.get('/authorize', async (req: Request, res: Response, next: NextFunction)
       const returnTo = buildReturnToUrl(req, prompt === 'login');
       const loginTarget = new URL(`${frontendUrl}/sso/login`);
       loginTarget.searchParams.set('client_id', client.clientId);
+      if (client.appname) loginTarget.searchParams.set('appname', client.appname);
       if (orgSlug) loginTarget.searchParams.set('org', orgSlug);
       loginTarget.searchParams.set('return_to', returnTo);
 
@@ -89,6 +87,7 @@ router.get('/authorize', async (req: Request, res: Response, next: NextFunction)
           error_description: 'Active central session required to complete authorization.',
           login_url: loginTarget.toString(),
           client_id: client.clientId,
+          appname: client.appname ?? null,
           org: orgSlug || null,
           return_to: returnTo,
         });
@@ -99,7 +98,6 @@ router.get('/authorize', async (req: Request, res: Response, next: NextFunction)
 
     const user = sessionContext.user;
 
-    // 2. RBAC scope check: only ADMIN users may authorize the admin scope
     if (scopes.includes('admin') && user.role !== 'ADMIN') {
       throw new ForbiddenError(
         'Administrator privileges are required to authorize the admin scope.',
@@ -107,21 +105,34 @@ router.get('/authorize', async (req: Request, res: Response, next: NextFunction)
       );
     }
 
-    // 3. Tenant Guard: if client is scoped to an organization, require active membership
-    if (client.organizationId) {
-      await AuthorizationService.assertTenantAccess(user, client.organizationId, ['client:read'], {
+    // Authoritative Tenant + Service-Level Permission Check
+    try {
+      await AuthorizationService.assertServiceAccess(user, client, {
         ipAddress: getClientIp(req),
         userAgent: getUserAgent(req),
       });
+    } catch (authErr) {
+      if (
+        authErr instanceof ForbiddenError &&
+        Boolean(req.headers.accept?.includes('text/html')) &&
+        (authErr.code === 'SERVICE_ACCESS_DENIED' ||
+          authErr.code === 'TENANT_ACCESS_DENIED' ||
+          authErr.code === 'SERVICE_DISABLED')
+      ) {
+        const denyUrl = new URL(`${frontendUrl}/access-denied`);
+        denyUrl.searchParams.set('app', client.name);
+        if (clientOrg?.name) denyUrl.searchParams.set('org', clientOrg.name);
+        denyUrl.searchParams.set('message', authErr.message);
+        return res.redirect(denyUrl.toString());
+      }
+      throw authErr;
     }
 
-    // 4. Check existing consent (or first-party client auto-approval unless prompt=consent)
     const alreadyConsented = await ConsentService.hasConsent(user.id, client.clientId, scopes);
     const shouldIssueCode =
       (alreadyConsented && prompt !== 'consent') || (client.isFirstParty && prompt !== 'consent');
 
     if (shouldIssueCode) {
-      // Ensure first-party consent is recorded cleanly so it reflects in connected apps
       if (client.isFirstParty && !alreadyConsented) {
         await ConsentService.grantConsent(
           user.id,
@@ -149,7 +160,6 @@ router.get('/authorize', async (req: Request, res: Response, next: NextFunction)
       return res.redirect(redirectTarget.toString());
     }
 
-    // 5. Missing consent for a non-first-party client (or prompt=consent)
     const returnTo = buildReturnToUrl(req, false);
     const consentTarget = new URL(`${frontendUrl}/sso/consent`);
     consentTarget.searchParams.set('client_id', client.clientId);
@@ -163,6 +173,7 @@ router.get('/authorize', async (req: Request, res: Response, next: NextFunction)
         consent_url: consentTarget.toString(),
         client: {
           clientId: client.clientId,
+          appname: client.appname ?? null,
           name: client.name,
           organizationId: client.organizationId,
           isFirstParty: client.isFirstParty,
@@ -178,15 +189,12 @@ router.get('/authorize', async (req: Request, res: Response, next: NextFunction)
   }
 });
 
-/**
- * POST /oauth/consent
- * Handles user approval or denial from the frontend consent screen.
- */
 router.post('/consent', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const {
       action,
       client_id,
+      appname,
       redirect_uri,
       scope,
       state,
@@ -197,15 +205,13 @@ router.post('/consent', async (req: Request, res: Response, next: NextFunction) 
     const ip = getClientIp(req);
     const ua = getUserAgent(req);
 
-    // Validate client & redirect URI before redirecting
-    const client = await ClientService.validateClient(client_id);
+    const client = await ClientService.validateClient(client_id || appname);
     if (!ClientService.validateRedirectUri(client, redirect_uri)) {
       return res
         .status(400)
         .json({ error: 'invalid_redirect_uri', error_description: 'Redirect URI is invalid.' });
     }
 
-    // Must have active central session
     const ssoToken = getCentralSessionToken(req);
     const sessionContext = ssoToken ? await SessionService.validateSession(ssoToken) : null;
 
@@ -219,7 +225,6 @@ router.post('/consent', async (req: Request, res: Response, next: NextFunction) 
     const redirectTarget = new URL(redirect_uri);
     if (state) redirectTarget.searchParams.set('state', state);
 
-    // Handle Denial
     if (action !== 'allow') {
       redirectTarget.searchParams.set('error', 'access_denied');
       redirectTarget.searchParams.set('error_description', 'User denied application consent.');
@@ -233,7 +238,6 @@ router.post('/consent', async (req: Request, res: Response, next: NextFunction) 
       return res.redirect(redirectTarget.toString());
     }
 
-    // Handle Approval
     const scopes = scope
       ? String(scope)
           .split(' ')
@@ -248,19 +252,15 @@ router.post('/consent', async (req: Request, res: Response, next: NextFunction) 
       );
     }
 
-    if (client.organizationId) {
-      await AuthorizationService.assertTenantAccess(
-        sessionContext.user,
-        client.organizationId,
-        ['client:read'],
-        { ipAddress: ip, userAgent: ua }
-      );
-    }
+    await AuthorizationService.assertServiceAccess(sessionContext.user, client, {
+      ipAddress: ip,
+      userAgent: ua,
+    });
 
-    await ConsentService.grantConsent(sessionContext.user.id, client_id, scopes, ip, ua);
+    await ConsentService.grantConsent(sessionContext.user.id, client.clientId, scopes, ip, ua);
 
     const code = await OAuthService.createAuthorizationCode({
-      clientId: client_id,
+      clientId: client.clientId,
       userId: sessionContext.user.id,
       redirectUri: redirect_uri,
       codeChallenge: code_challenge,
@@ -284,17 +284,12 @@ router.post('/consent', async (req: Request, res: Response, next: NextFunction) 
   }
 });
 
-/**
- * POST /oauth/token
- * Token Endpoint for Authorization Code + PKCE verification
- */
 router.post('/token', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const ip = getClientIp(req);
     const ua = getUserAgent(req);
 
-    // Support both JSON and URL-encoded bodies, as well as HTTP Basic Client Auth
-    let clientId = req.body.client_id;
+    let clientId = req.body.client_id || req.body.appname;
     let clientSecret = req.body.client_secret;
 
     if (!clientId && req.headers.authorization?.startsWith('Basic ')) {
@@ -302,24 +297,28 @@ router.post('/token', async (req: Request, res: Response, next: NextFunction) =>
       const [u, p] = basicStr.split(':');
       clientId = decodeURIComponent(u);
       clientSecret = decodeURIComponent(p || '');
+    } else if (!clientSecret && req.headers.authorization?.startsWith('Bearer ')) {
+      clientSecret = req.headers.authorization.substring(7).trim();
+    } else if (!clientSecret && typeof req.headers['x-iam-secret-key'] === 'string') {
+      clientSecret = req.headers['x-iam-secret-key'].trim();
     }
 
-    const grantType = req.body.grant_type;
-    const code = req.body.code;
-    const redirectUri = req.body.redirect_uri;
-    const codeVerifier = req.body.code_verifier;
+    const ssoToken = getCentralSessionToken(req);
+    const centralCtx = ssoToken ? await SessionService.validateSession(ssoToken) : null;
 
     const tokenResponse = await OAuthService.exchangeAuthorizationCode(
       {
-        grantType,
+        grantType: req.body.grant_type,
         clientId,
         clientSecret,
-        code,
-        redirectUri,
-        codeVerifier,
+        code: req.body.code,
+        redirectUri: req.body.redirect_uri,
+        codeVerifier: req.body.code_verifier,
+        refreshToken: req.body.refresh_token,
       },
       ip,
-      ua
+      ua,
+      centralCtx?.session.id ?? null
     );
 
     res.setHeader('Cache-Control', 'no-store');
@@ -331,9 +330,39 @@ router.post('/token', async (req: Request, res: Response, next: NextFunction) =>
 });
 
 /**
- * POST /oauth/revoke
- * Application Access Revocation Endpoint
+ * POST /oauth/app-logout
+ * Revokes ONLY the target application's local ApplicationSession, preserving the central SSO session and other apps.
  */
+router.post('/app-logout', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const clientIdentifier = req.body.clientId || req.body.client_id || req.body.appname;
+    const appSessionId = req.body.appSessionId || req.body.app_sid;
+
+    const ssoToken = getCentralSessionToken(req);
+    const sessionContext = ssoToken ? await SessionService.validateSession(ssoToken) : null;
+
+    const client = clientIdentifier
+      ? await ResilientStore.oauthClients.findByClientIdOrAppname(String(clientIdentifier))
+      : null;
+
+    const revoked = await SessionService.revokeApplicationSession({
+      userId: sessionContext?.user.id,
+      clientId: client?.clientId || String(clientIdentifier || ''),
+      appSessionId: appSessionId ? String(appSessionId) : undefined,
+    });
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        revoked,
+        message: 'Application session ended. Central IdentityHub SSO session preserved.',
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.post('/revoke', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const ssoToken = getCentralSessionToken(req);

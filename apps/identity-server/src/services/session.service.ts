@@ -1,16 +1,13 @@
+import crypto from 'crypto';
 import { Response } from 'express';
-import { prisma } from '../config/database.js';
 import { env } from '../config/env.js';
 import { ResilientStore } from '../db/resilientStore.js';
 import { generateSecureToken, hashToken } from '../utils/tokens.js';
+import { parseUserAgentMetadata } from '../utils/helpers.js';
 import { logger } from '../utils/logger.js';
-import { Session, User } from '@prisma/client';
+import { ApplicationSession, Session, User } from '@prisma/client';
 
 export class SessionService {
-  /**
-   * Generates a new secure database session, storing only the token hash.
-   * Returns the raw opaque token to be set in the HttpOnly cookie.
-   */
   public static async createSession(
     userId: string,
     ipAddress?: string,
@@ -31,10 +28,36 @@ export class SessionService {
     return { rawToken, session };
   }
 
-  /**
-   * Validates a session by raw token string.
-   * Checks expiration, idle timeout, revocation, and active user status.
-   */
+  public static async createApplicationSession(options: {
+    userId: string;
+    clientId: string;
+    applicationId?: string | null;
+    centralSessionId?: string | null;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+  }): Promise<ApplicationSession> {
+    const now = new Date();
+    const { deviceName, browser, os } = parseUserAgentMetadata(options.userAgent);
+    const doc: ApplicationSession = {
+      id: crypto.randomUUID(),
+      userId: options.userId,
+      clientId: options.clientId,
+      applicationId: options.applicationId ?? null,
+      centralSessionId: options.centralSessionId ?? null,
+      deviceName,
+      browser,
+      os,
+      ipAddress: options.ipAddress ?? null,
+      userAgent: options.userAgent ?? null,
+      expiresAt: new Date(Date.now() + env.SESSION_TTL_SECONDS * 1000),
+      lastActiveAt: now,
+      revokedAt: null,
+      createdAt: now,
+    };
+
+    return ResilientStore.applicationSessions.create(doc);
+  }
+
   public static async validateSession(
     rawToken: string
   ): Promise<{ session: Session; user: User } | null> {
@@ -48,13 +71,9 @@ export class SessionService {
 
     const { session, user } = found;
 
-    // Check if revoked
     if (session.revokedAt !== null) return null;
-
-    // Check absolute expiration
     if (new Date(session.expiresAt) <= now) return null;
 
-    // Check idle timeout
     const idleLimit = env.SESSION_IDLE_TIMEOUT_SECONDS * 1000;
     const timeSinceLastActive = now.getTime() - new Date(session.lastActiveAt).getTime();
     if (timeSinceLastActive > idleLimit) {
@@ -62,12 +81,10 @@ export class SessionService {
       return null;
     }
 
-    // Check if user is suspended
     if (user.status === 'SUSPENDED') {
       return null;
     }
 
-    // Refresh lastActiveAt if more than 60 seconds have elapsed (non-blocking)
     if (timeSinceLastActive > 60 * 1000) {
       void ResilientStore.sessions.updateById(session.id, { lastActiveAt: now });
     }
@@ -75,9 +92,6 @@ export class SessionService {
     return { session, user };
   }
 
-  /**
-   * Revoke a session by raw token.
-   */
   public static async revokeSessionByToken(rawToken: string): Promise<boolean> {
     if (!rawToken) return false;
     const tokenHash = hashToken(rawToken);
@@ -90,55 +104,100 @@ export class SessionService {
     }
   }
 
-  /**
-   * Revoke a single session by its ID.
-   */
   public static async revokeSessionById(sessionId: string, userId?: string): Promise<boolean> {
     try {
-      return await ResilientStore.sessions.revokeById(sessionId, userId);
+      await Promise.all([
+        ResilientStore.sessions.revokeById(sessionId, userId),
+        ResilientStore.applicationSessions.revokeById(sessionId, userId),
+      ]);
+      return true;
     } catch (err) {
       logger.error('Failed to revoke session by id', err);
       return false;
     }
   }
 
+  public static async revokeApplicationSession(options: {
+    userId?: string;
+    clientId: string;
+    appSessionId?: string;
+  }): Promise<number> {
+    if (options.appSessionId) {
+      await ResilientStore.applicationSessions.revokeById(options.appSessionId, options.userId);
+      return 1;
+    }
+    if (options.userId) {
+      return ResilientStore.applicationSessions.revokeByUserAndClient(options.userId, options.clientId);
+    }
+    return 0;
+  }
+
   /**
-   * Revoke all active sessions for a user (optionally preserving current session).
+   * Global logout: revokes central SSO sessions, all per-application sessions, and all OAuth refresh tokens.
    */
   public static async revokeAllUserSessions(
     userId: string,
     exceptSessionId?: string
   ): Promise<number> {
-    return ResilientStore.sessions.revokeAllForUser(userId, exceptSessionId);
+    const [centralCount] = await Promise.all([
+      ResilientStore.sessions.revokeAllForUser(userId, exceptSessionId),
+      ResilientStore.applicationSessions.revokeAllForUser(userId),
+      ResilientStore.oauthRefreshTokens.revokeForUserAndClient(userId),
+    ]);
+    return centralCount;
   }
 
-  /**
-   * List active sessions for a given user.
-   */
-  public static async getUserSessions(userId: string) {
-    const now = new Date();
-    return prisma.session.findMany({
-      where: {
-        userId,
-        revokedAt: null,
-        expiresAt: { gt: now },
-      },
-      orderBy: { lastActiveAt: 'desc' },
-      select: {
-        id: true,
-        userId: true,
-        expiresAt: true,
-        lastActiveAt: true,
-        createdAt: true,
-        ipAddress: true,
-        userAgent: true,
-      },
+  public static async getUserSessions(userId: string, currentSessionId?: string) {
+    const [centralSessions, appSessions, clients] = await Promise.all([
+      ResilientStore.sessions.listActiveForUser(userId),
+      ResilientStore.applicationSessions.listActiveForUser(userId),
+      ResilientStore.oauthClients.listAll(),
+    ]);
+
+    const clientMap = new Map(clients.map((c) => [c.clientId, c]));
+
+    const mappedCentral = centralSessions.map((s) => {
+      const parsed = parseUserAgentMetadata(s.userAgent);
+      return {
+        id: s.id,
+        type: 'CENTRAL_SSO' as const,
+        userId: s.userId,
+        clientId: null,
+        applicationId: null,
+        applicationName: 'IdentityHub Central SSO',
+        deviceName: parsed.deviceName,
+        browser: parsed.browser,
+        os: parsed.os,
+        ipAddress: s.ipAddress,
+        userAgent: s.userAgent,
+        expiresAt: s.expiresAt,
+        lastActiveAt: s.lastActiveAt,
+        createdAt: s.createdAt,
+        isCurrent: Boolean(currentSessionId && s.id === currentSessionId),
+      };
     });
+
+    const mappedApps = appSessions.map((s) => ({
+      id: s.id,
+      type: 'APPLICATION' as const,
+      userId: s.userId,
+      clientId: s.clientId,
+      applicationId: s.applicationId,
+      applicationName: clientMap.get(s.clientId)?.name || s.clientId,
+      deviceName: s.deviceName || parseUserAgentMetadata(s.userAgent).deviceName,
+      browser: s.browser || parseUserAgentMetadata(s.userAgent).browser,
+      os: s.os || parseUserAgentMetadata(s.userAgent).os,
+      ipAddress: s.ipAddress,
+      userAgent: s.userAgent,
+      expiresAt: s.expiresAt,
+      lastActiveAt: s.lastActiveAt,
+      createdAt: s.createdAt,
+      isCurrent: false,
+    }));
+
+    return [...mappedCentral, ...mappedApps];
   }
 
-  /**
-   * Helper to set session cookie on Express response.
-   */
   public static setSessionCookie(res: Response, rawToken: string) {
     const cookieName = env.SSO_SESSION_COOKIE_NAME || env.SESSION_COOKIE_NAME || 'identityhub_sso_session';
     res.cookie(cookieName, rawToken, {
@@ -151,9 +210,6 @@ export class SessionService {
     });
   }
 
-  /**
-   * Helper to clear session cookie on Express response.
-   */
   public static clearSessionCookie(res: Response) {
     const cookieName = env.SSO_SESSION_COOKIE_NAME || env.SESSION_COOKIE_NAME || 'identityhub_sso_session';
     res.clearCookie(cookieName, {
@@ -165,4 +221,3 @@ export class SessionService {
     });
   }
 }
-

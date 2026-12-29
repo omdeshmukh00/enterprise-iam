@@ -18,6 +18,12 @@ enum UserStatus {
   SUSPENDED
 }
 
+enum SuperAdminRole {
+  VIEWER
+  MANAGER
+  SUPERADMIN
+}
+
 enum TenantRole {
   OWNER
   ADMIN
@@ -32,34 +38,43 @@ model SystemHealth {
 }
 
 model User {
-  id              String      @id @default(uuid())
-  email           String      @unique
-  passwordHash    String
-  firstName       String
-  lastName        String
-  role            Role        @default(USER)
-  status          UserStatus  @default(ACTIVE)
-  emailVerified              Boolean     @default(false)
+  id                         String     @id @default(uuid())
+  email                      String     @unique
+  username                   String?    @unique
+  googleId                   String?    @unique
+  passwordHash               String
+  firstName                  String
+  lastName                   String
+  role                       Role       @default(USER)
+  status                     UserStatus @default(ACTIVE)
+  emailVerified              Boolean    @default(false)
   emailVerifiedAt            DateTime?
-  totpEnabled                Boolean     @default(false)
+  totpEnabled                Boolean    @default(false)
   totpSecretEncrypted        String?
   totpPendingSecretEncrypted String?
   totpVerifiedAt             DateTime?
   totpLastUsedStep           Int?
   lastLoginAt                DateTime?
-  createdAt       DateTime    @default(now())
-  updatedAt       DateTime    @updatedAt
+  version                    Int        @default(1)
+  createdAt                  DateTime   @default(now())
+  updatedAt                  DateTime   @updatedAt
 
-  sessions           Session[]
-  verificationTokens EmailVerificationToken[]
-  passwordResetTokens PasswordResetToken[]
-  auditLogs          AuditLog[]
+  sessions                Session[]
+  verificationTokens      EmailVerificationToken[]
+  passwordResetTokens     PasswordResetToken[]
+  auditLogs               AuditLog[]
   oauthAuthorizationCodes OAuthAuthorizationCode[]
   oauthConsents           OAuthConsent[]
   oauthRefreshTokens      OAuthRefreshToken[]
   memberships             Membership[]
+  ownedApplications       Application[]            @relation("OwnedApplications")
+  serviceAccesses         ServiceAccess[]
+  applicationSessions     ApplicationSession[]
+  mfaEnrollment           MfaEnrollment?
 
   @@index([email])
+  @@index([username])
+  @@index([googleId])
   @@index([role])
   @@index([status])
   @@map("users")
@@ -104,6 +119,7 @@ model LoginOtp {
   id        String    @id @default(uuid())
   email     String
   codeHash  String
+  attempts  Int       @default(0)
   expiresAt DateTime
   usedAt    DateTime?
   createdAt DateTime  @default(now())
@@ -127,67 +143,204 @@ model PasswordResetToken {
   @@map("password_reset_tokens")
 }
 
-model AuditLog {
-  id           String   @id @default(uuid())
-  timestamp    DateTime @default(now())
-  actorUserId  String?
-  action       String
-  resourceType String
-  resourceId   String?
-  status       String
-  ipAddress    String?
-  userAgent    String?
-  metadata     Json?
+model MfaEnrollment {
+  id                     String    @id @default(uuid())
+  userId                 String    @unique
+  totpEnabled            Boolean   @default(false)
+  secretEncrypted        String?
+  pendingSecretEncrypted String?
+  recoveryCodeHashes     String[]  @default([])
+  verifiedAt             DateTime?
+  lastUsedStep           Int?
+  version                Int       @default(1)
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
 
-  actor User? @relation(fields: [actorUserId], references: [id], onDelete: SetNull)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("mfa_enrollments")
+}
+
+model AuditLog {
+  id                String   @id @default(uuid())
+  timestamp         DateTime @default(now())
+  actorUserId       String?
+  actorSuperAdminId String?
+  action            String
+  resourceType      String
+  resourceId        String?
+  status            String
+  ipAddress         String?
+  userAgent         String?
+  metadata          Json?
+
+  actor           User?           @relation(fields: [actorUserId], references: [id], onDelete: SetNull)
+  actorSuperAdmin SuperAdminUser? @relation("SuperAdminAuditLogs", fields: [actorSuperAdminId], references: [id], onDelete: SetNull)
 
   @@index([actorUserId])
+  @@index([actorSuperAdminId])
   @@index([action])
   @@index([timestamp])
   @@map("audit_logs")
 }
 
-model OAuthClient {
-  id               String       @id @default(uuid())
-  clientId         String       @unique
-  clientSecretHash String?
-  name             String
-  clientType       String       @default("PUBLIC")
-  redirectUris     String[]
-  allowedScopes    String[]
-  isActive         Boolean      @default(true)
-  isFirstParty     Boolean      @default(false)
-  organizationId   String?
-  ownerUserId      String?
-  createdAt        DateTime     @default(now())
-  updatedAt        DateTime     @updatedAt
+model SuperAdminUser {
+  id           String         @id @default(uuid())
+  email        String         @unique
+  passwordHash String
+  firstName    String
+  lastName     String
+  role         SuperAdminRole @default(VIEWER)
+  status       UserStatus     @default(ACTIVE)
+  createdById  String?
+  lastLoginAt  DateTime?
+  version      Int            @default(1)
+  createdAt    DateTime       @default(now())
+  updatedAt    DateTime       @updatedAt
 
-  organization       Organization? @relation(fields: [organizationId], references: [id], onDelete: SetNull)
-  authorizationCodes OAuthAuthorizationCode[]
-  consents           OAuthConsent[]
-  refreshTokens      OAuthRefreshToken[]
+  createdBy     SuperAdminUser?     @relation("SuperAdminCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  createdAdmins SuperAdminUser[]    @relation("SuperAdminCreator")
+  sessions      SuperAdminSession[]
+  auditLogs     AuditLog[]          @relation("SuperAdminAuditLogs")
 
-  @@index([organizationId])
+  @@index([email])
+  @@index([role])
+  @@index([status])
+  @@map("superadmin_users")
+}
+
+model SuperAdminSession {
+  id           String    @id @default(uuid())
+  superAdminId String
+  tokenHash    String    @unique
+  expiresAt    DateTime
+  lastActiveAt DateTime  @default(now())
+  createdAt    DateTime  @default(now())
+  revokedAt    DateTime?
+  ipAddress    String?
+  userAgent    String?
+
+  superAdmin SuperAdminUser @relation(fields: [superAdminId], references: [id], onDelete: Cascade)
+
+  @@index([superAdminId])
+  @@index([tokenHash])
+  @@index([expiresAt])
+  @@map("superadmin_sessions")
+}
+
+model Application {
+  id              String   @id @default(uuid())
+  ownerUserId     String
+  name            String
+  slug            String   @unique
+  applicationType String   @default("CONSUMER")
+  logoUrl         String?
+  isActive        Boolean  @default(true)
+  version         Int      @default(1)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  owner         User                              @relation("OwnedApplications", fields: [ownerUserId], references: [id], onDelete: Cascade)
+  environments  ApplicationEnvironment[]
+  authConfig    ApplicationAuthenticationConfig?
+  branding      ApplicationBranding?
+  organizations Organization[]
+  services      Service[]
+  oauthClients  OAuthClient[]
+  appSessions   ApplicationSession[]
+
   @@index([ownerUserId])
-  @@map("oauth_clients")
+  @@map("applications")
+}
+
+model ApplicationEnvironment {
+  id            String   @id @default(uuid())
+  applicationId String
+  name          String
+  slug          String
+  domain        String?
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  application  Application             @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  oauthClients OAuthClient[]
+  credentials  ApplicationCredential[]
+
+  @@unique([applicationId, name])
+  @@map("application_environments")
+}
+
+model ApplicationAuthenticationConfig {
+  id                  String   @id @default(uuid())
+  applicationId       String   @unique
+  identifiersEmail    Boolean  @default(true)
+  identifiersUsername Boolean  @default(false)
+  methodPassword      Boolean  @default(true)
+  methodEmailOtp      Boolean  @default(true)
+  methodAuthenticator Boolean  @default(false)
+  methodGoogle        Boolean  @default(false)
+  mfaEnabled          Boolean  @default(false)
+  mfaRequired         Boolean  @default(false)
+  version             Int      @default(1)
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+
+  @@map("application_authentication_configs")
+}
+
+model ApplicationBranding {
+  id                  String   @id @default(uuid())
+  applicationId       String?  @unique
+  organizationId      String?  @unique
+  appName             String?
+  orgName             String?
+  logoUrl             String?
+  faviconUrl          String?
+  primaryColor        String   @default("#6C47FF")
+  buttonColor         String   @default("#6C47FF")
+  cardTitle           String?
+  cardSubtitle        String?
+  backgroundColor     String   @default("#F6F6F6")
+  borderRadius        String   @default("12px")
+  enabledMethods      Json?
+  allowSignup         Boolean  @default(true)
+  allowForgotPassword Boolean  @default(true)
+  version             Int      @default(1)
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  application  Application?  @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  organization Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@map("application_brandings")
 }
 
 model Organization {
-  id           String   @id @default(uuid())
-  name         String
-  slug         String   @unique
-  logoUrl      String?
-  primaryColor String   @default("#0F172A")
-  loginTitle   String?
-  requireMfa   Boolean  @default(false)
-  isActive     Boolean  @default(true)
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  id            String   @id @default(uuid())
+  applicationId String?
+  name          String
+  slug          String   @unique
+  logoUrl       String?
+  primaryColor  String   @default("#6C47FF")
+  loginTitle    String?
+  requireMfa    Boolean  @default(false)
+  isActive      Boolean  @default(true)
+  version       Int      @default(1)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
 
+  application  Application?             @relation(fields: [applicationId], references: [id], onDelete: SetNull)
+  branding     ApplicationBranding?
   memberships  Membership[]
+  invitations  OrganizationInvitation[]
+  services     Service[]
   oauthClients OAuthClient[]
 
   @@index([slug])
+  @@index([applicationId])
   @@map("organizations")
 }
 
@@ -199,11 +352,13 @@ model Membership {
   permissions     String[]   @default([])
   department      String?
   allowedServices String[]   @default([])
+  version         Int        @default(1)
   createdAt       DateTime   @default(now())
   updatedAt       DateTime   @updatedAt
 
-  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
-  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user            User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization    Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  serviceAccesses ServiceAccess[]
 
   @@unique([userId, organizationId])
   @@index([userId])
@@ -211,22 +366,179 @@ model Membership {
   @@map("memberships")
 }
 
+model OrganizationInvitation {
+  id              String     @id @default(uuid())
+  organizationId  String
+  email           String
+  role            TenantRole @default(MEMBER)
+  department      String?
+  allowedServices String[]   @default([])
+  tokenHash       String     @unique
+  status          String     @default("PENDING")
+  invitedByUserId String?
+  expiresAt       DateTime
+  acceptedAt      DateTime?
+  createdAt       DateTime   @default(now())
+  updatedAt       DateTime   @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
+  @@index([email])
+  @@map("organization_invitations")
+}
+
+model Service {
+  id             String   @id @default(uuid())
+  organizationId String
+  applicationId  String?
+  oauthClientId  String?  @unique
+  name           String
+  serviceKey     String
+  appname        String   @unique
+  appUrl         String
+  logoutUrl      String?
+  logoUrl        String?
+  accessPolicy   String   @default("RBAC")
+  isActive       Boolean  @default(true)
+  version        Int      @default(1)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  application  Application?    @relation(fields: [applicationId], references: [id], onDelete: SetNull)
+  client       OAuthClient?    @relation("ServiceClient", fields: [oauthClientId], references: [clientId], onDelete: SetNull)
+  accesses     ServiceAccess[]
+
+  @@unique([organizationId, serviceKey])
+  @@index([organizationId])
+  @@index([appname])
+  @@map("services")
+}
+
+model ServiceAccess {
+  id              String    @id @default(uuid())
+  serviceId       String
+  userId          String
+  membershipId    String?
+  granted         Boolean   @default(true)
+  grantedByUserId String?
+  version         Int       @default(1)
+  revokedAt       DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  service    Service     @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+  user       User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  membership Membership? @relation(fields: [membershipId], references: [id], onDelete: SetNull)
+
+  @@unique([serviceId, userId])
+  @@index([userId])
+  @@map("service_accesses")
+}
+
+model OAuthClient {
+  id               String   @id @default(uuid())
+  clientId         String   @unique
+  appname          String?  @unique
+  clientSecretHash String?
+  name             String
+  clientType       String   @default("PUBLIC")
+  redirectUris     String[]
+  logoutUris       String[] @default([])
+  allowedScopes    String[]
+  isActive         Boolean  @default(true)
+  isFirstParty     Boolean  @default(false)
+  organizationId   String?
+  applicationId    String?
+  environmentId    String?
+  ownerUserId      String?
+  version          Int      @default(1)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  organization       Organization?            @relation(fields: [organizationId], references: [id], onDelete: SetNull)
+  application        Application?             @relation(fields: [applicationId], references: [id], onDelete: SetNull)
+  environment        ApplicationEnvironment?  @relation(fields: [environmentId], references: [id], onDelete: SetNull)
+  service            Service?                 @relation("ServiceClient")
+  credentials        ApplicationCredential[]
+  authorizationCodes OAuthAuthorizationCode[]
+  consents           OAuthConsent[]
+  refreshTokens      OAuthRefreshToken[]
+  appSessions        ApplicationSession[]
+
+  @@index([organizationId])
+  @@index([applicationId])
+  @@index([ownerUserId])
+  @@index([appname])
+  @@map("oauth_clients")
+}
+
+model ApplicationCredential {
+  id              String    @id @default(uuid())
+  clientId        String
+  environmentId   String?
+  name            String    @default("Primary Secret")
+  secretPrefix    String
+  secretMask      String
+  secretHash      String    @unique
+  isActive        Boolean   @default(true)
+  lastUsedAt      DateTime?
+  rotatedAt       DateTime?
+  revokedAt       DateTime?
+  createdByUserId String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  client      OAuthClient             @relation(fields: [clientId], references: [clientId], onDelete: Cascade)
+  environment ApplicationEnvironment? @relation(fields: [environmentId], references: [id], onDelete: SetNull)
+
+  @@index([clientId])
+  @@map("application_credentials")
+}
+
+model ApplicationSession {
+  id               String    @id @default(uuid())
+  userId           String
+  clientId         String
+  applicationId    String?
+  centralSessionId String?
+  deviceName       String?
+  browser          String?
+  os               String?
+  ipAddress        String?
+  userAgent        String?
+  expiresAt        DateTime
+  lastActiveAt     DateTime  @default(now())
+  revokedAt        DateTime?
+  createdAt        DateTime  @default(now())
+
+  user        User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  client      OAuthClient  @relation(fields: [clientId], references: [clientId], onDelete: Cascade)
+  application Application? @relation(fields: [applicationId], references: [id], onDelete: SetNull)
+
+  @@index([userId])
+  @@index([clientId])
+  @@index([centralSessionId])
+  @@map("application_sessions")
+}
+
 model OAuthAuthorizationCode {
-  id                  String       @id @default(uuid())
-  codeHash            String       @unique
+  id                  String    @id @default(uuid())
+  codeHash            String    @unique
   clientId            String
   userId              String
   redirectUri         String
   codeChallenge       String
-  codeChallengeMethod String       @default("S256")
+  codeChallengeMethod String    @default("S256")
   scopes              String[]
   nonce               String?
   expiresAt           DateTime
   usedAt              DateTime?
-  createdAt           DateTime     @default(now())
+  createdAt           DateTime  @default(now())
 
-  client              OAuthClient  @relation(fields: [clientId], references: [clientId], onDelete: Cascade)
-  user                User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  client OAuthClient @relation(fields: [clientId], references: [clientId], onDelete: Cascade)
+  user   User        @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([clientId])
   @@index([userId])
@@ -234,16 +546,17 @@ model OAuthAuthorizationCode {
 }
 
 model OAuthConsent {
-  id        String       @id @default(uuid())
+  id        String    @id @default(uuid())
   userId    String
   clientId  String
   scopes    String[]
-  createdAt DateTime     @default(now())
-  updatedAt DateTime     @updatedAt
+  version   Int       @default(1)
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
   revokedAt DateTime?
 
-  user      User         @relation(fields: [userId], references: [id], onDelete: Cascade)
-  client    OAuthClient  @relation(fields: [clientId], references: [clientId], onDelete: Cascade)
+  user   User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  client OAuthClient @relation(fields: [clientId], references: [clientId], onDelete: Cascade)
 
   @@unique([userId, clientId])
   @@index([userId])
@@ -252,21 +565,38 @@ model OAuthConsent {
 }
 
 model OAuthRefreshToken {
-  id                  String       @id @default(uuid())
-  tokenHash           String       @unique
+  id                  String    @id @default(uuid())
+  tokenHash           String    @unique
   clientId            String
   userId              String
   scopes              String[]
   expiresAt           DateTime
   revokedAt           DateTime?
   replacedByTokenHash String?
-  createdAt           DateTime     @default(now())
+  createdAt           DateTime  @default(now())
 
-  client              OAuthClient  @relation(fields: [clientId], references: [clientId], onDelete: Cascade)
-  user                User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  client OAuthClient @relation(fields: [clientId], references: [clientId], onDelete: Cascade)
+  user   User        @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([clientId])
   @@index([userId])
   @@map("oauth_refresh_tokens")
 }
 
+model DatabaseSyncQueue {
+  id           String    @id @default(uuid())
+  collection   String
+  recordKey    String
+  operation    String
+  payload      Json?
+  version      Int       @default(1)
+  status       String    @default("PENDING")
+  errorMessage String?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+  syncedAt     DateTime?
+
+  @@index([status, createdAt])
+  @@index([collection, recordKey])
+  @@map("database_sync_queue")
+}

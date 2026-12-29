@@ -66,7 +66,7 @@ export class VerificationService {
     }
 
     // Mark token as used and user as verified
-    await ResilientStore.verificationTokens.markUsedAndVerifyUser(tokenRecord.id, tokenRecord.userId);
+    await ResilientStore.verificationTokens.markVerified(tokenRecord.id, tokenRecord.userId);
 
     // Audit log
     await AuditService.logEvent({

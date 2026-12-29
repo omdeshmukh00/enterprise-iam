@@ -1,4 +1,4 @@
-import { Membership, Organization, Role, TenantRole, User } from '@prisma/client';
+import { Membership, OAuthClient, Organization, Role, Service, TenantRole, User } from '@prisma/client';
 import { ResilientStore } from '../db/resilientStore.js';
 import { AuditService } from './audit.service.js';
 import { ForbiddenError, NotFoundError } from '../utils/errors.js';
@@ -11,6 +11,8 @@ export const SYSTEM_PERMISSIONS: Record<Role, string[]> = {
     'admin:audit:read',
     'admin:clients:read',
     'admin:clients:manage',
+    'admin:orgs:manage',
+    'admin:db:sync',
     'user:self:read',
     'user:self:write',
   ],
@@ -62,7 +64,7 @@ export class AuthorizationService {
 
   /**
    * Enforces strict tenant isolation and RBAC within an Organization.
-   * Rejects non-members, suspended/inactive organizations, and missing permissions.
+   * SystemRole.ADMIN never bypasses private tenant membership requirements.
    */
   public static async assertTenantAccess(
     user: User,
@@ -101,10 +103,10 @@ export class AuthorizationService {
         status: 'FAILURE',
         ipAddress: context?.ipAddress,
         userAgent: context?.userAgent,
-        metadata: { reason: 'NOT_A_TENANT_MEMBER' },
+        metadata: { reason: 'NOT_A_MEMBER', organizationName: organization.name },
       });
       throw new ForbiddenError(
-        'Access denied: you do not belong to this organization tenant.',
+        `You do not belong to organization "${organization.name}".`,
         'TENANT_ACCESS_DENIED'
       );
     }
@@ -114,23 +116,168 @@ export class AuthorizationService {
     if (!this.hasAllPermissions(permissions, requiredPermissions)) {
       await AuditService.logEvent({
         actorUserId: user.id,
-        action: 'RBAC_ACCESS_DENIED',
+        action: 'TENANT_RBAC_DENIED',
         resourceType: 'ORGANIZATION',
         resourceId: organizationId,
         status: 'FAILURE',
         ipAddress: context?.ipAddress,
         userAgent: context?.userAgent,
         metadata: {
-          tenantRole: membership.role,
+          role: membership.role,
           requiredPermissions,
         },
       });
       throw new ForbiddenError(
-        'Insufficient organization permissions to perform this action.',
+        'Insufficient organization permissions for this operation.',
         'FORBIDDEN_INSUFFICIENT_PERMISSIONS'
       );
     }
 
     return { organization, membership, permissions };
+  }
+
+  /**
+   * Resolves effective allowed service keys for a user inside a B2B organization,
+   * combining Membership.allowedServices with explicit ServiceAccess grants/revocations.
+   */
+  public static async resolveUserServiceKeys(
+    userId: string,
+    organizationId: string,
+    membershipAllowedServices: string[]
+  ): Promise<string[]> {
+    const services = await ResilientStore.services.listByOrganization(organizationId);
+    if (services.length === 0) {
+      return membershipAllowedServices;
+    }
+
+    const accesses = await ResilientStore.serviceAccesses.listByServiceIds(services.map((s) => s.id));
+    const userAccessMap = new Map(
+      accesses.filter((a) => a.userId === userId).map((a) => [a.serviceId, a])
+    );
+
+    const effective = new Set<string>(membershipAllowedServices);
+    for (const svc of services) {
+      if (svc.accessPolicy === 'ALL_MEMBERS') {
+        effective.add(svc.serviceKey);
+        continue;
+      }
+      const explicit = userAccessMap.get(svc.id);
+      if (explicit) {
+        if (explicit.revokedAt !== null || !explicit.granted) {
+          effective.delete(svc.serviceKey);
+        } else {
+          effective.add(svc.serviceKey);
+        }
+      }
+    }
+
+    return Array.from(effective);
+  }
+
+  /**
+   * Authoritative server-side enforcement for OAuth client / B2B service access.
+   * Called during /oauth/authorize, /oauth/consent, /oauth/token, /oauth/token refresh,
+   * /oidc/userinfo, and /api/sdk/verify.
+   */
+  public static async assertServiceAccess(
+    user: User,
+    client: OAuthClient,
+    context?: { ipAddress?: string; userAgent?: string }
+  ): Promise<{
+    organization: Organization | null;
+    membership: Membership | null;
+    service: Service | null;
+    allowedServices: string[];
+  }> {
+    if (user.status === 'SUSPENDED') {
+      throw new ForbiddenError('Account has been suspended.', 'ACCOUNT_SUSPENDED');
+    }
+
+    if (client.applicationId) {
+      const parentApp = await ResilientStore.applications.findById(client.applicationId);
+      if (parentApp && !parentApp.isActive) {
+        throw new ForbiddenError(`Application "${parentApp.name}" is currently disabled.`, 'APPLICATION_DISABLED');
+      }
+    }
+
+    if (!client.organizationId) {
+      return {
+        organization: null,
+        membership: null,
+        service: null,
+        allowedServices: [],
+      };
+    }
+
+    const { organization, membership } = await this.assertTenantAccess(
+      user,
+      client.organizationId,
+      ['client:read'],
+      context
+    );
+
+    const service = await ResilientStore.services.findByClientId(client.clientId);
+
+    if (service && !service.isActive) {
+      await AuditService.logEvent({
+        actorUserId: user.id,
+        action: 'SERVICE_ACCESS_DENIED',
+        resourceType: 'SERVICE',
+        resourceId: service.id,
+        status: 'FAILURE',
+        ipAddress: context?.ipAddress,
+        userAgent: context?.userAgent,
+        metadata: { reason: 'SERVICE_INACTIVE', appname: service.appname },
+      });
+      throw new ForbiddenError(
+        `Service "${service.name}" is currently suspended by ${organization.name}.`,
+        'SERVICE_DISABLED'
+      );
+    }
+
+    const allowedServices = await this.resolveUserServiceKeys(
+      user.id,
+      organization.id,
+      membership.allowedServices ?? []
+    );
+
+    // Enforce explicit service access when a Service record exists
+    if (service && service.accessPolicy !== 'ALL_MEMBERS') {
+      const access = await ResilientStore.serviceAccesses.findByServiceAndUser(service.id, user.id);
+      const isPermitted = access
+        ? access.granted && access.revokedAt === null
+        : allowedServices.includes(service.serviceKey);
+
+      if (!isPermitted) {
+        await AuditService.logEvent({
+          actorUserId: user.id,
+          action: 'SERVICE_ACCESS_DENIED',
+          resourceType: 'SERVICE',
+          resourceId: service.id,
+          status: 'FAILURE',
+          ipAddress: context?.ipAddress,
+          userAgent: context?.userAgent,
+          metadata: {
+            reason: 'SERVICE_PERMISSION_NOT_GRANTED',
+            serviceKey: service.serviceKey,
+            serviceName: service.name,
+            organizationName: organization.name,
+          },
+        });
+        const err = new ForbiddenError(
+          `You don't have permission to access ${service.name}. Contact your organization administrator to request access.`,
+          'SERVICE_ACCESS_DENIED'
+        ) as ForbiddenError & { details?: Record<string, unknown> };
+        err.details = {
+          serviceName: service.name,
+          serviceKey: service.serviceKey,
+          organizationName: organization.name,
+          organizationSlug: organization.slug,
+        };
+        throw err;
+      }
+    }
+
+    return { organization, membership, service, allowedServices };
   }
 }

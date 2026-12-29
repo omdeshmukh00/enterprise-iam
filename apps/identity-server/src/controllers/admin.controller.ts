@@ -1,10 +1,9 @@
 import { Request, Response, NextFunction } from 'express';
-import { prisma } from '../config/database.js';
 import { ResilientStore } from '../db/resilientStore.js';
 import { UserService } from '../services/user.service.js';
 import { AuditService } from '../services/audit.service.js';
 import { NotFoundError } from '../utils/errors.js';
-import { getClientIp, getUserAgent } from '../utils/helpers.js';
+import { getClientIp, getUserAgent, parseUserAgentMetadata } from '../utils/helpers.js';
 import { UserStatus, Role } from '@prisma/client';
 
 export class AdminController {
@@ -48,7 +47,7 @@ export class AdminController {
       const user = await UserService.updateUserStatus(
         req.params.id,
         status,
-        req.user!.id,
+        req.superAdmin!.id,
         ip,
         ua
       );
@@ -74,7 +73,7 @@ export class AdminController {
       const user = await UserService.updateUserRole(
         req.params.id,
         role,
-        req.user!.id,
+        req.superAdmin!.id,
         ip,
         ua
       );
@@ -98,7 +97,7 @@ export class AdminController {
 
       const result = await UserService.revokeUserSessionsAdmin(
         req.params.id,
-        req.user!.id,
+        req.superAdmin!.id,
         ip,
         ua
       );
@@ -134,11 +133,23 @@ export class AdminController {
 
   public static async getStats(_req: Request, res: Response, next: NextFunction) {
     try {
-      const stats = await UserService.getAdminStats();
+      const [userStats, orgs, apps, clients, activeSessions] = await Promise.all([
+        UserService.getAdminStats(),
+        ResilientStore.organizations.listAll(),
+        ResilientStore.applications.listAll(),
+        ResilientStore.oauthClients.listAll(),
+        ResilientStore.sessions.listAllActive(100),
+      ]);
 
       res.status(200).json({
         success: true,
-        data: stats,
+        data: {
+          ...userStats,
+          totalOrganizations: orgs.length,
+          totalApplications: apps.length,
+          totalClients: clients.length,
+          activeSessionsCount: activeSessions.length,
+        },
       });
     } catch (err) {
       next(err);
@@ -147,40 +158,30 @@ export class AdminController {
 
   public static async listOrganizations(_req: Request, res: Response, next: NextFunction) {
     try {
-      let organizations;
-      try {
-        const rows = await prisma.organization.findMany({
-          orderBy: { createdAt: 'desc' },
-          include: {
-            _count: {
-              select: {
-                memberships: true,
-                oauthClients: true,
-              },
-            },
-          },
-        });
-        organizations = rows.map((org) => ({
-          id: org.id,
-          name: org.name,
-          slug: org.slug,
-          logoUrl: org.logoUrl,
-          primaryColor: org.primaryColor,
-          loginTitle: org.loginTitle,
-          requireMfa: org.requireMfa,
-          isActive: org.isActive,
-          createdAt: org.createdAt,
-          memberCount: org._count.memberships,
-          clientCount: org._count.oauthClients,
-        }));
-      } catch {
-        const fallback = await ResilientStore.organizations.listAll();
-        organizations = fallback.map((org) => ({
-          ...org,
-          memberCount: 0,
-          clientCount: 0,
-        }));
-      }
+      const [orgs, clients] = await Promise.all([
+        ResilientStore.organizations.listAll(),
+        ResilientStore.oauthClients.listAll(),
+      ]);
+
+      const organizations = await Promise.all(
+        orgs.map(async (org) => {
+          const members = await ResilientStore.memberships.listByOrganization(org.id);
+          return {
+            id: org.id,
+            applicationId: org.applicationId,
+            name: org.name,
+            slug: org.slug,
+            logoUrl: org.logoUrl,
+            primaryColor: org.primaryColor,
+            loginTitle: org.loginTitle,
+            requireMfa: org.requireMfa,
+            isActive: org.isActive,
+            createdAt: org.createdAt,
+            memberCount: members.length,
+            clientCount: clients.filter((c) => c.organizationId === org.id).length,
+          };
+        })
+      );
 
       res.status(200).json({
         success: true,
@@ -201,11 +202,12 @@ export class AdminController {
       const updated = await ResilientStore.organizations.upsert({
         ...current,
         isActive: nextActive,
+        version: (current.version ?? 1) + 1,
         updatedAt: new Date(),
       });
 
       await AuditService.logEvent({
-        actorUserId: req.user!.id,
+        actorSuperAdminId: req.superAdmin!.id,
         action: nextActive ? 'ADMIN_ORGANIZATION_ENABLED' : 'ADMIN_ORGANIZATION_DISABLED',
         resourceType: 'ORGANIZATION',
         resourceId: current.id,
@@ -218,6 +220,65 @@ export class AdminController {
         success: true,
         data: { organization: updated },
       });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  public static async listApplications(_req: Request, res: Response, next: NextFunction) {
+    try {
+      const [apps, clients] = await Promise.all([
+        ResilientStore.applications.listAll(),
+        ResilientStore.oauthClients.listAll(),
+      ]);
+
+      const applications = apps.map((app) => ({
+        id: app.id,
+        name: app.name,
+        slug: app.slug,
+        applicationType: app.applicationType,
+        ownerUserId: app.ownerUserId,
+        isActive: app.isActive,
+        clientCount: clients.filter((c) => c.applicationId === app.id).length,
+        createdAt: app.createdAt,
+        updatedAt: app.updatedAt,
+      }));
+
+      res.status(200).json({ success: true, data: { applications } });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  public static async listSessions(_req: Request, res: Response, next: NextFunction) {
+    try {
+      const sessions = await ResilientStore.sessions.listAllActive(50);
+      const mapped = sessions.map((s) => {
+        const parsed = parseUserAgentMetadata(s.userAgent);
+        return {
+          id: s.id,
+          userId: s.userId,
+          userEmail: s.user?.email || null,
+          deviceName: parsed.deviceName,
+          browser: parsed.browser,
+          os: parsed.os,
+          ipAddress: s.ipAddress,
+          lastActiveAt: s.lastActiveAt,
+          expiresAt: s.expiresAt,
+          createdAt: s.createdAt,
+        };
+      });
+
+      res.status(200).json({ success: true, data: { sessions: mapped } });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  public static async triggerDatabaseSync(_req: Request, res: Response, next: NextFunction) {
+    try {
+      const result = await ResilientStore.sync.replayPending();
+      res.status(200).json({ success: true, data: result });
     } catch (err) {
       next(err);
     }

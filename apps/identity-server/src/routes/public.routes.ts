@@ -4,55 +4,98 @@ import { ResilientStore } from '../db/resilientStore.js';
 const router: Router = Router();
 
 /**
- * GET /api/public/branding?org=<slug>&client_id=<id>
- * Returns white-label branding configuration for login & consent screens.
+ * GET /api/public/branding?org=<slug>&client_id=<id>&appname=<appname>&app_id=<id>
+ * Returns safe, sanitized white-label branding + AuthenticationConfiguration for login/consent UI.
  */
 router.get('/branding', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const orgSlug = typeof req.query.org === 'string' ? req.query.org.trim().toLowerCase() : '';
-    const clientId = typeof req.query.client_id === 'string' ? req.query.client_id.trim() : '';
+    const clientIdentifier =
+      (typeof req.query.client_id === 'string' && req.query.client_id.trim()) ||
+      (typeof req.query.appname === 'string' && req.query.appname.trim()) ||
+      '';
+    const appIdParam = typeof req.query.app_id === 'string' ? req.query.app_id.trim() : '';
 
-    const client = clientId ? await ResilientStore.oauthClients.findByClientId(clientId) : null;
+    const client = clientIdentifier
+      ? await ResilientStore.oauthClients.findByClientIdOrAppname(clientIdentifier)
+      : null;
 
     let organization = orgSlug ? await ResilientStore.organizations.findBySlug(orgSlug) : null;
     if (!organization && client?.organizationId) {
       organization = await ResilientStore.organizations.findById(client.organizationId);
     }
 
-    if (organization && organization.isActive) {
-      return res.status(200).json({
-        success: true,
-        data: {
-          branding: {
-            organizationId: organization.id,
-            slug: organization.slug,
-            name: organization.name,
-            logoUrl: organization.logoUrl ?? null,
-            primaryColor: organization.primaryColor || '#0F172A',
-            loginTitle: organization.loginTitle || `Sign in to ${organization.name}`,
-            requireMfa: organization.requireMfa,
-            clientId: client?.clientId ?? null,
-            clientName: client?.name ?? null,
-            isDefaultBranding: false,
+    const applicationId = appIdParam || client?.applicationId || organization?.applicationId || null;
+    const [application, appAuthCfg, appBranding, orgBranding] = await Promise.all([
+      applicationId ? ResilientStore.applications.findById(applicationId) : Promise.resolve(null),
+      applicationId ? ResilientStore.authConfigs.findByApplicationId(applicationId) : Promise.resolve(null),
+      applicationId ? ResilientStore.brandings.findByApplicationId(applicationId) : Promise.resolve(null),
+      organization ? ResilientStore.brandings.findByOrganizationId(organization.id) : Promise.resolve(null),
+    ]);
+
+    const brandingDoc = orgBranding || appBranding;
+
+    const authConfig = appAuthCfg
+      ? {
+          identifiers: {
+            email: appAuthCfg.identifiersEmail,
+            username: appAuthCfg.identifiersUsername,
           },
-        },
-      });
-    }
+          methods: {
+            password: appAuthCfg.methodPassword,
+            emailOtp: appAuthCfg.methodEmailOtp,
+            authenticator: appAuthCfg.methodAuthenticator,
+            google: appAuthCfg.methodGoogle,
+          },
+          mfa: {
+            enabled: appAuthCfg.mfaEnabled,
+            required: appAuthCfg.mfaRequired || Boolean(organization?.requireMfa),
+          },
+        }
+      : {
+          identifiers: { email: true, username: true },
+          methods: { password: true, emailOtp: true, authenticator: true, google: false },
+          mfa: { enabled: true, required: Boolean(organization?.requireMfa) },
+        };
+
+    const resolvedName =
+      brandingDoc?.appName ||
+      client?.name ||
+      organization?.name ||
+      application?.name ||
+      'IdentityHub';
+
+    const activeOrg = organization && organization.isActive ? organization : null;
 
     return res.status(200).json({
       success: true,
       data: {
         branding: {
-          organizationId: null,
-          slug: null,
-          name: 'IdentityHub',
-          logoUrl: null,
-          primaryColor: '#0F172A',
-          loginTitle: client ? `Sign in to ${client.name}` : 'Sign in to IdentityHub',
-          requireMfa: false,
+          organizationId: activeOrg ? activeOrg.id : null,
+          applicationId: application?.id ?? null,
+          slug: activeOrg ? activeOrg.slug : null,
+          name: activeOrg ? activeOrg.name : resolvedName,
+          logoUrl: brandingDoc?.logoUrl ?? (activeOrg ? activeOrg.logoUrl : application?.logoUrl) ?? null,
+          faviconUrl: brandingDoc?.faviconUrl ?? null,
+          primaryColor:
+            brandingDoc?.primaryColor || (activeOrg ? activeOrg.primaryColor : '#6C47FF'),
+          buttonColor:
+            brandingDoc?.buttonColor || brandingDoc?.primaryColor || (activeOrg ? activeOrg.primaryColor : '#6C47FF'),
+          backgroundColor: brandingDoc?.backgroundColor || '#F6F6F6',
+          borderRadius: brandingDoc?.borderRadius || '12px',
+          loginTitle:
+            brandingDoc?.cardTitle ||
+            (activeOrg && activeOrg.loginTitle) ||
+            `Sign in to ${resolvedName}`,
+          loginSubtitle: brandingDoc?.cardSubtitle || 'Welcome back! Please sign in to continue.',
+          requireMfa: Boolean(activeOrg ? activeOrg.requireMfa : appAuthCfg?.mfaRequired),
+          allowSignup: brandingDoc?.allowSignup ?? true,
+          allowForgotPassword: brandingDoc?.allowForgotPassword ?? true,
+          authConfig,
           clientId: client?.clientId ?? null,
+          appname: client?.appname ?? null,
           clientName: client?.name ?? null,
-          isDefaultBranding: true,
+          isDefaultBranding: !(activeOrg || brandingDoc || application),
         },
       },
     });

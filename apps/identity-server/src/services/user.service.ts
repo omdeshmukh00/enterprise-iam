@@ -1,34 +1,40 @@
-import { prisma } from '../config/database.js';
 import { ResilientStore } from '../db/resilientStore.js';
 import { PasswordService } from './password.service.js';
 import { SessionService } from './session.service.js';
 import { AuditService } from './audit.service.js';
 import { EmailService } from './email.service.js';
-import { BadRequestError, NotFoundError } from '../utils/errors.js';
+import { BadRequestError, ConflictError, NotFoundError } from '../utils/errors.js';
 import { toSafeUser, SafeUser } from '../utils/helpers.js';
 import { UserStatus, Role } from '@prisma/client';
 
 export class UserService {
-  /**
-   * Update profile fields (firstName, lastName).
-   */
   public static async updateProfile(
     userId: string,
-    data: { firstName?: string; lastName?: string },
+    data: { firstName?: string; lastName?: string; username?: string | null },
     ipAddress?: string,
     userAgent?: string
   ): Promise<SafeUser> {
-    const user = await prisma.user.findUnique({ where: { id: userId } });
+    const user = await ResilientStore.users.findById(userId);
     if (!user) {
       throw new NotFoundError('User not found');
     }
 
-    const updated = await prisma.user.update({
-      where: { id: userId },
-      data: {
-        firstName: data.firstName ?? user.firstName,
-        lastName: data.lastName ?? user.lastName,
-      },
+    if (data.username !== undefined && data.username !== null) {
+      const normalized = data.username.trim().toLowerCase();
+      if (normalized) {
+        const existing = await ResilientStore.users.findByUsername(normalized);
+        if (existing && existing.id !== userId) {
+          throw new ConflictError('Username is already taken.', 'USERNAME_EXISTS');
+        }
+      }
+    }
+
+    const updated = await ResilientStore.users.update(userId, {
+      ...(data.firstName !== undefined ? { firstName: data.firstName.trim() } : {}),
+      ...(data.lastName !== undefined ? { lastName: data.lastName.trim() } : {}),
+      ...(data.username !== undefined
+        ? { username: data.username ? data.username.trim().toLowerCase() : null }
+        : {}),
     });
 
     await AuditService.logEvent({
@@ -45,9 +51,6 @@ export class UserService {
     return toSafeUser(updated);
   }
 
-  /**
-   * Authenticated password change.
-   */
   public static async changePassword(
     userId: string,
     currentPassword: string,
@@ -56,36 +59,22 @@ export class UserService {
     ipAddress?: string,
     userAgent?: string
   ): Promise<{ success: boolean; message: string }> {
-    const user = await prisma.user.findUnique({ where: { id: userId } });
+    const user = await ResilientStore.users.findById(userId);
     if (!user) {
       throw new NotFoundError('User not found');
     }
 
-    const isMatch = await PasswordService.verifyPassword(user.passwordHash, currentPassword);
-    if (!isMatch) {
-      await AuditService.logEvent({
-        actorUserId: userId,
-        action: 'PASSWORD_CHANGE_FAILED',
-        resourceType: 'USER',
-        resourceId: userId,
-        status: 'FAILURE',
-        ipAddress,
-        userAgent,
-      });
-      throw new BadRequestError('Current password is incorrect', 'INVALID_CREDENTIALS');
+    const isValid = await PasswordService.verifyPassword(user.passwordHash, currentPassword);
+    if (!isValid) {
+      throw new BadRequestError('Current password is incorrect', 'INVALID_CURRENT_PASSWORD');
     }
 
-    const newHash = await PasswordService.hashPassword(newPassword);
+    const newPasswordHash = await PasswordService.hashPassword(newPassword);
 
-    await prisma.user.update({
-      where: { id: userId },
-      data: { passwordHash: newHash },
-    });
+    await ResilientStore.users.update(userId, { passwordHash: newPasswordHash });
 
-    // Invalidate all other sessions (keep current session active for continuous UX)
     await SessionService.revokeAllUserSessions(userId, currentSessionId);
 
-    // Audit event
     await AuditService.logEvent({
       actorUserId: userId,
       action: 'PASSWORD_CHANGED',
@@ -96,7 +85,6 @@ export class UserService {
       userAgent,
     });
 
-    // Send security notification email
     await EmailService.sendPasswordChangedEmail(
       user.email,
       `${user.firstName} ${user.lastName}`,
@@ -107,12 +95,12 @@ export class UserService {
       }
     );
 
-    return { success: true, message: 'Password changed successfully.' };
+    return {
+      success: true,
+      message: 'Password updated successfully. All other sessions have been logged out.',
+    };
   }
 
-  /**
-   * Admin: List all users with filtering and pagination.
-   */
   public static async listUsers(options?: {
     limit?: number;
     offset?: number;
@@ -122,28 +110,12 @@ export class UserService {
     const limit = options?.limit ?? 50;
     const offset = options?.offset ?? 0;
 
-    const where: any = {};
-    if (options?.status) {
-      where.status = options.status;
-    }
-    if (options?.search) {
-      const q = options.search.toLowerCase();
-      where.OR = [
-        { email: { contains: q, mode: 'insensitive' } },
-        { firstName: { contains: q, mode: 'insensitive' } },
-        { lastName: { contains: q, mode: 'insensitive' } },
-      ];
-    }
-
-    const [users, total] = await Promise.all([
-      prisma.user.findMany({
-        where,
-        orderBy: { createdAt: 'desc' },
-        take: limit,
-        skip: offset,
-      }),
-      prisma.user.count({ where }),
-    ]);
+    const { users, total } = await ResilientStore.users.listAll({
+      limit,
+      offset,
+      search: options?.search,
+      status: options?.status,
+    });
 
     return {
       users: users.map(toSafeUser),
@@ -153,21 +125,15 @@ export class UserService {
     };
   }
 
-  /**
-   * Admin: Get detailed user profile with active sessions and security activity.
-   */
   public static async getUserDetails(userId: string) {
-    const user = await prisma.user.findUnique({
-      where: { id: userId },
-    });
-
+    const user = await ResilientStore.users.findById(userId);
     if (!user) {
       throw new NotFoundError('User not found');
     }
 
     const [sessions, activity] = await Promise.all([
       SessionService.getUserSessions(userId),
-      AuditService.getUserActivity(userId, 15),
+      AuditService.getUserActivity(userId, 30),
     ]);
 
     return {
@@ -177,9 +143,6 @@ export class UserService {
     };
   }
 
-  /**
-   * Admin: Update user status (ACTIVE | SUSPENDED).
-   */
   public static async updateUserStatus(
     userId: string,
     status: UserStatus,
@@ -194,7 +157,6 @@ export class UserService {
 
     const updated = await ResilientStore.users.update(userId, { status });
 
-    // If suspended, revoke all active sessions immediately!
     if (status === 'SUSPENDED') {
       await SessionService.revokeAllUserSessions(userId);
     }
@@ -202,7 +164,7 @@ export class UserService {
     const action = status === 'SUSPENDED' ? 'ADMIN_USER_SUSPENDED' : 'ADMIN_USER_ACTIVATED';
 
     await AuditService.logEvent({
-      actorUserId: adminUserId,
+      actorSuperAdminId: adminUserId,
       action,
       resourceType: 'USER',
       resourceId: userId,
@@ -215,9 +177,6 @@ export class UserService {
     return toSafeUser(updated);
   }
 
-  /**
-   * Admin: Update user system RBAC role (USER | ADMIN).
-   */
   public static async updateUserRole(
     userId: string,
     role: Role,
@@ -240,7 +199,7 @@ export class UserService {
     const updated = await ResilientStore.users.update(userId, { role });
 
     await AuditService.logEvent({
-      actorUserId: adminUserId,
+      actorSuperAdminId: adminUserId,
       action: 'ADMIN_USER_ROLE_UPDATED',
       resourceType: 'USER',
       resourceId: userId,
@@ -253,16 +212,13 @@ export class UserService {
     return toSafeUser(updated);
   }
 
-  /**
-   * Admin: Revoke all sessions for a user.
-   */
   public static async revokeUserSessionsAdmin(
     userId: string,
     adminUserId: string,
     ipAddress?: string,
     userAgent?: string
   ): Promise<{ revokedCount: number }> {
-    const user = await prisma.user.findUnique({ where: { id: userId } });
+    const user = await ResilientStore.users.findById(userId);
     if (!user) {
       throw new NotFoundError('User not found');
     }
@@ -270,48 +226,28 @@ export class UserService {
     const revokedCount = await SessionService.revokeAllUserSessions(userId);
 
     await AuditService.logEvent({
-      actorUserId: adminUserId,
+      actorSuperAdminId: adminUserId,
       action: 'ADMIN_SESSIONS_REVOKED',
       resourceType: 'USER',
       resourceId: userId,
       status: 'SUCCESS',
       ipAddress,
       userAgent,
-      metadata: { revokedCount },
+      metadata: { targetEmail: user.email, revokedCount },
     });
 
     return { revokedCount };
   }
 
-  /**
-   * Admin Dashboard statistics.
-   */
   public static async getAdminStats() {
-    const [totalUsers, activeUsers, suspendedUsers, recentAuditLogs] = await Promise.all([
-      prisma.user.count(),
-      prisma.user.count({ where: { status: 'ACTIVE' } }),
-      prisma.user.count({ where: { status: 'SUSPENDED' } }),
-      prisma.auditLog.findMany({
-        orderBy: { timestamp: 'desc' },
-        take: 10,
-        include: {
-          actor: {
-            select: {
-              id: true,
-              email: true,
-              firstName: true,
-              lastName: true,
-            },
-          },
-        },
-      }),
+    const [counts, logsResult] = await Promise.all([
+      ResilientStore.users.getCounts(),
+      ResilientStore.auditLogs.findAdminLogs({ limit: 15 }),
     ]);
 
     return {
-      totalUsers,
-      activeUsers,
-      suspendedUsers,
-      recentAuditLogs,
+      ...counts,
+      recentAuditLogs: logsResult.logs,
     };
   }
 }

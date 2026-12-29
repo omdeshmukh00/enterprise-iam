@@ -17,6 +17,8 @@ import {
   confirmTotpSignupSchema,
   confirmTotpSetupSchema,
   disableTotpSchema,
+  regenerateRecoveryCodesSchema,
+  googleMockAuthSchema,
 } from '../validators/auth.schema.js';
 
 const router: Router = Router();
@@ -31,13 +33,24 @@ router.get('/me', authenticate, AuthController.getMe);
 router.post('/otp/send', loginRateLimiter, validate(sendOtpSchema), AuthController.sendOtp);
 router.post('/otp/verify', loginRateLimiter, validate(verifyOtpSchema), AuthController.verifyOtp);
 
-// Time-Based One-Time Password (TOTP) Login & Enrollment
+// Time-Based One-Time Password (TOTP) Login, Enrollment & Recovery Codes
 router.post('/totp/verify', loginRateLimiter, validate(verifyTotpSchema), AuthController.verifyTotp);
 router.post('/totp/challenge', loginRateLimiter, validate(totpChallengeSchema), AuthController.verifyTotpChallenge);
 router.post('/totp/confirm-signup', loginRateLimiter, validate(confirmTotpSignupSchema), AuthController.confirmSignupTotp);
 router.post('/totp/setup', authenticate, AuthController.beginTotpSetup);
 router.post('/totp/confirm', authenticate, validate(confirmTotpSetupSchema), AuthController.confirmTotpSetup);
 router.post('/totp/disable', authenticate, validate(disableTotpSchema), AuthController.disableTotp);
+router.post(
+  '/totp/recovery-codes',
+  authenticate,
+  validate(regenerateRecoveryCodesSchema),
+  AuthController.regenerateRecoveryCodes
+);
+
+// Google Upstream OAuth Provider
+router.get('/google', AuthController.startGoogleOAuth);
+router.get('/google/callback', AuthController.googleOAuthCallback);
+router.post('/google/mock', validate(googleMockAuthSchema), AuthController.googleMockAuth);
 
 router.post('/verify-email', validate(verifyEmailSchema), AuthController.verifyEmail);
 router.post('/resend-verification', validate(resendVerificationSchema), AuthController.resendVerification);

@@ -4,6 +4,13 @@ import { passwordSchema } from './auth.schema.js';
 export const updateProfileSchema = z.object({
   firstName: z.string().trim().min(1, 'First name cannot be empty').max(50, 'First name is too long').optional(),
   lastName: z.string().trim().min(1, 'Last name cannot be empty').max(50, 'Last name is too long').optional(),
+  username: z
+    .string()
+    .trim()
+    .toLowerCase()
+    .regex(/^[a-z0-9_.-]{3,32}$/, 'Username must be 3-32 characters (letters, numbers, _, ., -)')
+    .nullable()
+    .optional(),
 });
 
 export const changePasswordSchema = z

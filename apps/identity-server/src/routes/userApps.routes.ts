@@ -249,6 +249,7 @@ router.post(
         const orgId = crypto.randomUUID();
         const org = await ResilientStore.organizations.upsert({
           id: orgId,
+          applicationId: null,
           name: body.name,
           slug,
           logoUrl: body.logoUrl ?? null,
@@ -256,6 +257,7 @@ router.post(
           loginTitle: body.loginTitle ?? `Sign in to ${body.name}`,
           requireMfa: body.requireMfa,
           isActive: true,
+          version: 1,
           createdAt: now,
           updatedAt: now,
         });
@@ -272,6 +274,7 @@ router.post(
           permissions: [],
           department: 'Executive',
           allowedServices: serviceKeys.length > 0 ? serviceKeys : ['main'],
+          version: 1,
           createdAt: now,
           updatedAt: now,
         });
@@ -288,15 +291,20 @@ router.post(
           const savedClient = await ResilientStore.oauthClients.upsert({
             id: clientId,
             clientId,
+            appname: null,
             name: svc.name,
             clientSecretHash: hashToken(rawSecret),
             clientType: svc.clientType,
             redirectUris: [svc.redirectUri],
+            logoutUris: [],
             allowedScopes: ['openid', 'profile', 'email'],
             isActive: true,
             isFirstParty: true,
             organizationId: org.id,
+            applicationId: null,
+            environmentId: null,
             ownerUserId: userId,
+            version: 1,
             createdAt: now,
             updatedAt: now,
           });
@@ -350,15 +358,20 @@ router.post(
         const savedClient = await ResilientStore.oauthClients.upsert({
           id: clientId,
           clientId,
+          appname: null,
           name: body.name,
           clientSecretHash: hashToken(rawSecret),
           clientType: body.clientType,
           redirectUris: [body.redirectUri],
+          logoutUris: [],
           allowedScopes: ['openid', 'profile', 'email'],
           isActive: true,
           isFirstParty: true,
           organizationId: org.id,
+          applicationId: null,
+          environmentId: null,
           ownerUserId: userId,
+          version: 1,
           createdAt: now,
           updatedAt: now,
         });
@@ -395,15 +408,20 @@ router.post(
       const savedClient = await ResilientStore.oauthClients.upsert({
         id: clientId,
         clientId,
+        appname: null,
         name: body.name,
         clientSecretHash: hashToken(rawSecret),
         clientType: body.clientType,
         redirectUris,
+        logoutUris: [],
         allowedScopes: body.allowedScopes,
         isActive: true,
         isFirstParty: false,
         organizationId: null,
+        applicationId: null,
+        environmentId: null,
         ownerUserId: userId,
+        version: 1,
         createdAt: now,
         updatedAt: now,
       });
@@ -487,7 +505,7 @@ router.post(
         await AuthorizationService.assertTenantAccess(req.user!, client.organizationId, [
           'org:update',
         ]);
-      } else if (client.ownerUserId !== req.user!.id && req.user!.role !== 'ADMIN') {
+      } else if (client.ownerUserId !== req.user!.id) {
         throw new ForbiddenError('You do not own this application.', 'FORBIDDEN');
       }
 
@@ -606,8 +624,17 @@ router.patch(
         role: nextRole,
         department: req.body.department !== undefined ? req.body.department : existing.department,
         allowedServices: normalizedServices,
+        version: (existing.version ?? 1) + 1,
         updatedAt: new Date(),
       });
+
+      await OrganizationService.syncMemberServiceAccess(
+        orgId,
+        userId,
+        updated.id,
+        normalizedServices,
+        req.user!.id
+      );
 
       await AuditService.logEvent({
         actorUserId: req.user!.id,

@@ -13,9 +13,41 @@ export function getUserAgent(req: Request): string {
   return req.headers['user-agent'] || 'unknown';
 }
 
+export function parseUserAgentMetadata(uaString: string | null | undefined): {
+  deviceName: string;
+  browser: string;
+  os: string;
+} {
+  const ua = (uaString || '').trim();
+  if (!ua || ua === 'unknown') {
+    return { deviceName: 'API / Headless Client', browser: 'Unknown', os: 'Unknown' };
+  }
+
+  let browser = 'Browser';
+  if (ua.includes('Edg/')) browser = 'Microsoft Edge';
+  else if (ua.includes('Chrome/') && !ua.includes('Edg/')) browser = 'Google Chrome';
+  else if (ua.includes('Firefox/')) browser = 'Mozilla Firefox';
+  else if (ua.includes('Safari/') && !ua.includes('Chrome/')) browser = 'Apple Safari';
+  else if (ua.includes('curl/') || ua.includes('node')) browser = 'HTTP Client';
+
+  let os = 'Unknown OS';
+  if (ua.includes('Windows')) os = 'Windows';
+  else if (ua.includes('Mac OS X') || ua.includes('Macintosh')) os = 'macOS';
+  else if (ua.includes('Android')) os = 'Android';
+  else if (ua.includes('iPhone') || ua.includes('iPad')) os = 'iOS';
+  else if (ua.includes('Linux')) os = 'Linux';
+
+  const isMobile = /Mobile|Android|iPhone|iPad/i.test(ua);
+  const deviceName = `${browser} on ${os}${isMobile ? ' (Mobile)' : ''}`;
+
+  return { deviceName, browser, os };
+}
+
 export interface SafeUser {
   id: string;
   email: string;
+  username: string | null;
+  hasGoogleAccount: boolean;
   firstName: string;
   lastName: string;
   role: string;
@@ -33,6 +65,8 @@ export function toSafeUser(user: User): SafeUser {
   return {
     id: user.id,
     email: user.email,
+    username: user.username ?? null,
+    hasGoogleAccount: Boolean(user.googleId),
     firstName: user.firstName,
     lastName: user.lastName,
     role: user.role,

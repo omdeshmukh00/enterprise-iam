@@ -21,8 +21,14 @@ export function csrfProtection(req: Request, _res: Response, next: NextFunction)
     return next();
   }
 
-  // Skip CSRF checks for server-to-server OAuth token endpoint
-  if (req.path === '/oauth/token' || req.path === '/.well-known/jwks.json') {
+  // Skip CSRF checks for server-to-server OAuth/SDK endpoints or Bearer token API calls
+  if (
+    req.path === '/oauth/token' ||
+    req.path === '/oauth/app-logout' ||
+    req.path === '/.well-known/jwks.json' ||
+    req.path.startsWith('/api/sdk') ||
+    req.headers.authorization?.startsWith('Bearer ')
+  ) {
     return next();
   }
 
@@ -66,7 +72,13 @@ export function csrfProtection(req: Request, _res: Response, next: NextFunction)
 
   // If request contains session cookies but no origin/referer/custom header, reject
   const cookieName = env.SSO_SESSION_COOKIE_NAME || env.SESSION_COOKIE_NAME || 'identityhub_sso_session';
-  if (req.cookies?.[cookieName] || req.cookies?.[env.SESSION_COOKIE_NAME]) {
+  const superAdminCookieName =
+    env.SUPERADMIN_SESSION_COOKIE_NAME || 'identityhub_superadmin_session';
+  if (
+    req.cookies?.[cookieName] ||
+    req.cookies?.[env.SESSION_COOKIE_NAME] ||
+    req.cookies?.[superAdminCookieName]
+  ) {
     return next(new ForbiddenError('Cross-Site Request Forgery (CSRF) blocked: Missing required origin verification.', 'CSRF_MISSING_ORIGIN'));
   }
 

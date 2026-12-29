@@ -77,6 +77,11 @@ async function ensureMongoIndexes(db: Db): Promise<void> {
       db.collection('sessions').createIndex({ id: 1 }, { unique: true }),
       db.collection('sessions').createIndex({ tokenHash: 1 }, { unique: true }),
       db.collection('sessions').createIndex({ userId: 1 }),
+      db.collection('superadmin_users').createIndex({ id: 1 }, { unique: true }),
+      db.collection('superadmin_users').createIndex({ email: 1 }, { unique: true }),
+      db.collection('superadmin_sessions').createIndex({ id: 1 }, { unique: true }),
+      db.collection('superadmin_sessions').createIndex({ tokenHash: 1 }, { unique: true }),
+      db.collection('superadmin_sessions').createIndex({ superAdminId: 1 }),
       db.collection('organizations').createIndex({ id: 1 }, { unique: true }),
       db.collection('organizations').createIndex({ slug: 1 }, { unique: true }),
       db.collection('memberships').createIndex({ id: 1 }, { unique: true }),
@@ -91,6 +96,25 @@ async function ensureMongoIndexes(db: Db): Promise<void> {
       db.collection('oauth_refresh_tokens').createIndex({ userId: 1, clientId: 1 }),
       db.collection('audit_logs').createIndex({ id: 1 }, { unique: true }),
       db.collection('audit_logs').createIndex({ actorUserId: 1, resourceId: 1, timestamp: -1 }),
+      db.collection('applications').createIndex({ id: 1 }, { unique: true }),
+      db.collection('applications').createIndex({ slug: 1 }, { unique: true }),
+      db.collection('application_environments').createIndex({ id: 1 }, { unique: true }),
+      db.collection('application_authentication_configs').createIndex({ applicationId: 1 }, { unique: true }),
+      db.collection('application_brandings').createIndex({ id: 1 }, { unique: true }),
+      db.collection('services').createIndex({ id: 1 }, { unique: true }),
+      db.collection('services').createIndex({ appname: 1 }, { unique: true }),
+      db.collection('service_accesses').createIndex({ serviceId: 1, userId: 1 }, { unique: true }),
+      db.collection('application_credentials').createIndex({ id: 1 }, { unique: true }),
+      db.collection('application_credentials').createIndex({ secretHash: 1 }, { unique: true }),
+      db.collection('application_sessions').createIndex({ id: 1 }, { unique: true }),
+      db.collection('application_sessions').createIndex({ userId: 1, clientId: 1 }),
+      db.collection('mfa_enrollments').createIndex({ userId: 1 }, { unique: true }),
+      db.collection('organization_invitations').createIndex({ id: 1 }, { unique: true }),
+      db.collection('organization_invitations').createIndex({ tokenHash: 1 }, { unique: true }),
+      db.collection('login_otps').createIndex({ id: 1 }, { unique: true }),
+      db.collection('password_reset_tokens').createIndex({ tokenHash: 1 }, { unique: true }),
+      db.collection('database_sync_queue').createIndex({ id: 1 }, { unique: true }),
+      db.collection('database_sync_queue').createIndex({ status: 1, createdAt: 1 }),
     ]);
   } catch (err) {
     indexesInitialized = false;
@@ -124,11 +148,13 @@ export async function getMongoDb(): Promise<Db | null> {
       const start = Date.now();
       try {
         const client = new MongoClient(uri, {
+          family: 4,
           maxPoolSize: 20,
           minPoolSize: 1,
-          serverSelectionTimeoutMS: 3000,
-          connectTimeoutMS: 3000,
-          socketTimeoutMS: 10000,
+          serverSelectionTimeoutMS: 12000,
+          connectTimeoutMS: 10000,
+          socketTimeoutMS: 15000,
+          heartbeatFrequencyMS: 10000,
           retryWrites: true,
         });
 

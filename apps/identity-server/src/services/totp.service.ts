@@ -1,10 +1,8 @@
+import crypto from 'crypto';
 import { User } from '@prisma/client';
 import { prisma } from '../config/database.js';
 import { env } from '../config/env.js';
-import {
-  ResilientStore,
-  isPostgresTransientError,
-} from '../db/resilientStore.js';
+import { ResilientStore, isPostgresTransientError } from '../db/resilientStore.js';
 import { getMongoCollection, isPostgresHealthy } from '../db/mongo.js';
 import {
   encryptSecret,
@@ -18,6 +16,7 @@ import {
   buildOtpAuthUri,
   generateTotpQrDataUrl,
 } from '../crypto/totp.js';
+import { hashToken } from '../utils/tokens.js';
 import { PasswordService } from './password.service.js';
 import { AuditService } from './audit.service.js';
 import { EmailService } from './email.service.js';
@@ -34,11 +33,21 @@ export interface TotpSetupPayload {
   setupToken?: string;
 }
 
+function generateRecoveryCodeList(count = 8): string[] {
+  const codes: string[] = [];
+  for (let i = 0; i < count; i++) {
+    const raw = crypto.randomBytes(4).toString('hex').toUpperCase();
+    codes.push(`${raw.slice(0, 4)}-${raw.slice(4, 8)}`);
+  }
+  return codes;
+}
+
+function normalizeRecoveryCode(code: string): string {
+  const clean = code.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+  return clean.length === 8 ? `${clean.slice(0, 4)}-${clean.slice(4, 8)}` : code.trim().toUpperCase();
+}
+
 export class TotpService {
-  /**
-   * Begins TOTP enrollment for a user by storing an encrypted pending secret.
-   * Does not enable TOTP until verified with a valid 6-digit code.
-   */
   public static async beginEnrollment(
     userId: string,
     options?: { includeSetupToken?: boolean; ipAddress?: string; userAgent?: string }
@@ -50,8 +59,23 @@ export class TotpService {
 
     const secret = generateTotpSecret();
     const totpPendingSecretEncrypted = encryptSecret(secret);
+    const now = new Date();
 
     await ResilientStore.users.update(user.id, { totpPendingSecretEncrypted });
+    const existingMfa = await ResilientStore.mfaEnrollments.findByUserId(user.id);
+    await ResilientStore.mfaEnrollments.upsert({
+      id: existingMfa?.id ?? crypto.randomUUID(),
+      userId: user.id,
+      totpEnabled: existingMfa?.totpEnabled ?? user.totpEnabled,
+      secretEncrypted: existingMfa?.secretEncrypted ?? user.totpSecretEncrypted,
+      pendingSecretEncrypted: totpPendingSecretEncrypted,
+      recoveryCodeHashes: existingMfa?.recoveryCodeHashes ?? [],
+      verifiedAt: existingMfa?.verifiedAt ?? user.totpVerifiedAt,
+      lastUsedStep: existingMfa?.lastUsedStep ?? user.totpLastUsedStep,
+      version: (existingMfa?.version ?? 0) + 1,
+      createdAt: existingMfa?.createdAt ?? now,
+      updatedAt: now,
+    });
 
     const issuer = env.MFA_ISSUER || 'IdentityHub';
     const digits = env.MFA_DIGITS;
@@ -89,15 +113,12 @@ export class TotpService {
     };
   }
 
-  /**
-   * Confirms and activates TOTP enrollment for a user using their pending secret.
-   */
   public static async confirmEnrollment(
     userId: string,
     code: string,
     ipAddress?: string,
     userAgent?: string
-  ): Promise<{ user: SafeUser; message: string }> {
+  ): Promise<{ user: SafeUser; recoveryCodes: string[]; message: string }> {
     const user = await ResilientStore.users.findById(userId);
     if (!user) {
       throw new NotFoundError('User not found.');
@@ -130,12 +151,31 @@ export class TotpService {
       );
     }
 
+    const now = new Date();
+    const recoveryCodes = generateRecoveryCodeList(8);
+    const recoveryCodeHashes = recoveryCodes.map((c) => hashToken(c));
+
     const updated = await ResilientStore.users.update(user.id, {
       totpEnabled: true,
       totpSecretEncrypted: user.totpPendingSecretEncrypted,
       totpPendingSecretEncrypted: null,
-      totpVerifiedAt: new Date(),
+      totpVerifiedAt: now,
       totpLastUsedStep: step,
+    });
+
+    const existingMfa = await ResilientStore.mfaEnrollments.findByUserId(user.id);
+    await ResilientStore.mfaEnrollments.upsert({
+      id: existingMfa?.id ?? crypto.randomUUID(),
+      userId: user.id,
+      totpEnabled: true,
+      secretEncrypted: updated.totpSecretEncrypted,
+      pendingSecretEncrypted: null,
+      recoveryCodeHashes,
+      verifiedAt: now,
+      lastUsedStep: step,
+      version: (existingMfa?.version ?? 0) + 1,
+      createdAt: existingMfa?.createdAt ?? now,
+      updatedAt: now,
     });
 
     await AuditService.logEvent({
@@ -146,35 +186,33 @@ export class TotpService {
       status: 'SUCCESS',
       ipAddress,
       userAgent,
-      metadata: { email: user.email },
+      metadata: { email: user.email, recoveryCodeCount: recoveryCodes.length },
     });
 
-    await EmailService.sendSecurityNotificationEmail(
+    void EmailService.sendSecurityNotificationEmail(
       user.email,
       `${user.firstName} ${user.lastName}`,
       {
         action: 'Authenticator App (TOTP) Enabled',
-        timestamp: new Date(),
+        timestamp: now,
         ipAddress,
         userAgent,
       }
-    );
+    ).catch(() => {});
 
     return {
       user: toSafeUser(updated),
+      recoveryCodes,
       message: 'Authenticator app (TOTP) enabled successfully.',
     };
   }
 
-  /**
-   * Confirms TOTP enrollment initiated during registration using a signed setup token.
-   */
   public static async confirmSignupEnrollment(
     setupToken: string,
     code: string,
     ipAddress?: string,
     userAgent?: string
-  ): Promise<{ user: SafeUser; message: string }> {
+  ): Promise<{ user: SafeUser; recoveryCodes: string[]; message: string }> {
     const payload = verifySignedActionToken(setupToken, 'totp-signup-setup');
     if (!payload) {
       throw new UnauthorizedError(
@@ -186,9 +224,57 @@ export class TotpService {
     return this.confirmEnrollment(payload.userId, code, ipAddress, userAgent);
   }
 
-  /**
-   * Disables TOTP for an authenticated user after verifying their current password.
-   */
+  public static async regenerateRecoveryCodes(
+    userId: string,
+    password: string,
+    ipAddress?: string,
+    userAgent?: string
+  ): Promise<{ recoveryCodes: string[]; message: string }> {
+    const user = await ResilientStore.users.findById(userId);
+    if (!user) throw new NotFoundError('User not found.');
+    if (!user.totpEnabled) {
+      throw new BadRequestError('Enable authenticator MFA before generating recovery codes.', 'TOTP_NOT_ENABLED');
+    }
+
+    const ok = await PasswordService.verifyPassword(user.passwordHash, password);
+    if (!ok) {
+      throw new UnauthorizedError('Current password is incorrect.', 'INVALID_CREDENTIALS');
+    }
+
+    const recoveryCodes = generateRecoveryCodeList(8);
+    const recoveryCodeHashes = recoveryCodes.map((c) => hashToken(c));
+    const existingMfa = await ResilientStore.mfaEnrollments.findByUserId(userId);
+    const now = new Date();
+    await ResilientStore.mfaEnrollments.upsert({
+      id: existingMfa?.id ?? crypto.randomUUID(),
+      userId,
+      totpEnabled: true,
+      secretEncrypted: existingMfa?.secretEncrypted ?? user.totpSecretEncrypted,
+      pendingSecretEncrypted: null,
+      recoveryCodeHashes,
+      verifiedAt: existingMfa?.verifiedAt ?? user.totpVerifiedAt ?? now,
+      lastUsedStep: existingMfa?.lastUsedStep ?? user.totpLastUsedStep,
+      version: (existingMfa?.version ?? 0) + 1,
+      createdAt: existingMfa?.createdAt ?? now,
+      updatedAt: now,
+    });
+
+    await AuditService.logEvent({
+      actorUserId: userId,
+      action: 'MFA_RECOVERY_CODES_REGENERATED',
+      resourceType: 'AUTH',
+      resourceId: userId,
+      status: 'SUCCESS',
+      ipAddress,
+      userAgent,
+    });
+
+    return {
+      recoveryCodes,
+      message: 'Generated 8 new single-use recovery codes.',
+    };
+  }
+
   public static async disableTotp(
     userId: string,
     password: string,
@@ -246,6 +332,21 @@ export class TotpService {
       totpLastUsedStep: null,
     });
 
+    const existingMfa = await ResilientStore.mfaEnrollments.findByUserId(user.id);
+    if (existingMfa) {
+      await ResilientStore.mfaEnrollments.upsert({
+        ...existingMfa,
+        totpEnabled: false,
+        secretEncrypted: null,
+        pendingSecretEncrypted: null,
+        recoveryCodeHashes: [],
+        verifiedAt: null,
+        lastUsedStep: null,
+        version: existingMfa.version + 1,
+        updatedAt: new Date(),
+      });
+    }
+
     await AuditService.logEvent({
       actorUserId: user.id,
       action: 'TOTP_DISABLED',
@@ -257,7 +358,7 @@ export class TotpService {
       metadata: { email: user.email },
     });
 
-    await EmailService.sendSecurityNotificationEmail(
+    void EmailService.sendSecurityNotificationEmail(
       user.email,
       `${user.firstName} ${user.lastName}`,
       {
@@ -266,7 +367,7 @@ export class TotpService {
         ipAddress,
         userAgent,
       }
-    );
+    ).catch(() => {});
 
     return {
       user: toSafeUser(updated),
@@ -274,9 +375,6 @@ export class TotpService {
     };
   }
 
-  /**
-   * Verifies a user's TOTP code with atomic replay protection on totpLastUsedStep.
-   */
   public static async verifyUserTotp(
     user: User,
     code: string,
@@ -290,8 +388,36 @@ export class TotpService {
       );
     }
 
+    // Check if caller supplied an 8-char recovery code (e.g. ABCD-EF12)
+    const trimmed = code.trim();
+    if (!/^\d{6}$/.test(trimmed)) {
+      const normalized = normalizeRecoveryCode(trimmed);
+      const hashed = hashToken(normalized);
+      const mfa = await ResilientStore.mfaEnrollments.findByUserId(user.id);
+      if (mfa && mfa.recoveryCodeHashes.includes(hashed)) {
+        const remaining = mfa.recoveryCodeHashes.filter((h) => h !== hashed);
+        await ResilientStore.mfaEnrollments.upsert({
+          ...mfa,
+          recoveryCodeHashes: remaining,
+          version: mfa.version + 1,
+          updatedAt: new Date(),
+        });
+        await AuditService.logEvent({
+          actorUserId: user.id,
+          action: 'MFA_RECOVERY_CODE_USED',
+          resourceType: 'AUTH',
+          resourceId: user.id,
+          status: 'SUCCESS',
+          ipAddress,
+          userAgent,
+          metadata: { remainingCodes: remaining.length },
+        });
+        return user;
+      }
+    }
+
     const secret = decryptSecret(user.totpSecretEncrypted);
-    const { valid, step } = verifyTotpCode(secret, code, {
+    const { valid, step } = verifyTotpCode(secret, trimmed, {
       lastUsedStep: user.totpLastUsedStep,
     });
 
@@ -309,7 +435,6 @@ export class TotpService {
       throw new UnauthorizedError('Invalid or already-used authenticator code.', 'INVALID_TOTP');
     }
 
-    // Atomic compare-and-set to block concurrent replay of the same 30-second window
     let replayBlocked = false;
     let updatedUser: User | null = null;
     let handledByPg = false;
