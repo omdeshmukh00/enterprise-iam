@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
 import app from '../../src/app.js';
 import { prisma } from '../../src/config/database.js';
+import { ResilientStore } from '../../src/db/resilientStore.js';
 import { PasswordService } from '../../src/services/password.service.js';
 import { ClientService } from '../../src/services/client.service.js';
 import { ConsentService } from '../../src/services/consent.service.js';
@@ -40,29 +41,32 @@ describe('Phase A — Session Isolation, Logout Independence & SSO Reuse Tests',
     // Ensure development clients are registered
     await ClientService.ensureDefaultDevelopmentClients();
 
-    // Create verified test user
+    // Create verified test user via ResilientStore
     const passwordHash = await PasswordService.hashPassword(testPassword);
-    const user = await prisma.user.create({
-      data: {
-        email: testEmail,
-        passwordHash,
-        firstName: 'Session',
-        lastName: 'Tester',
-        role: 'ADMIN',
-        status: 'ACTIVE',
-        emailVerified: true,
-      },
+    const user = await ResilientStore.users.create({
+      email: testEmail,
+      passwordHash,
+      firstName: 'Session',
+      lastName: 'Tester',
+      role: 'ADMIN',
+      status: 'ACTIVE',
+      emailVerified: true,
+      emailVerifiedAt: new Date(),
     });
     userId = user.id;
 
     // Grant initial consent for CRM client so silent SSO can complete seamlessly
     await ConsentService.grantConsent(userId, 'identityhub-crm', ['openid', 'profile', 'email']);
-  });
+  }, 30000);
 
   afterAll(async () => {
-    await prisma.user.deleteMany({
-      where: { email: { contains: 'session_iso_' } },
-    });
+    try {
+      await prisma.user.deleteMany({
+        where: { email: { contains: 'session_iso_' } },
+      });
+    } catch {
+      // Ignore transient cleanup error
+    }
     await prisma.$disconnect();
   });
 
@@ -90,12 +94,8 @@ describe('Phase A — Session Isolation, Logout Independence & SSO Reuse Tests',
     rawSsoToken = ssoSessionCookie.split('=')[1];
 
     // Verify session was persisted in central database
-    const dbSession = await prisma.session.findFirst({
-      where: { userId },
-      orderBy: { createdAt: 'desc' },
-    });
-    expect(dbSession).toBeDefined();
-    expect(dbSession?.revokedAt).toBeNull();
+    const dbSession = await ResilientStore.sessions.listActiveForUser(userId);
+    expect(dbSession.length).toBeGreaterThan(0);
 
     // Simulate Admin Console creating its own local application session
     adminSessionCookie = createAdminSession(res.body.data.user);
@@ -184,15 +184,11 @@ describe('Phase A — Session Isolation, Logout Independence & SSO Reuse Tests',
     expect(meRes.body.data.user.email).toBe(testEmail);
 
     // Verify session record in DB is not revoked
-    const dbSession = await prisma.session.findFirst({
-      where: { userId, revokedAt: null },
-    });
-    expect(dbSession).toBeDefined();
+    const activeSessions = await ResilientStore.sessions.listActiveForUser(userId);
+    expect(activeSessions.length).toBeGreaterThan(0);
 
     // Verify stored user consent for CRM was NOT deleted
-    const consent = await prisma.oAuthConsent.findUnique({
-      where: { userId_clientId: { userId, clientId: 'identityhub-crm' } },
-    });
+    const consent = await ResilientStore.oauthConsents.findByUserAndClient(userId, 'identityhub-crm');
     expect(consent).toBeDefined();
     expect(consent?.revokedAt).toBeNull();
   });

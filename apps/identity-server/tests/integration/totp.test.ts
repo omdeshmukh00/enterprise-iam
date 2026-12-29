@@ -2,6 +2,7 @@ import { describe, it, expect, afterAll } from 'vitest';
 import request from 'supertest';
 import app from '../../src/app.js';
 import { prisma } from '../../src/config/database.js';
+import { ResilientStore } from '../../src/db/resilientStore.js';
 import { generateTotpCode } from '../../src/crypto/totp.js';
 
 describe('TOTP Signup, Login & Security Management Integration Tests', () => {
@@ -9,12 +10,17 @@ describe('TOTP Signup, Login & Security Management Integration Tests', () => {
   const testPassword = 'StrongPassword123!';
   let totpSecret = '';
   let signupSetupToken = '';
+  let consumedSignupCode = '';
   let sessionCookie = '';
 
   afterAll(async () => {
-    await prisma.user.deleteMany({
-      where: { email: { contains: 'totptest_' } },
-    });
+    try {
+      await prisma.user.deleteMany({
+        where: { email: { contains: 'totptest_' } },
+      });
+    } catch {
+      // Ignore transient cleanup failure
+    }
     await prisma.$disconnect();
   }, 30000);
 
@@ -52,10 +58,10 @@ describe('TOTP Signup, Login & Security Management Integration Tests', () => {
   }, 30000);
 
   it('should confirm signup TOTP enrollment with valid current 6-digit code', async () => {
-    const code = generateTotpCode(totpSecret);
+    consumedSignupCode = generateTotpCode(totpSecret);
     const res = await request(app).post('/auth/totp/confirm-signup').send({
       setupToken: signupSetupToken,
-      code,
+      code: consumedSignupCode,
     });
 
     expect(res.status).toBe(200);
@@ -64,10 +70,9 @@ describe('TOTP Signup, Login & Security Management Integration Tests', () => {
   }, 30000);
 
   it('should reject immediate replay of the same TOTP code on login', async () => {
-    const code = generateTotpCode(totpSecret);
     const res = await request(app).post('/auth/totp/verify').send({
       email: testEmail,
-      code,
+      code: consumedSignupCode,
     });
 
     // Step was consumed during confirm-signup
@@ -88,10 +93,10 @@ describe('TOTP Signup, Login & Security Management Integration Tests', () => {
     expect(loginRes.headers['set-cookie']).toBeUndefined();
 
     // Advance one TOTP step logically by resetting totpLastUsedStep for deterministic test execution
-    await prisma.user.update({
-      where: { email: testEmail },
-      data: { totpLastUsedStep: null },
-    });
+    const foundUser = await ResilientStore.users.findByEmail(testEmail);
+    if (foundUser) {
+      await ResilientStore.users.update(foundUser.id, { totpLastUsedStep: null });
+    }
 
     const validCode = generateTotpCode(totpSecret);
     const challengeRes = await request(app).post('/auth/totp/challenge').send({
@@ -108,10 +113,10 @@ describe('TOTP Signup, Login & Security Management Integration Tests', () => {
   }, 30000);
 
   it('should authenticate directly via /auth/totp/verify when next step is available', async () => {
-    await prisma.user.update({
-      where: { email: testEmail },
-      data: { totpLastUsedStep: null },
-    });
+    const foundUser = await ResilientStore.users.findByEmail(testEmail);
+    if (foundUser) {
+      await ResilientStore.users.update(foundUser.id, { totpLastUsedStep: null });
+    }
 
     const validCode = generateTotpCode(totpSecret);
     const res = await request(app).post('/auth/totp/verify').send({

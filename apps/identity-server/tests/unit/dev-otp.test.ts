@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { logDevAuthOtp, maskEmail } from '../../src/utils/devOtpLogger.js';
 import { validateEnv } from '../../src/config/env.js';
 import { AuthService } from '../../src/services/auth.service.js';
-import { prisma } from '../../src/config/database.js';
+import { ResilientStore } from '../../src/db/resilientStore.js';
 
 describe('A4/A5. Development OTP Terminal Logging & Security Tests', () => {
   const originalEnv = { ...process.env };
@@ -102,10 +102,7 @@ describe('A4/A5. Development OTP Terminal Logging & Security Tests', () => {
       expect(capturedOtp).toMatch(/^\d{6}$/);
 
       // Verify DB stores hash, not plain OTP
-      const dbRecord = await prisma.loginOtp.findFirst({
-        where: { email: testEmail },
-        orderBy: { createdAt: 'desc' },
-      });
+      const dbRecord = await ResilientStore.loginOtps.findLatestUnusedForEmail(testEmail);
       expect(dbRecord).toBeDefined();
       expect(dbRecord?.codeHash).not.toBe(capturedOtp); // Must be securely hashed
 
@@ -133,13 +130,11 @@ describe('A4/A5. Development OTP Terminal Logging & Security Tests', () => {
       const code = '112233';
       const { hashToken } = await import('../../src/utils/tokens.js');
 
-      await prisma.loginOtp.create({
-        data: {
-          email: expiredEmail,
-          codeHash: hashToken(code),
-          expiresAt: new Date(Date.now() - 1000), // in the past
-        },
-      });
+      await ResilientStore.loginOtps.invalidateAndCreate(
+        expiredEmail,
+        hashToken(code),
+        new Date(Date.now() - 1000)
+      );
 
       await expect(
         AuthService.verifyLoginOtp(expiredEmail, code)

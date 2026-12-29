@@ -3,6 +3,7 @@ import request from 'supertest';
 import app from '../../src/app.js';
 import { prisma } from '../../src/config/database.js';
 import { getMongoDb } from '../../src/db/mongo.js';
+import { ResilientStore } from '../../src/db/resilientStore.js';
 import { PasswordService } from '../../src/services/password.service.js';
 import { ClientService } from '../../src/services/client.service.js';
 import { ConsentService } from '../../src/services/consent.service.js';
@@ -18,9 +19,13 @@ describe('Phase B — OAuth 2.0 & OpenID Connect Full Milestone Tests', () => {
 
   beforeAll(async () => {
     // Clean any leftover test clients in both Postgres and MongoDB
-    await prisma.oAuthClient.deleteMany({
-      where: { clientId: { in: ['test-confidential-client', 'test-disabled-client'] } },
-    });
+    try {
+      await prisma.oAuthClient.deleteMany({
+        where: { clientId: { in: ['test-confidential-client', 'test-disabled-client'] } },
+      });
+    } catch {
+      // Ignore transient cleanup failure
+    }
     const db = await getMongoDb();
     if (db) {
       await db
@@ -31,18 +36,17 @@ describe('Phase B — OAuth 2.0 & OpenID Connect Full Milestone Tests', () => {
     // Seed default development clients
     await ClientService.ensureDefaultDevelopmentClients();
 
-    // Create test user
+    // Create test user via ResilientStore
     const passwordHash = await PasswordService.hashPassword(testPassword);
-    const user = await prisma.user.create({
-      data: {
-        email: testEmail,
-        passwordHash,
-        firstName: 'OAuth',
-        lastName: 'Specialist',
-        role: 'ADMIN',
-        status: 'ACTIVE',
-        emailVerified: true,
-      },
+    const user = await ResilientStore.users.create({
+      email: testEmail,
+      passwordHash,
+      firstName: 'OAuth',
+      lastName: 'Specialist',
+      role: 'ADMIN',
+      status: 'ACTIVE',
+      emailVerified: true,
+      emailVerifiedAt: new Date(),
     });
     userId = user.id;
 
@@ -56,15 +60,19 @@ describe('Phase B — OAuth 2.0 & OpenID Connect Full Milestone Tests', () => {
       (c: string) => c.startsWith('identityhub_sso_session=') || c.startsWith(`${env.SSO_SESSION_COOKIE_NAME}=`)
     );
     ssoCookie = ssoHeader.split(';')[0];
-  });
+  }, 30000);
 
   afterAll(async () => {
-    await prisma.user.deleteMany({
-      where: { email: { contains: 'oauth_sso_' } },
-    });
-    await prisma.oAuthClient.deleteMany({
-      where: { clientId: { in: ['test-confidential-client', 'test-disabled-client'] } },
-    });
+    try {
+      await prisma.user.deleteMany({
+        where: { email: { contains: 'oauth_sso_' } },
+      });
+      await prisma.oAuthClient.deleteMany({
+        where: { clientId: { in: ['test-confidential-client', 'test-disabled-client'] } },
+      });
+    } catch {
+      // Ignore transient cleanup failure
+    }
     const db = await getMongoDb();
     if (db) {
       await db
@@ -89,10 +97,10 @@ describe('Phase B — OAuth 2.0 & OpenID Connect Full Milestone Tests', () => {
       expect(client.clientSecretHash).toBeDefined();
       expect(client.clientSecretHash).not.toBe('SuperSecretKey123!'); // Must be hashed
 
-      const validSecret = ClientService.verifyClientSecret(client, 'SuperSecretKey123!');
+      const validSecret = await ClientService.verifyClientSecret(client, 'SuperSecretKey123!');
       expect(validSecret).toBe(true);
 
-      const invalidSecret = ClientService.verifyClientSecret(client, 'WrongSecret');
+      const invalidSecret = await ClientService.verifyClientSecret(client, 'WrongSecret');
       expect(invalidSecret).toBe(false);
     });
 

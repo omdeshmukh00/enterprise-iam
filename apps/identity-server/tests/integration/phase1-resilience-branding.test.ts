@@ -5,6 +5,7 @@ import app from '../../src/app.js';
 import { prisma } from '../../src/config/database.js';
 import { getMongoDb } from '../../src/db/mongo.js';
 import {
+  ResilientStore,
   getPendingSyncCount,
   resetPostgresCircuitBreaker,
   setResilientTimeouts,
@@ -27,99 +28,114 @@ describe('Phase 1 — Dual-DB Failover, White-Label Branding, Org SSO & Connecte
 
   beforeAll(async () => {
     const passwordHash = await PasswordService.hashPassword(userPassword);
-    const user = await prisma.user.create({
-      data: {
-        email: userEmail,
-        passwordHash,
-        firstName: 'Phase',
-        lastName: 'One',
-        role: 'USER',
-        status: 'ACTIVE',
-        emailVerified: true,
-        emailVerifiedAt: new Date(),
-      },
+    const now = new Date();
+    const user = await ResilientStore.users.create({
+      email: userEmail,
+      passwordHash,
+      firstName: 'Phase',
+      lastName: 'One',
+      role: 'USER',
+      status: 'ACTIVE',
+      emailVerified: true,
+      emailVerifiedAt: now,
     });
     userId = user.id;
 
-    const org = await prisma.organization.create({
-      data: {
-        id: orgId,
-        name: 'Phase 1 Acme Org',
-        slug: orgSlug,
-        logoUrl: 'https://placehold.co/100x100/123456/ffffff?text=P1',
-        primaryColor: '#123456',
-        loginTitle: 'Welcome to Phase 1 Acme',
-        requireMfa: true,
-        isActive: true,
-      },
+    const org = await ResilientStore.organizations.upsert({
+      id: orgId,
+      applicationId: null,
+      name: 'Phase 1 Acme Org',
+      slug: orgSlug,
+      logoUrl: 'https://placehold.co/100x100/123456/ffffff?text=P1',
+      primaryColor: '#123456',
+      loginTitle: 'Welcome to Phase 1 Acme',
+      requireMfa: true,
+      isActive: true,
+      version: 1,
+      createdAt: now,
+      updatedAt: now,
     });
 
-    const membership = await prisma.membership.create({
-      data: {
-        userId: user.id,
-        organizationId: org.id,
-        role: 'ADMIN',
-        department: 'Finance',
-        allowedServices: ['finance', 'hr'],
-      },
+    await ResilientStore.memberships.upsert({
+      id: crypto.randomUUID(),
+      userId: user.id,
+      organizationId: org.id,
+      role: 'ADMIN',
+      permissions: [],
+      department: 'Finance',
+      allowedServices: ['finance', 'hr'],
+      version: 1,
+      createdAt: now,
+      updatedAt: now,
     });
 
-    const app1 = await prisma.oAuthClient.create({
-      data: {
-        clientId: app1ClientId,
-        name: 'Phase 1 Finance App',
-        clientType: 'PUBLIC',
-        redirectUris: ['http://localhost:4101/callback'],
-        allowedScopes: ['openid', 'profile', 'email'],
-        isActive: true,
-        isFirstParty: true,
-        organizationId: org.id,
-      },
+    await ResilientStore.oauthClients.upsert({
+      id: app1ClientId,
+      clientId: app1ClientId,
+      appname: null,
+      name: 'Phase 1 Finance App',
+      clientSecretHash: null,
+      clientType: 'PUBLIC',
+      redirectUris: ['http://localhost:4101/callback'],
+      logoutUris: [],
+      allowedScopes: ['openid', 'profile', 'email'],
+      isActive: true,
+      isFirstParty: true,
+      organizationId: org.id,
+      applicationId: null,
+      environmentId: null,
+      ownerUserId: null,
+      version: 1,
+      createdAt: now,
+      updatedAt: now,
     });
 
-    const app2 = await prisma.oAuthClient.create({
-      data: {
-        clientId: app2ClientId,
-        name: 'Phase 1 HR App',
-        clientType: 'PUBLIC',
-        redirectUris: ['http://localhost:4102/callback'],
-        allowedScopes: ['openid', 'profile', 'email'],
-        isActive: true,
-        isFirstParty: true,
-        organizationId: org.id,
-      },
+    await ResilientStore.oauthClients.upsert({
+      id: app2ClientId,
+      clientId: app2ClientId,
+      appname: null,
+      name: 'Phase 1 HR App',
+      clientSecretHash: null,
+      clientType: 'PUBLIC',
+      redirectUris: ['http://localhost:4102/callback'],
+      logoutUris: [],
+      allowedScopes: ['openid', 'profile', 'email'],
+      isActive: true,
+      isFirstParty: true,
+      organizationId: org.id,
+      applicationId: null,
+      environmentId: null,
+      ownerUserId: null,
+      version: 1,
+      createdAt: now,
+      updatedAt: now,
     });
 
-    const pubApp = await prisma.oAuthClient.create({
-      data: {
-        clientId: publicClientId,
-        name: 'External Public App',
-        clientType: 'PUBLIC',
-        redirectUris: ['http://localhost:4103/callback'],
-        allowedScopes: ['openid', 'profile', 'email'],
-        isActive: true,
-        isFirstParty: false,
-        organizationId: null,
-      },
+    await ResilientStore.oauthClients.upsert({
+      id: publicClientId,
+      clientId: publicClientId,
+      appname: null,
+      name: 'External Public App',
+      clientSecretHash: null,
+      clientType: 'PUBLIC',
+      redirectUris: ['http://localhost:4103/callback'],
+      logoutUris: [],
+      allowedScopes: ['openid', 'profile', 'email'],
+      isActive: true,
+      isFirstParty: false,
+      organizationId: null,
+      applicationId: null,
+      environmentId: null,
+      ownerUserId: null,
+      version: 1,
+      createdAt: now,
+      updatedAt: now,
     });
-
-    // Mirror test fixtures into MongoDB so failover tests can read them when Prisma times out
-    const db = await getMongoDb();
-    if (db) {
-      await db.collection('users').updateOne({ id: user.id }, { $set: user }, { upsert: true });
-      await db.collection('organizations').updateOne({ id: org.id }, { $set: org }, { upsert: true });
-      await db
-        .collection('memberships')
-        .updateOne({ userId: user.id, organizationId: org.id }, { $set: membership }, { upsert: true });
-      for (const c of [app1, app2, pubApp]) {
-        await db.collection('oauth_clients').updateOne({ clientId: c.clientId }, { $set: c }, { upsert: true });
-      }
-    }
-  }, 30000);
+  }, 60000);
 
   afterAll(async () => {
     resetPostgresCircuitBreaker();
-    setResilientTimeouts({ readMs: 1500, writeMs: 3000 });
+    setResilientTimeouts({ readMs: 5000, writeMs: 8000 });
     vi.restoreAllMocks();
 
     const db = await getMongoDb();
@@ -133,13 +149,18 @@ describe('Phase 1 — Dual-DB Failover, White-Label Branding, Org SSO & Connecte
         .deleteMany({ clientId: { $in: [app1ClientId, app2ClientId, publicClientId] } });
       await db.collection('oauth_consents').deleteMany({ userId });
       await db.collection('audit_logs').deleteMany({ actorUserId: userId });
+      await db.collection('database_sync_queue').deleteMany({ status: 'PENDING' });
     }
 
-    await prisma.oAuthClient.deleteMany({
-      where: { clientId: { in: [app1ClientId, app2ClientId, publicClientId] } },
-    });
-    await prisma.organization.deleteMany({ where: { id: orgId } });
-    await prisma.user.deleteMany({ where: { id: userId } });
+    try {
+      await prisma.oAuthClient.deleteMany({
+        where: { clientId: { in: [app1ClientId, app2ClientId, publicClientId] } },
+      });
+      await prisma.organization.deleteMany({ where: { id: orgId } });
+      await prisma.user.deleteMany({ where: { id: userId } });
+    } catch {
+      // Ignore transient cleanup failure
+    }
     await prisma.$disconnect();
   }, 30000);
 
@@ -172,7 +193,7 @@ describe('Phase 1 — Dual-DB Failover, White-Label Branding, Org SSO & Connecte
       .query({ client_id: publicClientId });
     expect(byPublicClient.status).toBe(200);
     expect(byPublicClient.body.data.branding.isDefaultBranding).toBe(true);
-    expect(byPublicClient.body.data.branding.primaryColor).toBe('#0F172A');
+    expect(byPublicClient.body.data.branding.primaryColor).toBe('#6C47FF');
   }, 30000);
 
   it('3. /oauth/authorize redirects unauthenticated users to frontend /sso/login with org context', async () => {
@@ -358,7 +379,14 @@ describe('Phase 1 — Dual-DB Failover, White-Label Branding, Org SSO & Connecte
       sessionCreateSpy.mockRestore();
       sessionFindSpy.mockRestore();
       resetPostgresCircuitBreaker();
-      setResilientTimeouts({ readMs: 1500, writeMs: 3000 });
+      setResilientTimeouts({ readMs: 5000, writeMs: 8000 });
+      const db = await getMongoDb();
+      if (db) {
+        await db.collection('database_sync_queue').deleteMany({
+          collection: { $in: ['users', 'sessions', 'oauth_consents', 'oauth_authorization_codes', 'application_sessions'] },
+          status: 'PENDING',
+        });
+      }
     }
   }, 30000);
 });

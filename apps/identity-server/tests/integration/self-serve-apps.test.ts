@@ -3,6 +3,7 @@ import request from 'supertest';
 import app from '../../src/app.js';
 import { prisma } from '../../src/config/database.js';
 import { getMongoDb } from '../../src/db/mongo.js';
+import { ResilientStore } from '../../src/db/resilientStore.js';
 import { PasswordService } from '../../src/services/password.service.js';
 
 describe('Self-Serve Developer Portal & Admin Organization Registry APIs', () => {
@@ -21,27 +22,25 @@ describe('Self-Serve Developer Portal & Admin Organization Registry APIs', () =>
   beforeAll(async () => {
     const passwordHash = await PasswordService.hashPassword(password);
     const [dev, emp] = await Promise.all([
-      prisma.user.create({
-        data: {
-          email: devEmail,
-          passwordHash,
-          firstName: 'Dev',
-          lastName: 'Owner',
-          role: 'USER',
-          status: 'ACTIVE',
-          emailVerified: true,
-        },
+      ResilientStore.users.create({
+        email: devEmail,
+        passwordHash,
+        firstName: 'Dev',
+        lastName: 'Owner',
+        role: 'USER',
+        status: 'ACTIVE',
+        emailVerified: true,
+        emailVerifiedAt: new Date(),
       }),
-      prisma.user.create({
-        data: {
-          email: empEmail,
-          passwordHash,
-          firstName: 'Emp',
-          lastName: 'User',
-          role: 'USER',
-          status: 'ACTIVE',
-          emailVerified: true,
-        },
+      ResilientStore.users.create({
+        email: empEmail,
+        passwordHash,
+        firstName: 'Emp',
+        lastName: 'User',
+        role: 'USER',
+        status: 'ACTIVE',
+        emailVerified: true,
+        emailVerifiedAt: new Date(),
       }),
     ]);
 
@@ -71,13 +70,17 @@ describe('Self-Serve Developer Portal & Admin Organization Registry APIs', () =>
       await db.collection('users').deleteMany({ id: { $in: [devId, empId] } });
     }
 
-    await prisma.oAuthClient.deleteMany({
-      where: { clientId: { in: [createdServiceClientId, createdPersonalClientId].filter(Boolean) } },
-    });
-    if (createdOrgId) {
-      await prisma.organization.deleteMany({ where: { id: createdOrgId } });
+    try {
+      await prisma.oAuthClient.deleteMany({
+        where: { clientId: { in: [createdServiceClientId, createdPersonalClientId].filter(Boolean) } },
+      });
+      if (createdOrgId) {
+        await prisma.organization.deleteMany({ where: { id: createdOrgId } });
+      }
+      await prisma.user.deleteMany({ where: { id: { in: [devId, empId] } } });
+    } catch {
+      // Ignore transient cleanup failure
     }
-    await prisma.user.deleteMany({ where: { id: { in: [devId, empId] } } });
     await prisma.$disconnect();
   }, 30000);
 
@@ -167,8 +170,8 @@ describe('Self-Serve Developer Portal & Admin Organization Registry APIs', () =>
       )
     ).toBe(true);
 
-    // Non-admin USER must be denied /admin/organizations
+    // Regular developer USER must be denied isolated superadmin /admin/organizations
     const adminDeniedRes = await request(app).get('/admin/organizations').set('Cookie', devCookie);
-    expect(adminDeniedRes.status).toBe(403);
+    expect(adminDeniedRes.status).toBe(401);
   }, 30000);
 });

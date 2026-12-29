@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
 import app from '../../src/app.js';
 import { prisma } from '../../src/config/database.js';
+import { ResilientStore } from '../../src/db/resilientStore.js';
 import { PasswordService } from '../../src/services/password.service.js';
 import { ConsentService } from '../../src/services/consent.service.js';
 import { ClientService } from '../../src/services/client.service.js';
@@ -31,38 +32,35 @@ describe('Connected Consents, RBAC, Tenant Guard & Auth Parity Tests', () => {
     const passwordHash = await PasswordService.hashPassword(password);
 
     const [a, b, c] = await Promise.all([
-      prisma.user.create({
-        data: {
-          email: userAEmail,
-          passwordHash,
-          firstName: 'Alice',
-          lastName: 'Owner',
-          role: 'USER',
-          status: 'ACTIVE',
-          emailVerified: true,
-        },
+      ResilientStore.users.create({
+        email: userAEmail,
+        passwordHash,
+        firstName: 'Alice',
+        lastName: 'Owner',
+        role: 'USER',
+        status: 'ACTIVE',
+        emailVerified: true,
+        emailVerifiedAt: new Date(),
       }),
-      prisma.user.create({
-        data: {
-          email: userBEmail,
-          passwordHash,
-          firstName: 'Bob',
-          lastName: 'Member',
-          role: 'USER',
-          status: 'ACTIVE',
-          emailVerified: true,
-        },
+      ResilientStore.users.create({
+        email: userBEmail,
+        passwordHash,
+        firstName: 'Bob',
+        lastName: 'Member',
+        role: 'USER',
+        status: 'ACTIVE',
+        emailVerified: true,
+        emailVerifiedAt: new Date(),
       }),
-      prisma.user.create({
-        data: {
-          email: userCEmail,
-          passwordHash,
-          firstName: 'Charlie',
-          lastName: 'Outsider',
-          role: 'USER',
-          status: 'ACTIVE',
-          emailVerified: true,
-        },
+      ResilientStore.users.create({
+        email: userCEmail,
+        passwordHash,
+        firstName: 'Charlie',
+        lastName: 'Outsider',
+        role: 'USER',
+        status: 'ACTIVE',
+        emailVerified: true,
+        emailVerifiedAt: new Date(),
       }),
     ]);
 
@@ -85,13 +83,17 @@ describe('Connected Consents, RBAC, Tenant Guard & Auth Parity Tests', () => {
   }, 30000);
 
   afterAll(async () => {
-    await prisma.oAuthClient.deleteMany({ where: { clientId: tenantClientId } });
-    if (orgId) {
-      await prisma.organization.deleteMany({ where: { id: orgId } });
+    try {
+      await prisma.oAuthClient.deleteMany({ where: { clientId: tenantClientId } });
+      if (orgId) {
+        await prisma.organization.deleteMany({ where: { id: orgId } });
+      }
+      await prisma.user.deleteMany({
+        where: { email: { contains: `rbac_` } },
+      });
+    } catch {
+      // Ignore transient cleanup failure
     }
-    await prisma.user.deleteMany({
-      where: { email: { contains: `rbac_` } },
-    });
     await prisma.$disconnect();
   }, 30000);
 
@@ -171,15 +173,13 @@ describe('Connected Consents, RBAC, Tenant Guard & Auth Parity Tests', () => {
     }, 30000);
 
     it('should enforce Tenant Guard on tenant-scoped OAuth clients and system RBAC on admin routes', async () => {
-      await prisma.oAuthClient.create({
-        data: {
-          clientId: tenantClientId,
-          name: 'Tenant Scoped App',
-          clientType: 'PUBLIC',
-          redirectUris: ['http://localhost:3999/callback'],
-          allowedScopes: ['openid', 'profile'],
-          organizationId: orgId,
-        },
+      await ClientService.registerClient({
+        clientId: tenantClientId,
+        name: 'Tenant Scoped App',
+        clientType: 'PUBLIC',
+        redirectUris: ['http://localhost:3999/callback'],
+        allowedScopes: ['openid', 'profile'],
+        organizationId: orgId,
       });
 
       const verifier = generateCodeVerifier(43);
@@ -200,14 +200,14 @@ describe('Connected Consents, RBAC, Tenant Guard & Auth Parity Tests', () => {
       expect(denyRes.status).toBe(403);
       expect(denyRes.body.error.code).toBe('TENANT_ACCESS_DENIED');
 
-      // Non-ADMIN user cannot access admin role endpoint
+      // Regular SSO user cannot access isolated superadmin role endpoint
       const adminDenied = await request(app)
         .patch(`/admin/users/${userBId}/role`)
         .set('Cookie', cookieA)
         .set('X-IdentityHub-Client', 'true')
         .send({ role: 'ADMIN' });
-      expect(adminDenied.status).toBe(403);
-      expect(adminDenied.body.error.code).toBe('FORBIDDEN_INSUFFICIENT_PERMISSIONS');
+      expect(adminDenied.status).toBe(401);
+      expect(adminDenied.body.error.code).toBe('SUPERADMIN_SESSION_REQUIRED');
     }, 30000);
   });
 
@@ -240,13 +240,11 @@ describe('Connected Consents, RBAC, Tenant Guard & Auth Parity Tests', () => {
 
       // 2) Email OTP login ALSO requires TOTP challenge (cannot bypass TOTP MFA)
       const otpCode = '654321';
-      await prisma.loginOtp.create({
-        data: {
-          email: userAEmail,
-          codeHash: hashToken(otpCode),
-          expiresAt: new Date(Date.now() + 5 * 60 * 1000),
-        },
-      });
+      await ResilientStore.loginOtps.invalidateAndCreate(
+        userAEmail,
+        hashToken(otpCode),
+        new Date(Date.now() + 5 * 60 * 1000)
+      );
 
       const otpRes = await request(app).post('/auth/otp/verify').send({
         email: userAEmail,
@@ -257,10 +255,7 @@ describe('Connected Consents, RBAC, Tenant Guard & Auth Parity Tests', () => {
       expect(otpRes.body.data.mfaToken).toBeDefined();
 
       // Complete challenge via /auth/totp/challenge
-      await prisma.user.update({
-        where: { id: userAId },
-        data: { totpLastUsedStep: null },
-      });
+      await ResilientStore.users.update(userAId, { totpLastUsedStep: null });
       const challengeRes = await request(app).post('/auth/totp/challenge').send({
         mfaToken: otpRes.body.data.mfaToken,
         code: generateTotpCode(totpSecret),
