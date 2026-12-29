@@ -29,6 +29,7 @@ import {
   verifyTotpCode,
 } from '../crypto/totp.js';
 import { logDevAuthOtp } from '../utils/devOtpLogger.js';
+import { issueAccountActionOtp, verifyAccountActionOtp } from '../utils/accountOtp.js';
 import { logger } from '../utils/logger.js';
 
 const MAX_OTP_ATTEMPTS = 5;
@@ -787,10 +788,57 @@ export class SuperAdminService {
     };
   }
 
+  public static async sendOwnEmailChangeOtp(
+    superAdminId: string,
+    newEmailInput: string,
+    currentPassword: string,
+    ipAddress?: string,
+    userAgent?: string
+  ): Promise<{ success: boolean; message: string }> {
+    const actor = await ResilientStore.superAdmins.findById(superAdminId);
+    if (!actor) {
+      throw new NotFoundError('Superadmin account not found.', 'SUPERADMIN_NOT_FOUND');
+    }
+
+    const validPw = await PasswordService.verifyPassword(actor.passwordHash, currentPassword);
+    if (!validPw) {
+      throw new UnauthorizedError('Current password is incorrect.', 'INVALID_CREDENTIALS');
+    }
+
+    const nextEmail = newEmailInput.toLowerCase().trim();
+    if (nextEmail === actor.email) {
+      throw new BadRequestError('New email address must differ from your current email.', 'SAME_EMAIL');
+    }
+
+    const existing = await ResilientStore.superAdmins.findByEmail(nextEmail);
+    if (existing && existing.id !== actor.id) {
+      throw new ConflictError('Another superadmin directory account already uses this email.', 'EMAIL_EXISTS');
+    }
+
+    await issueAccountActionOtp({
+      otpKey: `sa-email-change:${actor.id}:${nextEmail}`,
+      targetEmail: nextEmail,
+      recipientName: `${actor.firstName} ${actor.lastName}`,
+      devPurpose: 'SUPERADMIN_EMAIL_CHANGE_OTP',
+      auditAction: 'SUPERADMIN_EMAIL_CHANGE_OTP_SENT',
+      resourceType: 'SUPERADMIN',
+      resourceId: actor.id,
+      actorSuperAdminId: actor.id,
+      ipAddress,
+      userAgent,
+    });
+
+    return {
+      success: true,
+      message: `Sent a 6-digit verification OTP to ${nextEmail}.`,
+    };
+  }
+
   public static async changeOwnEmail(
     superAdminId: string,
     newEmailInput: string,
     currentPassword: string,
+    otpCode: string,
     ipAddress?: string,
     userAgent?: string
   ): Promise<SafeSuperAdmin> {
@@ -814,6 +862,17 @@ export class SuperAdminService {
       throw new ConflictError('Another superadmin directory account already uses this email.', 'EMAIL_EXISTS');
     }
 
+    await verifyAccountActionOtp({
+      otpKey: `sa-email-change:${actor.id}:${nextEmail}`,
+      code: otpCode,
+      auditFailureAction: 'SUPERADMIN_EMAIL_CHANGE_OTP_FAILED',
+      resourceType: 'SUPERADMIN',
+      resourceId: actor.id,
+      actorSuperAdminId: actor.id,
+      ipAddress,
+      userAgent,
+    });
+
     const updated = await ResilientStore.superAdmins.update(actor.id, { email: nextEmail });
 
     await AuditService.logEvent({
@@ -827,7 +886,106 @@ export class SuperAdminService {
       metadata: { previousEmail: actor.email, newEmail: nextEmail },
     });
 
+    void EmailService.sendSecurityNotificationEmail(
+      actor.email,
+      `${actor.firstName} ${actor.lastName}`,
+      { action: `Superadmin email changed to ${nextEmail}`, timestamp: new Date(), ipAddress, userAgent }
+    ).catch(() => {});
+
     return toSafeSuperAdmin(updated);
+  }
+
+  public static async sendOwnPasswordChangeOtp(
+    superAdminId: string,
+    currentPassword: string,
+    ipAddress?: string,
+    userAgent?: string
+  ): Promise<{ success: boolean; message: string }> {
+    const actor = await ResilientStore.superAdmins.findById(superAdminId);
+    if (!actor) {
+      throw new NotFoundError('Superadmin account not found.', 'SUPERADMIN_NOT_FOUND');
+    }
+
+    const validPw = await PasswordService.verifyPassword(actor.passwordHash, currentPassword);
+    if (!validPw) {
+      throw new UnauthorizedError('Current password is incorrect.', 'INVALID_CREDENTIALS');
+    }
+
+    await issueAccountActionOtp({
+      otpKey: `sa-password-change:${actor.id}`,
+      targetEmail: actor.email,
+      recipientName: `${actor.firstName} ${actor.lastName}`,
+      devPurpose: 'SUPERADMIN_PASSWORD_CHANGE_OTP',
+      auditAction: 'SUPERADMIN_PASSWORD_CHANGE_OTP_SENT',
+      resourceType: 'SUPERADMIN',
+      resourceId: actor.id,
+      actorSuperAdminId: actor.id,
+      ipAddress,
+      userAgent,
+    });
+
+    return {
+      success: true,
+      message: `Sent a 6-digit verification OTP to ${actor.email}.`,
+    };
+  }
+
+  public static async changeOwnPassword(
+    superAdminId: string,
+    currentPassword: string,
+    newPassword: string,
+    otpCode: string,
+    currentSessionId?: string,
+    ipAddress?: string,
+    userAgent?: string
+  ): Promise<{ success: boolean; message: string }> {
+    const actor = await ResilientStore.superAdmins.findById(superAdminId);
+    if (!actor) {
+      throw new NotFoundError('Superadmin account not found.', 'SUPERADMIN_NOT_FOUND');
+    }
+
+    const validPw = await PasswordService.verifyPassword(actor.passwordHash, currentPassword);
+    if (!validPw) {
+      throw new UnauthorizedError('Current password is incorrect.', 'INVALID_CREDENTIALS');
+    }
+
+    await verifyAccountActionOtp({
+      otpKey: `sa-password-change:${actor.id}`,
+      code: otpCode,
+      auditFailureAction: 'SUPERADMIN_PASSWORD_CHANGE_OTP_FAILED',
+      resourceType: 'SUPERADMIN',
+      resourceId: actor.id,
+      actorSuperAdminId: actor.id,
+      ipAddress,
+      userAgent,
+    });
+
+    const newPasswordHash = await PasswordService.hashPassword(newPassword);
+    await Promise.all([
+      ResilientStore.superAdmins.update(actor.id, { passwordHash: newPasswordHash }),
+      ResilientStore.superAdminSessions.revokeAllForSuperAdmin(actor.id, currentSessionId),
+    ]);
+
+    await AuditService.logEvent({
+      actorSuperAdminId: actor.id,
+      action: 'SUPERADMIN_PASSWORD_CHANGED',
+      resourceType: 'SUPERADMIN',
+      resourceId: actor.id,
+      status: 'SUCCESS',
+      ipAddress,
+      userAgent,
+    });
+
+    void EmailService.sendPasswordChangedEmail(
+      actor.email,
+      `${actor.firstName} ${actor.lastName}`,
+      { timestamp: new Date(), ipAddress, userAgent }
+    ).catch(() => {});
+
+    return {
+      success: true,
+      message: 'Superadmin password verified and updated successfully. Other portal sessions were signed out.',
+    };
   }
 
   public static async updateEmailBySuperAdmin(

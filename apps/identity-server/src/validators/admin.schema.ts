@@ -100,10 +100,32 @@ export const superAdminResetPasswordSchema = z
     path: ['confirmPassword'],
   });
 
-export const changeOwnSuperAdminEmailSchema = z.object({
+export const sendOwnSuperAdminEmailOtpSchema = z.object({
   newEmail: z.string().trim().email('Valid new email address is required'),
   currentPassword: z.string().min(1, 'Current password is required'),
 });
+
+export const changeOwnSuperAdminEmailSchema = z.object({
+  newEmail: z.string().trim().email('Valid new email address is required'),
+  currentPassword: z.string().min(1, 'Current password is required'),
+  otpCode: z.string().trim().regex(/^\d{6}$/, 'Verification OTP code must be 6 digits'),
+});
+
+export const sendOwnSuperAdminPasswordOtpSchema = z.object({
+  currentPassword: z.string().min(1, 'Current password is required'),
+});
+
+export const changeOwnSuperAdminPasswordSchema = z
+  .object({
+    currentPassword: z.string().min(1, 'Current password is required'),
+    newPassword: strongPassword,
+    confirmPassword: z.string().min(1, 'Confirm password is required'),
+    otpCode: z.string().trim().regex(/^\d{6}$/, 'Verification OTP code must be 6 digits'),
+  })
+  .refine((d) => d.newPassword === d.confirmPassword, {
+    message: 'Passwords do not match',
+    path: ['confirmPassword'],
+  });
 
 export const updateSuperAdminEmailSchema = z.object({
   email: z.string().trim().email('Valid email address is required'),

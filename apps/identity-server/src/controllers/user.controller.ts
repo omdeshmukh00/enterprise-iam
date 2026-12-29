@@ -36,6 +36,51 @@ export class UserController {
     }
   }
 
+  public static async sendEmailOtp(req: Request, res: Response, next: NextFunction) {
+    try {
+      const result = await UserService.sendEmailChangeOtp(
+        req.user!.id,
+        req.body.newEmail,
+        req.body.currentPassword,
+        getClientIp(req),
+        getUserAgent(req)
+      );
+      res.status(200).json({ success: true, data: result });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  public static async changeEmail(req: Request, res: Response, next: NextFunction) {
+    try {
+      const result = await UserService.changeEmailWithOtp(
+        req.user!.id,
+        req.body.newEmail,
+        req.body.currentPassword,
+        req.body.otpCode,
+        getClientIp(req),
+        getUserAgent(req)
+      );
+      res.status(200).json({ success: true, data: result });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  public static async sendPasswordOtp(req: Request, res: Response, next: NextFunction) {
+    try {
+      const result = await UserService.sendPasswordChangeOtp(
+        req.user!.id,
+        req.body.currentPassword,
+        getClientIp(req),
+        getUserAgent(req)
+      );
+      res.status(200).json({ success: true, data: result });
+    } catch (err) {
+      next(err);
+    }
+  }
+
   public static async changePassword(req: Request, res: Response, next: NextFunction) {
     try {
       const ip = getClientIp(req);
@@ -44,6 +89,7 @@ export class UserController {
         req.user!.id,
         req.body.currentPassword,
         req.body.newPassword,
+        req.body.otpCode,
         req.session?.id,
         ip,
         ua

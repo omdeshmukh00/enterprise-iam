@@ -206,20 +206,78 @@ export class SuperAdminController {
     }
   }
 
-  public static async changeOwnEmail(req: Request, res: Response, next: NextFunction) {
+  public static async sendOwnEmailOtp(req: Request, res: Response, next: NextFunction) {
     try {
       const { newEmail, currentPassword } = req.body as {
         newEmail: string;
         currentPassword: string;
       };
-      const superAdmin = await SuperAdminService.changeOwnEmail(
+      const result = await SuperAdminService.sendOwnEmailChangeOtp(
         req.superAdmin!.id,
         newEmail,
         currentPassword,
         getClientIp(req),
         getUserAgent(req)
       );
+      res.status(200).json({ success: true, data: result });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  public static async changeOwnEmail(req: Request, res: Response, next: NextFunction) {
+    try {
+      const { newEmail, currentPassword, otpCode } = req.body as {
+        newEmail: string;
+        currentPassword: string;
+        otpCode: string;
+      };
+      const superAdmin = await SuperAdminService.changeOwnEmail(
+        req.superAdmin!.id,
+        newEmail,
+        currentPassword,
+        otpCode,
+        getClientIp(req),
+        getUserAgent(req)
+      );
       res.status(200).json({ success: true, data: { superAdmin } });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  public static async sendOwnPasswordOtp(req: Request, res: Response, next: NextFunction) {
+    try {
+      const { currentPassword } = req.body as { currentPassword: string };
+      const result = await SuperAdminService.sendOwnPasswordChangeOtp(
+        req.superAdmin!.id,
+        currentPassword,
+        getClientIp(req),
+        getUserAgent(req)
+      );
+      res.status(200).json({ success: true, data: result });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  public static async changeOwnPassword(req: Request, res: Response, next: NextFunction) {
+    try {
+      const { currentPassword, newPassword, otpCode } = req.body as {
+        currentPassword: string;
+        newPassword: string;
+        otpCode: string;
+      };
+      const result = await SuperAdminService.changeOwnPassword(
+        req.superAdmin!.id,
+        currentPassword,
+        newPassword,
+        otpCode,
+        req.superAdminSession?.id,
+        getClientIp(req),
+        getUserAgent(req)
+      );
+      res.status(200).json({ success: true, data: result });
     } catch (err) {
       next(err);
     }

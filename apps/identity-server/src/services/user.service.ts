@@ -5,6 +5,7 @@ import { AuditService } from './audit.service.js';
 import { EmailService } from './email.service.js';
 import { BadRequestError, ConflictError, NotFoundError } from '../utils/errors.js';
 import { toSafeUser, SafeUser } from '../utils/helpers.js';
+import { issueAccountActionOtp, verifyAccountActionOtp } from '../utils/accountOtp.js';
 import { UserStatus, Role } from '@prisma/client';
 
 export class UserService {
@@ -51,10 +52,155 @@ export class UserService {
     return toSafeUser(updated);
   }
 
+  public static async sendEmailChangeOtp(
+    userId: string,
+    newEmailInput: string,
+    currentPassword: string,
+    ipAddress?: string,
+    userAgent?: string
+  ): Promise<{ success: boolean; message: string }> {
+    const user = await ResilientStore.users.findById(userId);
+    if (!user) throw new NotFoundError('User not found');
+
+    const isValid = await PasswordService.verifyPassword(user.passwordHash, currentPassword);
+    if (!isValid) {
+      throw new BadRequestError('Current password is incorrect', 'INVALID_CURRENT_PASSWORD');
+    }
+
+    const nextEmail = newEmailInput.toLowerCase().trim();
+    if (nextEmail === user.email) {
+      throw new BadRequestError('New email address must differ from your current email.', 'SAME_EMAIL');
+    }
+
+    const existing = await ResilientStore.users.findByEmail(nextEmail);
+    if (existing && existing.id !== userId) {
+      throw new ConflictError('An account with this email already exists.', 'EMAIL_EXISTS');
+    }
+
+    await issueAccountActionOtp({
+      otpKey: `user-email-change:${userId}:${nextEmail}`,
+      targetEmail: nextEmail,
+      recipientName: `${user.firstName} ${user.lastName}`,
+      devPurpose: 'USER_EMAIL_CHANGE_OTP',
+      auditAction: 'USER_EMAIL_CHANGE_OTP_SENT',
+      resourceType: 'USER',
+      resourceId: userId,
+      actorUserId: userId,
+      ipAddress,
+      userAgent,
+    });
+
+    return {
+      success: true,
+      message: `Sent a 6-digit verification OTP to ${nextEmail}.`,
+    };
+  }
+
+  public static async changeEmailWithOtp(
+    userId: string,
+    newEmailInput: string,
+    currentPassword: string,
+    otpCode: string,
+    ipAddress?: string,
+    userAgent?: string
+  ): Promise<{ user: SafeUser; message: string }> {
+    const user = await ResilientStore.users.findById(userId);
+    if (!user) throw new NotFoundError('User not found');
+
+    const isValid = await PasswordService.verifyPassword(user.passwordHash, currentPassword);
+    if (!isValid) {
+      throw new BadRequestError('Current password is incorrect', 'INVALID_CURRENT_PASSWORD');
+    }
+
+    const nextEmail = newEmailInput.toLowerCase().trim();
+    if (nextEmail === user.email) {
+      return { user: toSafeUser(user), message: 'Email address is already up to date.' };
+    }
+
+    const existing = await ResilientStore.users.findByEmail(nextEmail);
+    if (existing && existing.id !== userId) {
+      throw new ConflictError('An account with this email already exists.', 'EMAIL_EXISTS');
+    }
+
+    await verifyAccountActionOtp({
+      otpKey: `user-email-change:${userId}:${nextEmail}`,
+      code: otpCode,
+      auditFailureAction: 'USER_EMAIL_CHANGE_OTP_FAILED',
+      resourceType: 'USER',
+      resourceId: userId,
+      actorUserId: userId,
+      ipAddress,
+      userAgent,
+    });
+
+    const now = new Date();
+    const updated = await ResilientStore.users.update(userId, {
+      email: nextEmail,
+      emailVerified: true,
+      emailVerifiedAt: now,
+    });
+
+    await AuditService.logEvent({
+      actorUserId: userId,
+      action: 'USER_EMAIL_CHANGED',
+      resourceType: 'USER',
+      resourceId: userId,
+      status: 'SUCCESS',
+      ipAddress,
+      userAgent,
+      metadata: { previousEmail: user.email, newEmail: nextEmail },
+    });
+
+    void EmailService.sendSecurityNotificationEmail(
+      user.email,
+      `${user.firstName} ${user.lastName}`,
+      { action: `Email address changed to ${nextEmail}`, timestamp: now, ipAddress, userAgent }
+    ).catch(() => {});
+
+    return {
+      user: toSafeUser(updated),
+      message: `Email address verified and updated to ${nextEmail}.`,
+    };
+  }
+
+  public static async sendPasswordChangeOtp(
+    userId: string,
+    currentPassword: string,
+    ipAddress?: string,
+    userAgent?: string
+  ): Promise<{ success: boolean; message: string }> {
+    const user = await ResilientStore.users.findById(userId);
+    if (!user) throw new NotFoundError('User not found');
+
+    const isValid = await PasswordService.verifyPassword(user.passwordHash, currentPassword);
+    if (!isValid) {
+      throw new BadRequestError('Current password is incorrect', 'INVALID_CURRENT_PASSWORD');
+    }
+
+    await issueAccountActionOtp({
+      otpKey: `user-password-change:${userId}`,
+      targetEmail: user.email,
+      recipientName: `${user.firstName} ${user.lastName}`,
+      devPurpose: 'USER_PASSWORD_CHANGE_OTP',
+      auditAction: 'USER_PASSWORD_CHANGE_OTP_SENT',
+      resourceType: 'USER',
+      resourceId: userId,
+      actorUserId: userId,
+      ipAddress,
+      userAgent,
+    });
+
+    return {
+      success: true,
+      message: `Sent a 6-digit verification OTP to ${user.email}.`,
+    };
+  }
+
   public static async changePassword(
     userId: string,
     currentPassword: string,
     newPassword: string,
+    otpCode: string,
     currentSessionId?: string,
     ipAddress?: string,
     userAgent?: string
@@ -68,6 +214,17 @@ export class UserService {
     if (!isValid) {
       throw new BadRequestError('Current password is incorrect', 'INVALID_CURRENT_PASSWORD');
     }
+
+    await verifyAccountActionOtp({
+      otpKey: `user-password-change:${userId}`,
+      code: otpCode,
+      auditFailureAction: 'USER_PASSWORD_CHANGE_OTP_FAILED',
+      resourceType: 'USER',
+      resourceId: userId,
+      actorUserId: userId,
+      ipAddress,
+      userAgent,
+    });
 
     const newPasswordHash = await PasswordService.hashPassword(newPassword);
 
@@ -85,7 +242,7 @@ export class UserService {
       userAgent,
     });
 
-    await EmailService.sendPasswordChangedEmail(
+    void EmailService.sendPasswordChangedEmail(
       user.email,
       `${user.firstName} ${user.lastName}`,
       {
@@ -93,7 +250,7 @@ export class UserService {
         ipAddress,
         userAgent,
       }
-    );
+    ).catch(() => {});
 
     return {
       success: true,

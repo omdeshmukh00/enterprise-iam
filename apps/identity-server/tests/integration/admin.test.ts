@@ -394,13 +394,82 @@ describe('Isolated Superadmin Directory & 3-Role RBAC Integration Tests', () => 
         .send({ email: `blocked_${ts}@example.com` });
       expect(mgrRenameDenied.status).toBe(403);
 
-      const selfRename = await request(app)
+      // Self email change rejects requests missing OTP or using wrong OTP, then succeeds with OTP
+      const missingOtpSelfRename = await request(app)
         .patch('/admin/auth/email')
         .set('Cookie', opsCookie)
         .set('X-IdentityHub-Client', 'true')
         .send({ newEmail: selfRenamedEmail, currentPassword: password });
+      expect(missingOtpSelfRename.status).toBe(400);
+
+      const sendSelfEmailOtp = await request(app)
+        .post('/admin/auth/email/otp')
+        .set('Cookie', opsCookie)
+        .set('X-IdentityHub-Client', 'true')
+        .send({ newEmail: selfRenamedEmail, currentPassword: password });
+      expect(sendSelfEmailOtp.status).toBe(200);
+
+      const emailOtp = '314159';
+      await ResilientStore.loginOtps.invalidateAndCreate(
+        `sa-email-change:${opsId}:${selfRenamedEmail}`,
+        hashToken(emailOtp),
+        new Date(Date.now() + 10 * 60_000)
+      );
+
+      const wrongOtpSelfRename = await request(app)
+        .patch('/admin/auth/email')
+        .set('Cookie', opsCookie)
+        .set('X-IdentityHub-Client', 'true')
+        .send({ newEmail: selfRenamedEmail, currentPassword: password, otpCode: '000000' });
+      expect(wrongOtpSelfRename.status).toBe(401);
+
+      const selfRename = await request(app)
+        .patch('/admin/auth/email')
+        .set('Cookie', opsCookie)
+        .set('X-IdentityHub-Client', 'true')
+        .send({ newEmail: selfRenamedEmail, currentPassword: password, otpCode: emailOtp });
       expect(selfRename.status).toBe(200);
       expect(selfRename.body.data.superAdmin.email).toBe(selfRenamedEmail);
+
+      // 3b) Authenticated Superadmin Password Change also requires OTP
+      const intermediatePassword = 'OtpChangedSuper123!';
+      const sendPwOtp = await request(app)
+        .post('/admin/auth/password/otp')
+        .set('Cookie', opsCookie)
+        .set('X-IdentityHub-Client', 'true')
+        .send({ currentPassword: password });
+      expect(sendPwOtp.status).toBe(200);
+
+      const pwOtp = '271828';
+      await ResilientStore.loginOtps.invalidateAndCreate(
+        `sa-password-change:${opsId}`,
+        hashToken(pwOtp),
+        new Date(Date.now() + 10 * 60_000)
+      );
+
+      const wrongOtpPw = await request(app)
+        .patch('/admin/auth/password')
+        .set('Cookie', opsCookie)
+        .set('X-IdentityHub-Client', 'true')
+        .send({
+          currentPassword: password,
+          newPassword: intermediatePassword,
+          confirmPassword: intermediatePassword,
+          otpCode: '111111',
+        });
+      expect(wrongOtpPw.status).toBe(401);
+
+      const selfPwChange = await request(app)
+        .patch('/admin/auth/password')
+        .set('Cookie', opsCookie)
+        .set('X-IdentityHub-Client', 'true')
+        .send({
+          currentPassword: password,
+          newPassword: intermediatePassword,
+          confirmPassword: intermediatePassword,
+          otpCode: pwOtp,
+        });
+      expect(selfPwChange.status).toBe(200);
 
       // 4) Superadmin Forgot / Reset password revokes existing sessions
       const rawReset = generateSecureToken(32);

@@ -13,11 +13,32 @@ export const updateProfileSchema = z.object({
     .optional(),
 });
 
+export const otpCodeSchema = z
+  .string()
+  .trim()
+  .regex(/^\d{6}$/, 'Verification OTP code must be 6 digits');
+
+export const sendUserEmailOtpSchema = z.object({
+  newEmail: z.string().trim().email('Valid new email address is required'),
+  currentPassword: z.string().min(1, 'Current password is required'),
+});
+
+export const changeUserEmailSchema = z.object({
+  newEmail: z.string().trim().email('Valid new email address is required'),
+  currentPassword: z.string().min(1, 'Current password is required'),
+  otpCode: otpCodeSchema,
+});
+
+export const sendUserPasswordOtpSchema = z.object({
+  currentPassword: z.string().min(1, 'Current password is required'),
+});
+
 export const changePasswordSchema = z
   .object({
     currentPassword: z.string().min(1, 'Current password is required'),
     newPassword: passwordSchema,
     confirmPassword: z.string(),
+    otpCode: otpCodeSchema,
   })
   .refine((data) => data.newPassword === data.confirmPassword, {
     message: 'New passwords do not match',

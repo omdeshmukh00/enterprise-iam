@@ -76,8 +76,18 @@ export const loginRateLimiter = createRateLimiter({
   },
 });
 
-export const apiRateLimiter = createRateLimiter({
+const baseApiRateLimiter = createRateLimiter({
   windowSeconds: env.API_RATE_LIMIT_WINDOW_SECONDS,
-  maxRequests: env.API_RATE_LIMIT_MAX_REQUESTS,
+  maxRequests:
+    env.NODE_ENV === 'development'
+      ? Math.max(env.API_RATE_LIMIT_MAX_REQUESTS, 1000)
+      : env.API_RATE_LIMIT_MAX_REQUESTS,
   prefix: 'api',
 });
+
+export const apiRateLimiter = (req: Request, res: Response, next: NextFunction) => {
+  if (req.path === '/health' || req.path === '/ready') {
+    return next();
+  }
+  return baseApiRateLimiter(req, res, next);
+};

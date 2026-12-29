@@ -13,7 +13,10 @@ import {
   superAdminTotpDisableSchema,
   superAdminForgotPasswordSchema,
   superAdminResetPasswordSchema,
+  sendOwnSuperAdminEmailOtpSchema,
   changeOwnSuperAdminEmailSchema,
+  sendOwnSuperAdminPasswordOtpSchema,
+  changeOwnSuperAdminPasswordSchema,
 } from '../validators/admin.schema.js';
 
 const router: Router = Router();
@@ -44,11 +47,29 @@ router.post(
   validate(superAdminTotpDisableSchema),
   SuperAdminController.disableTotp
 );
+router.post(
+  '/email/otp',
+  authenticateSuperAdmin,
+  validate(sendOwnSuperAdminEmailOtpSchema),
+  SuperAdminController.sendOwnEmailOtp
+);
 router.patch(
   '/email',
   authenticateSuperAdmin,
   validate(changeOwnSuperAdminEmailSchema),
   SuperAdminController.changeOwnEmail
+);
+router.post(
+  '/password/otp',
+  authenticateSuperAdmin,
+  validate(sendOwnSuperAdminPasswordOtpSchema),
+  SuperAdminController.sendOwnPasswordOtp
+);
+router.patch(
+  '/password',
+  authenticateSuperAdmin,
+  validate(changeOwnSuperAdminPasswordSchema),
+  SuperAdminController.changeOwnPassword
 );
 router.post('/logout', authenticateSuperAdmin, SuperAdminController.logout);
 router.get('/me', authenticateSuperAdmin, SuperAdminController.getMe);

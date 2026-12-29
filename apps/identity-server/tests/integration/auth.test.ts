@@ -3,9 +3,12 @@ import request from 'supertest';
 import app from '../../src/app.js';
 import { prisma } from '../../src/config/database.js';
 import { ResilientStore } from '../../src/db/resilientStore.js';
+import { hashToken } from '../../src/utils/tokens.js';
 
 describe('Authentication & Session Integration Tests', () => {
-  const testEmail = `testuser_${Date.now()}@example.com`;
+  const ts = Date.now();
+  const initialTestEmail = `testuser_${ts}@example.com`;
+  let testEmail = initialTestEmail;
   const testPassword = 'StrongPassword123!';
   let rawVerificationToken: string;
   let sessionCookie: string;
@@ -227,9 +230,14 @@ describe('Authentication & Session Integration Tests', () => {
       expect(res.body.data.activity.length).toBeGreaterThan(0);
     });
 
-    it('should change user password successfully', async () => {
+    it('should require valid OTP before changing email or password, then succeed with OTP verification', async () => {
+      const meRes = await request(app).get('/users/me').set('Cookie', sessionCookie);
+      expect(meRes.status).toBe(200);
+      const userId = meRes.body.data.user.id as string;
+
+      // 1) Password change without OTP is rejected (400 validation)
       const newPassword = 'NewStrongPassword123!';
-      const res = await request(app)
+      const missingOtpRes = await request(app)
         .patch('/users/me/password')
         .set('Cookie', sessionCookie)
         .set('X-IdentityHub-Client', 'true')
@@ -238,11 +246,101 @@ describe('Authentication & Session Integration Tests', () => {
           newPassword,
           confirmPassword: newPassword,
         });
+      expect(missingOtpRes.status).toBe(400);
 
+      // Issue real password change OTP via API
+      const pwOtpReq = await request(app)
+        .post('/users/me/password/otp')
+        .set('Cookie', sessionCookie)
+        .set('X-IdentityHub-Client', 'true')
+        .send({ currentPassword: testPassword });
+      expect(pwOtpReq.status).toBe(200);
+
+      const storedPwOtp = await ResilientStore.loginOtps.findLatestUnusedForEmail(
+        `user-password-change:${userId}`
+      );
+      expect(storedPwOtp).not.toBeNull();
+
+      const pwOtpCode = '718293';
+      await ResilientStore.loginOtps.invalidateAndCreate(
+        `user-password-change:${userId}`,
+        hashToken(pwOtpCode),
+        new Date(Date.now() + 10 * 60_000)
+      );
+
+      // Wrong OTP returns 401
+      const wrongPwOtp = await request(app)
+        .patch('/users/me/password')
+        .set('Cookie', sessionCookie)
+        .set('X-IdentityHub-Client', 'true')
+        .send({
+          currentPassword: testPassword,
+          newPassword,
+          confirmPassword: newPassword,
+          otpCode: '000000',
+        });
+      expect(wrongPwOtp.status).toBe(401);
+
+      // Correct OTP updates password
+      const res = await request(app)
+        .patch('/users/me/password')
+        .set('Cookie', sessionCookie)
+        .set('X-IdentityHub-Client', 'true')
+        .send({
+          currentPassword: testPassword,
+          newPassword,
+          confirmPassword: newPassword,
+          otpCode: pwOtpCode,
+        });
       expect(res.status).toBe(200);
       expect(res.body.success).toBe(true);
 
-      // Verify login with new password works
+      // 2) Account email change also requires valid OTP sent to new email
+      const nextEmail = `testuser_renamed_${ts}@example.com`;
+      const emailOtpReq = await request(app)
+        .post('/users/me/email/otp')
+        .set('Cookie', sessionCookie)
+        .set('X-IdentityHub-Client', 'true')
+        .send({ newEmail: nextEmail, currentPassword: newPassword });
+      expect(emailOtpReq.status).toBe(200);
+
+      const storedEmailOtp = await ResilientStore.loginOtps.findLatestUnusedForEmail(
+        `user-email-change:${userId}:${nextEmail}`
+      );
+      expect(storedEmailOtp).not.toBeNull();
+
+      const emailOtpCode = '492817';
+      await ResilientStore.loginOtps.invalidateAndCreate(
+        `user-email-change:${userId}:${nextEmail}`,
+        hashToken(emailOtpCode),
+        new Date(Date.now() + 10 * 60_000)
+      );
+
+      const wrongEmailOtp = await request(app)
+        .patch('/users/me/email')
+        .set('Cookie', sessionCookie)
+        .set('X-IdentityHub-Client', 'true')
+        .send({
+          newEmail: nextEmail,
+          currentPassword: newPassword,
+          otpCode: '999999',
+        });
+      expect(wrongEmailOtp.status).toBe(401);
+
+      const changeEmailRes = await request(app)
+        .patch('/users/me/email')
+        .set('Cookie', sessionCookie)
+        .set('X-IdentityHub-Client', 'true')
+        .send({
+          newEmail: nextEmail,
+          currentPassword: newPassword,
+          otpCode: emailOtpCode,
+        });
+      expect(changeEmailRes.status).toBe(200);
+      expect(changeEmailRes.body.data.user.email).toBe(nextEmail);
+      testEmail = nextEmail;
+
+      // Verify login with new email + new password works
       const loginRes = await request(app).post('/auth/login').send({
         email: testEmail,
         password: newPassword,
