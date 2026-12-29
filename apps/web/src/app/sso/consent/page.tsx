@@ -3,7 +3,7 @@
 import React, { useEffect, useState, Suspense } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { AlertCircle, Check, Loader2 } from 'lucide-react';
-import { IdentityHubMark } from '@identityhub/ui';
+import { IdentityHubMark, toSafeImageSrc } from '@identityhub/ui';
 import { api, type OrgBranding } from '@/lib/api';
 import { useAuth } from '@/context/AuthContext';
 
@@ -115,11 +115,11 @@ function ConsentContent() {
       >
         <div className="p-7 space-y-5">
           <div className="text-center space-y-1.5">
-            {branding?.logoUrl ? (
+            {toSafeImageSrc(branding?.logoUrl) ? (
               // eslint-disable-next-line @next/next/no-img-element
               <img
-                src={branding.logoUrl}
-                alt={branding.name}
+                src={toSafeImageSrc(branding?.logoUrl)!}
+                alt={branding?.name || clientId}
                 className="w-10 h-10 rounded-xl object-cover mx-auto border border-[#E4E4E7]"
               />
             ) : (

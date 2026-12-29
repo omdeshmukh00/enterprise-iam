@@ -104,6 +104,30 @@ export interface AdminAuditLog {
 }
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+let cachedCsrfToken: string | null = null;
+let csrfPromise: Promise<string | null> | null = null;
+
+async function getCsrfToken(forceRefresh = false): Promise<string | null> {
+  if (cachedCsrfToken && !forceRefresh) return cachedCsrfToken;
+  if (!forceRefresh && csrfPromise) return csrfPromise;
+  csrfPromise = fetch('/api/idp/api/public/csrf-token', {
+    method: 'GET',
+    credentials: 'include',
+    cache: 'no-store',
+  })
+    .then(async (res) => {
+      if (!res.ok) return null;
+      const body = await res.json().catch(() => null);
+      const token = (body?.data?.csrfToken as string) || null;
+      cachedCsrfToken = token;
+      return token;
+    })
+    .catch(() => null)
+    .finally(() => {
+      csrfPromise = null;
+    });
+  return csrfPromise;
+}
 
 export class ApiError extends Error {
   public readonly status: number;
@@ -116,7 +140,7 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
+async function request<T>(endpoint: string, options: RequestInit = {}, retriedCsrf = false): Promise<T> {
   const method = (options.method || 'GET').toUpperCase();
   const headers = new Headers(options.headers || {});
   headers.set('Accept', 'application/json');
@@ -125,6 +149,10 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
   }
   if (MUTATING_METHODS.has(method)) {
     headers.set('X-IdentityHub-Client', 'true');
+    if (!headers.has('X-CSRF-Token')) {
+      const csrf = await getCsrfToken(false);
+      if (csrf) headers.set('X-CSRF-Token', csrf);
+    }
   }
 
   const res = await fetch(`/api/idp${endpoint}`, {
@@ -136,6 +164,13 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
   });
 
   const payload = await res.json().catch(() => null);
+  if (res.status === 403 && payload?.error?.code === 'CSRF_INVALID_TOKEN' && !retriedCsrf) {
+    const fresh = await getCsrfToken(true);
+    if (fresh) {
+      headers.set('X-CSRF-Token', fresh);
+      return request<T>(endpoint, { ...options, headers }, true);
+    }
+  }
   if (!payload || !res.ok || payload.success === false) {
     throw new ApiError(
       payload?.error?.message || payload?.message || `HTTP ${res.status}`,

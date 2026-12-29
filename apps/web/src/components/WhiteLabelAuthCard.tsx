@@ -101,6 +101,7 @@ export function WhiteLabelAuthCard() {
     const q = new URLSearchParams();
     if (clientId) q.set('client_id', clientId);
     if (appname) q.set('appname', appname);
+    if (appId) q.set('app_id', appId);
     if (orgSlug) q.set('org', orgSlug);
     if (returnTo) q.set('return_to', returnTo);
     const qs = q.toString();
@@ -133,6 +134,7 @@ export function WhiteLabelAuthCard() {
         title={branding.loginTitle}
         subtitle={branding.loginSubtitle || 'Welcome back! Please sign in to continue.'}
         authConfig={branding.authConfig}
+        accessMode={branding.accessMode}
         allowSignup={branding.allowSignup ?? true}
         allowForgotPassword={branding.allowForgotPassword ?? true}
         signupHref={signupHref}
@@ -191,6 +193,7 @@ export function WhiteLabelAuthCard() {
             if (returnTo && isSafeReturnTo(returnTo)) q.set('return_to', returnTo);
             if (clientId) q.set('client_id', clientId);
             if (appname) q.set('appname', appname);
+            if (appId) q.set('app_id', appId);
             if (orgSlug) q.set('org', orgSlug);
             if (typeof window !== 'undefined' && window.location.pathname === '/sso/login') {
               q.set('login_path', '/sso/login');

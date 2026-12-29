@@ -141,10 +141,35 @@ function createServiceServer(service: DemoAppConfig) {
     const session = readJsonCookie<DemoSessionPayload>(req, service.sessionCookie);
     const cookieHeader = req.headers.cookie || '';
     if (cookieHeader) {
+      let mergedCookieHeader = cookieHeader;
+      let csrfToken = '';
+      try {
+        const csrfRes = await fetch(`${IDP_URL}/api/public/csrf-token`, {
+          headers: { Cookie: cookieHeader },
+        });
+        if (csrfRes.ok) {
+          const csrfJson = (await csrfRes.json().catch(() => ({}))) as { data?: { csrfToken?: string } };
+          csrfToken = csrfJson?.data?.csrfToken || '';
+          const setCookies =
+            typeof (csrfRes.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie === 'function'
+              ? (csrfRes.headers as unknown as { getSetCookie: () => string[] }).getSetCookie()
+              : [];
+          if (setCookies.length > 0) {
+            const cookiePairs = setCookies
+              .map((line) => line.split(';')[0]?.trim())
+              .filter(Boolean);
+            mergedCookieHeader = [cookieHeader, ...cookiePairs].filter(Boolean).join('; ');
+          }
+        }
+      } catch {
+        // Fallback best-effort
+      }
+
       await fetch(`${IDP_URL}/auth/logout-all`, {
         method: 'POST',
         headers: {
-          Cookie: cookieHeader,
+          Cookie: mergedCookieHeader,
+          ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {}),
           'X-IdentityHub-Client': 'true',
         },
       }).catch(() => {});

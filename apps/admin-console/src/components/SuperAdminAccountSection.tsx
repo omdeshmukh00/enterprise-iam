@@ -2,7 +2,7 @@
 
 import React, { useState } from 'react';
 import { Check, Copy, KeyRound, Loader2, Mail, ShieldCheck, Smartphone } from 'lucide-react';
-import { useToast } from '@identityhub/ui';
+import { toSafeImageSrc, useToast } from '@identityhub/ui';
 import { adminApi, type SuperAdminProfile } from '@/lib/api';
 
 interface SuperAdminAccountSectionProps {
@@ -454,7 +454,7 @@ export function SuperAdminAccountSection({
             <div className="flex flex-col sm:flex-row gap-4 items-center">
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img
-                src={setupData.qrCodeDataUrl}
+                src={toSafeImageSrc(setupData.qrCodeDataUrl) || ''}
                 alt="Superadmin TOTP QR Code"
                 className="w-36 h-36 rounded-xl border border-[#E4E4E7] bg-white p-1.5 shrink-0"
               />

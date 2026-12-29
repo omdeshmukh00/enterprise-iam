@@ -12,7 +12,7 @@ import {
   Mail,
   Smartphone,
 } from 'lucide-react';
-import { IdentityHubMark } from '@identityhub/ui';
+import { IdentityHubMark, toSafeImageSrc } from '@identityhub/ui';
 import { api, type OrgBranding, type TotpSetupPayload } from '@/lib/api';
 import { TotpEnrollmentCard } from '@/components/TotpEnrollmentCard';
 
@@ -20,8 +20,10 @@ function SignupContent() {
   const searchParams = useSearchParams();
   const clientId = searchParams.get('client_id') || '';
   const appname = searchParams.get('appname') || '';
+  const appId = searchParams.get('app_id') || '';
   const orgSlug = searchParams.get('org') || '';
   const returnTo = searchParams.get('return_to') || '';
+  const inviteToken = searchParams.get('invite') || searchParams.get('invite_token') || '';
 
   const [branding, setBranding] = useState<OrgBranding | null>(null);
   const [firstName, setFirstName] = useState('');
@@ -38,18 +40,20 @@ function SignupContent() {
   const [isSuccess, setIsSuccess] = useState(false);
   const [totpSetup, setTotpSetup] = useState<TotpSetupPayload | null>(null);
   const [totpConfirmed, setTotpConfirmed] = useState(false);
+  const [waitlistJoinedMsg, setWaitlistJoinedMsg] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!clientId && !appname && !orgSlug) return;
+    if (!clientId && !appname && !orgSlug && !appId) return;
     api.public
       .getBranding({
         org: orgSlug || undefined,
         clientId: clientId || undefined,
         appname: appname || undefined,
+        appId: appId || undefined,
       })
       .then((res) => setBranding(res.branding))
       .catch(() => {});
-  }, [clientId, appname, orgSlug]);
+  }, [clientId, appname, orgSlug, appId]);
 
   const primaryColor = branding?.buttonColor || branding?.primaryColor || '#6C47FF';
   const radius = branding?.borderRadius || '12px';
@@ -94,6 +98,10 @@ function SignupContent() {
         password,
         confirmPassword,
         setupTotp,
+        ...(inviteToken ? { inviteToken } : {}),
+        ...(clientId ? { clientId } : {}),
+        ...(appname ? { appname } : {}),
+        ...(appId ? { appId } : {}),
       });
       setTotpSetup(res.totpSetup ?? null);
       setIsSuccess(true);
@@ -104,14 +112,145 @@ function SignupContent() {
     }
   };
 
-  if (branding && branding.allowSignup === false) {
+  const handleWaitlistSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setIsLoading(true);
+    try {
+      const res = await api.public.joinWaitlist({
+        email: email.trim(),
+        firstName: firstName.trim() || null,
+        lastName: lastName.trim() || null,
+        ...(clientId ? { clientId } : {}),
+        ...(appname ? { appname } : {}),
+        ...(appId ? { appId } : {}),
+      });
+      setWaitlistJoinedMsg(res.message);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to join waitlist.');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  if (branding && branding.accessMode === 'WAITLIST' && !inviteToken) {
+    return (
+      <div
+        className="min-h-screen application-grid-background flex items-center justify-center p-4 sm:p-8"
+        style={branding.backgroundColor ? { backgroundColor: branding.backgroundColor } : undefined}
+      >
+        <div
+          className="w-full max-w-[420px] bg-white border border-[#E4E4E7] shadow-sm overflow-hidden"
+          style={{ borderRadius: radius }}
+        >
+          <div className="p-7 space-y-5">
+            <div className="text-center space-y-1.5">
+              {toSafeImageSrc(branding.logoUrl) ? (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img
+                  src={toSafeImageSrc(branding.logoUrl)!}
+                  alt={branding.name}
+                  className="w-10 h-10 rounded-xl object-cover mx-auto mb-2 border border-[#E4E4E7]"
+                />
+              ) : (
+                <IdentityHubMark className="w-11 h-11 mx-auto mb-2" />
+              )}
+              <h1 className="text-lg font-semibold text-[#18181B]">
+                Join the {branding.name} waitlist
+              </h1>
+              <p className="text-xs text-[#71717A]">
+                Public sign-ups are currently closed. Enter your email to request early access.
+              </p>
+            </div>
+
+            {error && (
+              <div className="p-3 rounded-lg bg-red-50 border border-red-200 flex items-start gap-2 text-xs text-[#DC2626]">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{error}</span>
+              </div>
+            )}
+
+            {waitlistJoinedMsg ? (
+              <div className="text-center space-y-4 py-2">
+                <div className="w-11 h-11 rounded-full bg-emerald-50 border border-emerald-200 text-[#16A34A] flex items-center justify-center mx-auto">
+                  <CheckCircle2 className="w-6 h-6" />
+                </div>
+                <p className="text-xs text-[#18181B]">{waitlistJoinedMsg}</p>
+                <Link
+                  href={loginHref}
+                  className="w-full py-2.5 rounded-lg text-white text-xs font-semibold inline-flex items-center justify-center"
+                  style={{ backgroundColor: primaryColor }}
+                >
+                  Back to Sign in
+                </Link>
+              </div>
+            ) : (
+              <form onSubmit={handleWaitlistSubmit} className="space-y-3.5">
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <label className="text-xs font-medium text-[#18181B]">First name</label>
+                    <input
+                      type="text"
+                      value={firstName}
+                      onChange={(e) => setFirstName(e.target.value)}
+                      placeholder="Optional"
+                      className="w-full px-3 py-2 rounded-lg border border-[#E4E4E7] text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-xs font-medium text-[#18181B]">Last name</label>
+                    <input
+                      type="text"
+                      value={lastName}
+                      onChange={(e) => setLastName(e.target.value)}
+                      placeholder="Optional"
+                      className="w-full px-3 py-2 rounded-lg border border-[#E4E4E7] text-xs"
+                    />
+                  </div>
+                </div>
+                <div className="space-y-1">
+                  <label className="text-xs font-medium text-[#18181B]">Email address</label>
+                  <input
+                    type="email"
+                    required
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="name@company.com"
+                    className="w-full px-3 py-2 rounded-lg border border-[#E4E4E7] text-xs"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={isLoading}
+                  className="w-full py-2.5 px-4 rounded-lg text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-60"
+                  style={{ backgroundColor: primaryColor }}
+                >
+                  {isLoading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>Join waitlist</span>
+                </button>
+              </form>
+            )}
+          </div>
+          <div className="px-6 py-3 border-t border-[#E4E4E7] bg-[#FAFAFA] text-center text-xs text-[#71717A]">
+            Already invited or approved?{' '}
+            <Link href={loginHref} className="font-semibold hover:underline" style={{ color: primaryColor }}>
+              Sign in
+            </Link>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (branding && (branding.allowSignup === false || (branding.accessMode === 'INVITE_ONLY' && !inviteToken))) {
     return (
       <div className="min-h-screen application-grid-background flex items-center justify-center p-4">
         <div className="w-full max-w-[400px] bg-white border border-[#E4E4E7] rounded-[14px] p-7 text-center space-y-4 shadow-sm">
-          <h1 className="text-lg font-semibold text-[#18181B]">Public sign-up disabled</h1>
+          <h1 className="text-lg font-semibold text-[#18181B]">
+            {branding.accessMode === 'INVITE_ONLY' ? 'Invite-only application' : 'Public sign-up disabled'}
+          </h1>
           <p className="text-xs text-[#71717A]">
-            {branding.name} requires an organization invitation from an administrator before signing
-            in.
+            {branding.name} requires an administrator invitation before new users can join.
           </p>
           <Link
             href={loginHref}
@@ -136,11 +275,11 @@ function SignupContent() {
       >
         <div className="p-7 space-y-5">
           <div className="text-center space-y-1.5">
-            {branding?.logoUrl ? (
+            {toSafeImageSrc(branding?.logoUrl) ? (
               // eslint-disable-next-line @next/next/no-img-element
               <img
-                src={branding.logoUrl}
-                alt={branding.name}
+                src={toSafeImageSrc(branding?.logoUrl)!}
+                alt={branding?.name || 'IdentityHub'}
                 className="w-10 h-10 rounded-xl object-cover mx-auto mb-2 border border-[#E4E4E7]"
               />
             ) : (

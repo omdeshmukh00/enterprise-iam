@@ -2,6 +2,7 @@
 
 import React, { useState } from 'react';
 import type { TotpSetupPayload } from '@/lib/api';
+import { toSafeImageSrc } from '@identityhub/ui';
 import { Check, Copy, Loader2, ShieldCheck, Smartphone, ArrowRight } from 'lucide-react';
 
 export function TotpEnrollmentCard({
@@ -65,7 +66,11 @@ export function TotpEnrollmentCard({
       <div className="flex justify-center">
         <div className="p-3 bg-white rounded-xl border border-slate-200/80 shadow-sm">
           {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img src={setupData.qrCodeDataUrl} alt="TOTP QR Code" className="w-40 h-40" />
+          <img
+            src={toSafeImageSrc(setupData.qrCodeDataUrl) || ''}
+            alt="TOTP QR Code"
+            className="w-40 h-40"
+          />
         </div>
       </div>
 
