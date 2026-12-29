@@ -85,7 +85,7 @@ export default function LandingPage() {
         <div className="max-w-6xl mx-auto px-5 sm:px-6 h-16 flex items-center justify-between gap-4">
           <div className="flex items-center gap-7">
             <Link href="/" className="flex items-center">
-              <IdentityHubWordmark className="h-7 w-auto" />
+              <IdentityHubWordmark className="h-10 w-auto" />
             </Link>
 
             <nav className="hidden md:flex items-center gap-6 text-xs font-medium text-[#71717A]">
