@@ -1,23 +1,36 @@
 import nodemailer, { Transporter } from 'nodemailer';
-import dotenv from 'dotenv';
 import { env } from '../config/env.js';
 import { logger } from '../utils/logger.js';
 
+let cachedTransporter: Transporter | null = null;
+let cachedTransporterKey = '';
+
 export class EmailService {
   private static getTransporter(): Transporter {
-    dotenv.config({ override: true });
     const user = (process.env.SMTP_USER || env.SMTP_USER || '').trim();
     const pass = (process.env.SMTP_PASSWORD || env.SMTP_PASSWORD || '').replace(/\s+/g, '').replace(/"/g, '');
+    const host = process.env.SMTP_HOST || env.SMTP_HOST || 'smtp.gmail.com';
+    const port = parseInt(process.env.SMTP_PORT || String(env.SMTP_PORT) || '587', 10);
+    const secure = (process.env.SMTP_SECURE || String(env.SMTP_SECURE)) === 'true';
+    const key = `${host}:${port}:${secure}:${user}`;
 
-    return nodemailer.createTransport({
-      host: process.env.SMTP_HOST || env.SMTP_HOST || 'smtp.gmail.com',
-      port: parseInt(process.env.SMTP_PORT || String(env.SMTP_PORT) || '587', 10),
-      secure: (process.env.SMTP_SECURE || String(env.SMTP_SECURE)) === 'true',
+    if (cachedTransporter && cachedTransporterKey === key) {
+      return cachedTransporter;
+    }
+
+    cachedTransporterKey = key;
+    cachedTransporter = nodemailer.createTransport({
+      pool: true,
+      maxConnections: 3,
+      host,
+      port,
+      secure,
       auth: user && pass ? { user, pass } : undefined,
       connectionTimeout: 4000,
       greetingTimeout: 4000,
       socketTimeout: 6000,
     });
+    return cachedTransporter;
   }
 
   /**

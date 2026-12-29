@@ -1,0 +1,93 @@
+const RELATED_NAMESPACES: Record<string, string[]> = {
+  users: ['users', 'sessions', 'memberships', 'oauth_consents', 'audit_logs'],
+  superadmin_users: ['superadmin_users', 'superadmin_sessions', 'audit_logs'],
+  sessions: ['sessions'],
+  superadmin_sessions: ['superadmin_sessions'],
+  applications: [
+    'applications',
+    'application_environments',
+    'application_authentication_configs',
+    'application_brandings',
+    'oauth_clients',
+  ],
+  application_environments: ['application_environments', 'applications'],
+  application_authentication_configs: ['application_authentication_configs', 'application_brandings', 'applications'],
+  application_brandings: ['application_brandings', 'applications'],
+  organizations: [
+    'organizations',
+    'memberships',
+    'services',
+    'oauth_clients',
+    'application_brandings',
+    'applications',
+  ],
+  memberships: ['memberships', 'service_accesses', 'applications'],
+  oauth_clients: ['oauth_clients', 'oauth_consents', 'services', 'application_credentials', 'application_brandings', 'applications'],
+  services: ['services', 'service_accesses', 'applications'],
+  service_accesses: ['service_accesses', 'applications'],
+  application_credentials: ['application_credentials'],
+  oauth_consents: ['oauth_consents'],
+  application_sessions: ['application_sessions'],
+  mfa_enrollments: ['mfa_enrollments'],
+  audit_logs: ['audit_logs', 'oauth_consents'],
+};
+
+interface CacheEntry {
+  value: unknown;
+  expiresAt: number;
+}
+
+const MAX_KEYS_PER_NAMESPACE = 500;
+const store = new Map<string, Map<string, CacheEntry>>();
+
+function cacheEnabled(): boolean {
+  return process.env.VITEST !== 'true' && process.env.NODE_ENV !== 'test';
+}
+
+export const ReadCache = {
+  isEnabled(): boolean {
+    return cacheEnabled();
+  },
+
+  get<T>(namespace: string, key: string): T | undefined {
+    if (!cacheEnabled()) return undefined;
+    const ns = store.get(namespace);
+    if (!ns) return undefined;
+    const entry = ns.get(key);
+    if (!entry) return undefined;
+    if (Date.now() > entry.expiresAt) {
+      ns.delete(key);
+      return undefined;
+    }
+    return entry.value as T;
+  },
+
+  set<T>(namespace: string, key: string, value: T, ttlMs = 15_000): void {
+    if (!cacheEnabled() || value === null || value === undefined) return;
+    let ns = store.get(namespace);
+    if (!ns) {
+      ns = new Map<string, CacheEntry>();
+      store.set(namespace, ns);
+    }
+    if (ns.size >= MAX_KEYS_PER_NAMESPACE) {
+      const oldestKey = ns.keys().next().value;
+      if (oldestKey !== undefined) ns.delete(oldestKey);
+    }
+    ns.set(key, { value, expiresAt: Date.now() + ttlMs });
+  },
+
+  invalidateNamespace(namespace: string): void {
+    store.delete(namespace);
+  },
+
+  invalidateRelated(collection: string): void {
+    const targets = RELATED_NAMESPACES[collection] || [collection];
+    for (const target of targets) {
+      store.delete(target);
+    }
+  },
+
+  clearAll(): void {
+    store.clear();
+  },
+};

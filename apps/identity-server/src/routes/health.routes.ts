@@ -3,6 +3,7 @@ import { checkDatabaseConnection } from '../config/database.js';
 import { checkMongoHealth, checkPostgresHealth } from '../db/mongo.js';
 import { getLastSyncAt } from '../db/syncManager.js';
 import { getPendingSyncCount, ResilientStore } from '../db/resilientStore.js';
+import { ReadCache } from '../db/readCache.js';
 import { EmailService } from '../services/email.service.js';
 import { env } from '../config/env.js';
 
@@ -21,7 +22,18 @@ router.get('/health', (_req: Request, res: Response) => {
  * GET /api/health
  * Live status, latency, failover mode, and persistent sync telemetry for PostgreSQL + MongoDB.
  */
-router.get('/api/health', async (_req: Request, res: Response) => {
+router.get('/api/health', async (req: Request, res: Response) => {
+  const bypassCache = req.query.fresh === 'true' || req.query.fresh === '1';
+  if (!bypassCache && ReadCache.isEnabled() && getPendingSyncCount() === 0) {
+    const cached = ReadCache.get<{ statusCode: number; body: Record<string, unknown> }>(
+      'system_health',
+      'latest'
+    );
+    if (cached) {
+      return res.status(cached.statusCode).json(cached.body);
+    }
+  }
+
   await ResilientStore.sync.ensureHydrated();
 
   const [postgres, mongodb] = await Promise.all([
@@ -38,8 +50,9 @@ router.get('/api/health', async (_req: Request, res: Response) => {
   const anyDatabaseHealthy = postgres.healthy || mongodb.healthy;
   const currentPrimary = postgres.healthy ? 'postgresql' : 'mongodb';
   const failoverMode = !postgres.healthy && mongodb.healthy;
+  const statusCode = anyDatabaseHealthy ? 200 : 503;
 
-  res.status(anyDatabaseHealthy ? 200 : 503).json({
+  const body = {
     success: anyDatabaseHealthy,
     service: 'identity-server',
     version: env.APP_VERSION,
@@ -53,7 +66,13 @@ router.get('/api/health', async (_req: Request, res: Response) => {
       mongodb,
     },
     timestamp: new Date().toISOString(),
-  });
+  };
+
+  if (ReadCache.isEnabled() && anyDatabaseHealthy && pendingCount === 0) {
+    ReadCache.set('system_health', 'latest', { statusCode, body }, 2500);
+  }
+
+  return res.status(statusCode).json(body);
 });
 
 router.get('/ready', async (_req: Request, res: Response) => {

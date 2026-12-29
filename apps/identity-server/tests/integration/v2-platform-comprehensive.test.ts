@@ -5,6 +5,7 @@ import { prisma } from '../../src/config/database.js';
 import { getMongoDb } from '../../src/db/mongo.js';
 import {
   ResilientStore,
+  flushInFlightMirrors,
   getPendingSyncCount,
   resetPostgresCircuitBreaker,
   setResilientTimeouts,
@@ -562,19 +563,23 @@ describe('IdentityHub V2 — Comprehensive Platform, Dual-Role, SDK, SSO & Resil
       userFindSpy.mockRestore();
       appCreateSpy.mockRestore();
       sessCreateSpy.mockRestore();
-      resetPostgresCircuitBreaker();
       setResilientTimeouts({ readMs: 5000, writeMs: 8000 });
+      await flushInFlightMirrors();
+      resetPostgresCircuitBreaker();
     }
 
     // Trigger recovery replay cleanly
     const replayRes = await triggerSyncReplay();
     expect(replayRes.replayed).toBeGreaterThanOrEqual(0);
+    await flushInFlightMirrors();
 
     // Clean up failover user cleanly
     const db = await getMongoDb();
     if (db) {
       await db.collection('users').deleteMany({ email: failoverEmail });
-      await db.collection('database_sync_queue').deleteMany({ status: 'PENDING' });
+      await db.collection('database_sync_queue').deleteMany({
+        status: { $in: ['PENDING', 'CONFLICT'] },
+      });
     }
     try {
       await prisma.user.deleteMany({ where: { email: failoverEmail } });

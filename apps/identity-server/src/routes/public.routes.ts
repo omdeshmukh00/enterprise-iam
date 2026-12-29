@@ -1,5 +1,6 @@
 import { Router, Request, Response, NextFunction } from 'express';
-import { ResilientStore } from '../db/resilientStore.js';
+import { getPendingSyncCount, ResilientStore } from '../db/resilientStore.js';
+import { ReadCache } from '../db/readCache.js';
 
 const router: Router = Router();
 
@@ -15,6 +16,17 @@ router.get('/branding', async (req: Request, res: Response, next: NextFunction) 
       (typeof req.query.appname === 'string' && req.query.appname.trim()) ||
       '';
     const appIdParam = typeof req.query.app_id === 'string' ? req.query.app_id.trim() : '';
+    const cacheKey = `public:${orgSlug}:${clientIdentifier}:${appIdParam}`;
+
+    if (ReadCache.isEnabled() && getPendingSyncCount() === 0) {
+      const cachedBranding = ReadCache.get<Record<string, unknown>>('application_brandings', cacheKey);
+      if (cachedBranding) {
+        return res.status(200).json({
+          success: true,
+          data: { branding: cachedBranding },
+        });
+      }
+    }
 
     const client = clientIdentifier
       ? await ResilientStore.oauthClients.findByClientIdOrAppname(clientIdentifier)
@@ -67,36 +79,42 @@ router.get('/branding', async (req: Request, res: Response, next: NextFunction) 
 
     const activeOrg = organization && organization.isActive ? organization : null;
 
+    const brandingPayload = {
+      organizationId: activeOrg ? activeOrg.id : null,
+      applicationId: application?.id ?? null,
+      slug: activeOrg ? activeOrg.slug : null,
+      name: activeOrg ? activeOrg.name : resolvedName,
+      logoUrl: brandingDoc?.logoUrl ?? (activeOrg ? activeOrg.logoUrl : application?.logoUrl) ?? null,
+      faviconUrl: brandingDoc?.faviconUrl ?? null,
+      primaryColor:
+        brandingDoc?.primaryColor || (activeOrg ? activeOrg.primaryColor : '#6C47FF'),
+      buttonColor:
+        brandingDoc?.buttonColor || brandingDoc?.primaryColor || (activeOrg ? activeOrg.primaryColor : '#6C47FF'),
+      backgroundColor: brandingDoc?.backgroundColor || '#F6F6F6',
+      borderRadius: brandingDoc?.borderRadius || '12px',
+      loginTitle:
+        brandingDoc?.cardTitle ||
+        (activeOrg && activeOrg.loginTitle) ||
+        `Sign in to ${resolvedName}`,
+      loginSubtitle: brandingDoc?.cardSubtitle || 'Welcome back! Please sign in to continue.',
+      requireMfa: Boolean(activeOrg ? activeOrg.requireMfa : appAuthCfg?.mfaRequired),
+      allowSignup: brandingDoc?.allowSignup ?? true,
+      allowForgotPassword: brandingDoc?.allowForgotPassword ?? true,
+      authConfig,
+      clientId: client?.clientId ?? null,
+      appname: client?.appname ?? null,
+      clientName: client?.name ?? null,
+      isDefaultBranding: !(activeOrg || brandingDoc || application),
+    };
+
+    if (ReadCache.isEnabled() && getPendingSyncCount() === 0) {
+      ReadCache.set('application_brandings', cacheKey, brandingPayload, 10_000);
+    }
+
     return res.status(200).json({
       success: true,
       data: {
-        branding: {
-          organizationId: activeOrg ? activeOrg.id : null,
-          applicationId: application?.id ?? null,
-          slug: activeOrg ? activeOrg.slug : null,
-          name: activeOrg ? activeOrg.name : resolvedName,
-          logoUrl: brandingDoc?.logoUrl ?? (activeOrg ? activeOrg.logoUrl : application?.logoUrl) ?? null,
-          faviconUrl: brandingDoc?.faviconUrl ?? null,
-          primaryColor:
-            brandingDoc?.primaryColor || (activeOrg ? activeOrg.primaryColor : '#6C47FF'),
-          buttonColor:
-            brandingDoc?.buttonColor || brandingDoc?.primaryColor || (activeOrg ? activeOrg.primaryColor : '#6C47FF'),
-          backgroundColor: brandingDoc?.backgroundColor || '#F6F6F6',
-          borderRadius: brandingDoc?.borderRadius || '12px',
-          loginTitle:
-            brandingDoc?.cardTitle ||
-            (activeOrg && activeOrg.loginTitle) ||
-            `Sign in to ${resolvedName}`,
-          loginSubtitle: brandingDoc?.cardSubtitle || 'Welcome back! Please sign in to continue.',
-          requireMfa: Boolean(activeOrg ? activeOrg.requireMfa : appAuthCfg?.mfaRequired),
-          allowSignup: brandingDoc?.allowSignup ?? true,
-          allowForgotPassword: brandingDoc?.allowForgotPassword ?? true,
-          authConfig,
-          clientId: client?.clientId ?? null,
-          appname: client?.appname ?? null,
-          clientName: client?.name ?? null,
-          isDefaultBranding: !(activeOrg || brandingDoc || application),
-        },
+        branding: brandingPayload,
       },
     });
   } catch (err) {

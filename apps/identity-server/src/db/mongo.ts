@@ -82,6 +82,8 @@ async function ensureMongoIndexes(db: Db): Promise<void> {
       db.collection('superadmin_sessions').createIndex({ id: 1 }, { unique: true }),
       db.collection('superadmin_sessions').createIndex({ tokenHash: 1 }, { unique: true }),
       db.collection('superadmin_sessions').createIndex({ superAdminId: 1 }),
+      db.collection('superadmin_password_reset_tokens').createIndex({ id: 1 }, { unique: true }),
+      db.collection('superadmin_password_reset_tokens').createIndex({ tokenHash: 1 }, { unique: true }),
       db.collection('organizations').createIndex({ id: 1 }, { unique: true }),
       db.collection('organizations').createIndex({ slug: 1 }, { unique: true }),
       db.collection('memberships').createIndex({ id: 1 }, { unique: true }),

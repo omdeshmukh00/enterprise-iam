@@ -20,6 +20,7 @@ import {
   Service,
   ServiceAccess,
   Session,
+  SuperAdminPasswordResetToken,
   SuperAdminRole,
   SuperAdminSession,
   SuperAdminUser,
@@ -29,6 +30,7 @@ import {
 import { prisma } from '../config/database.js';
 import { logger } from '../utils/logger.js';
 import { getMongoCollection, markMongoHealth, markPostgresHealth } from './mongo.js';
+import { ReadCache } from './readCache.js';
 import {
   ensureSyncQueueHydrated,
   flushInFlightMirrors,
@@ -54,6 +56,7 @@ import {
 } from './failoverHelpers.js';
 
 export {
+  flushInFlightMirrors,
   getPendingSyncCount,
   getPendingSyncQueue,
   isPostgresTransientError,
@@ -87,7 +90,8 @@ export const ResilientStore = {
           const col = await getMongoCollection<User>('users');
           if (!col) return null;
           return stripMongoId(await col.findOne({ id })) as User | null;
-        }
+        },
+        { cacheKey: `id:${id}` }
       );
     },
 
@@ -101,7 +105,8 @@ export const ResilientStore = {
           const col = await getMongoCollection<User>('users');
           if (!col) return null;
           return stripMongoId(await col.findOne({ email: normalized })) as User | null;
-        }
+        },
+        { cacheKey: `email:${normalized}` }
       );
     },
 
@@ -115,7 +120,8 @@ export const ResilientStore = {
           const col = await getMongoCollection<User>('users');
           if (!col) return null;
           return stripMongoId(await col.findOne({ username: normalized })) as User | null;
-        }
+        },
+        { cacheKey: `username:${normalized}` }
       );
     },
 
@@ -128,7 +134,8 @@ export const ResilientStore = {
           const col = await getMongoCollection<User>('users');
           if (!col) return null;
           return stripMongoId(await col.findOne({ googleId })) as User | null;
-        }
+        },
+        { cacheKey: `google:${googleId}` }
       );
     },
 
@@ -186,29 +193,39 @@ export const ResilientStore = {
     },
 
     async update(id: string, patch: Partial<User>): Promise<User> {
-      const current = await this.findById(id);
-      const nextVersion = (current?.version ?? 1) + 1;
-      const updatedPatch = { ...patch, version: nextVersion, updatedAt: new Date() };
+      ReadCache.invalidateRelated('users');
+      const { version: _ignoredVer, ...cleanPatch } = patch as Record<string, unknown>;
+      const now = new Date();
 
       if (shouldTryPostgres() && !pendingSyncMap.has(`users:${id}`)) {
         const start = Date.now();
         try {
           const updated = await withTimeout(
-            prisma.user.update({ where: { id }, data: updatedPatch }),
+            prisma.user.update({
+              where: { id },
+              data: { ...cleanPatch, version: { increment: 1 }, updatedAt: now } as any,
+            }),
             writeTimeoutMs,
             'Postgres users.update'
           );
           markPostgresHealth(true, Date.now() - start);
           mirrorToMongo('users', updated);
+          ReadCache.set('users', `id:${updated.id}`, updated);
+          ReadCache.set('users', `email:${updated.email}`, updated);
           return updated;
         } catch (err) {
-          if (!isPostgresTransientError(err)) throw err;
-          handlePostgresFailure(err, 'users.update');
+          const isNotFoundInPg =
+            Boolean(err && typeof err === 'object' && (err as { code?: string }).code === 'P2025');
+          if (!isNotFoundInPg && !isPostgresTransientError(err)) throw err;
+          if (!isNotFoundInPg) handlePostgresFailure(err, 'users.update');
         }
       }
 
       const col = await getMongoCollection<User>('users');
       if (!col) throw new Error('Both PostgreSQL and MongoDB are unavailable.');
+      const existingMongo = stripMongoId(await col.findOne({ id })) as User | null;
+      const nextVersion = (existingMongo?.version ?? 1) + 1;
+      const updatedPatch = { ...cleanPatch, version: nextVersion, updatedAt: now };
       await col.updateOne({ id }, { $set: updatedPatch });
       const updated = stripMongoId(await col.findOne({ id })) as User | null;
       if (!updated) throw new Error(`User ${id} not found in MongoDB failover store.`);
@@ -221,6 +238,7 @@ export const ResilientStore = {
       const offset = options?.offset ?? 0;
       const search = options?.search?.trim();
       const status = options?.status as 'ACTIVE' | 'SUSPENDED' | undefined;
+      const cacheKey = `list:${limit}:${offset}:${status || ''}:${search || ''}`;
 
       const res = await readWithFailover(
         'users.listAll',
@@ -256,7 +274,8 @@ export const ResilientStore = {
             col.countDocuments(filter),
           ]);
           return { users: users.map((u) => stripMongoId(u) as User), total };
-        }
+        },
+        { cacheKey, ttlMs: 10_000 }
       );
       return res ?? { users: [], total: 0 };
     },
@@ -282,7 +301,8 @@ export const ResilientStore = {
             col.countDocuments({ status: 'SUSPENDED' }),
           ]);
           return { totalUsers, activeUsers, suspendedUsers };
-        }
+        },
+        { cacheKey: 'counts', ttlMs: 10_000 }
       );
       return res ?? { totalUsers: 0, activeUsers: 0, suspendedUsers: 0 };
     },
@@ -341,7 +361,8 @@ export const ResilientStore = {
           const user = stripMongoId(await usersCol.findOne({ id: session.userId })) as User | null;
           if (!user) return null;
           return { session, user };
-        }
+        },
+        { cacheKey: `token:${tokenHash}`, ttlMs: 10_000 }
       );
     },
 
@@ -363,7 +384,8 @@ export const ResilientStore = {
             .sort({ lastActiveAt: -1 })
             .toArray();
           return docs.map((d) => stripMongoId(d) as Session);
-        }
+        },
+        { cacheKey: `user:${userId}`, ttlMs: 10_000 }
       );
       return rows ?? [];
     },
@@ -393,7 +415,8 @@ export const ResilientStore = {
           const users = uCol && uIds.length > 0 ? await uCol.find({ id: { $in: uIds } }).toArray() : [];
           const uMap = new Map(users.map((u) => [u.id, { id: u.id, email: u.email, firstName: u.firstName, lastName: u.lastName }]));
           return docs.map((d) => ({ ...(stripMongoId(d) as Session), user: uMap.get(d.userId) }));
-        }
+        },
+        { cacheKey: `all:${limit}`, ttlMs: 10_000 }
       );
       return rows ?? [];
     },
@@ -425,6 +448,7 @@ export const ResilientStore = {
     },
 
     async revokeByTokenHash(tokenHash: string): Promise<boolean> {
+      ReadCache.invalidateRelated('sessions');
       const revokedAt = new Date();
       let handledByPg = false;
 
@@ -459,6 +483,7 @@ export const ResilientStore = {
     },
 
     async revokeById(sessionId: string, userId?: string): Promise<boolean> {
+      ReadCache.invalidateRelated('sessions');
       const revokedAt = new Date();
       const where: { id: string; userId?: string; revokedAt: null } = {
         id: sessionId,
@@ -494,6 +519,7 @@ export const ResilientStore = {
     },
 
     async revokeAllForUser(userId: string, exceptSessionId?: string): Promise<number> {
+      ReadCache.invalidateRelated('sessions');
       const revokedAt = new Date();
       let count = 0;
       let handledByPg = false;
@@ -548,7 +574,8 @@ export const ResilientStore = {
           const col = await getMongoCollection<SuperAdminUser>('superadmin_users');
           if (!col) return null;
           return stripMongoId(await col.findOne({ id })) as SuperAdminUser | null;
-        }
+        },
+        { cacheKey: `id:${id}` }
       );
     },
 
@@ -562,7 +589,8 @@ export const ResilientStore = {
           const col = await getMongoCollection<SuperAdminUser>('superadmin_users');
           if (!col) return null;
           return stripMongoId(await col.findOne({ email: normalized })) as SuperAdminUser | null;
-        }
+        },
+        { cacheKey: `email:${normalized}` }
       );
     },
 
@@ -576,7 +604,8 @@ export const ResilientStore = {
           if (!col) return [];
           const docs = await col.find({}).sort({ createdAt: 1 }).toArray();
           return docs.map((d) => stripMongoId(d) as SuperAdminUser);
-        }
+        },
+        { cacheKey: 'all', ttlMs: 10_000 }
       );
       return rows ?? [];
     },
@@ -599,6 +628,12 @@ export const ResilientStore = {
         lastName: data.lastName.trim(),
         role: data.role ?? 'VIEWER',
         status: data.status ?? 'ACTIVE',
+        totpEnabled: false,
+        totpSecretEncrypted: null,
+        totpPendingSecretEncrypted: null,
+        totpVerifiedAt: null,
+        totpLastUsedStep: null,
+        recoveryCodeHashes: [],
         createdById: data.createdById ?? null,
         lastLoginAt: null,
         version: 1,
@@ -617,29 +652,39 @@ export const ResilientStore = {
     },
 
     async update(id: string, patch: Partial<SuperAdminUser>): Promise<SuperAdminUser> {
-      const current = await this.findById(id);
-      const nextVersion = (current?.version ?? 1) + 1;
-      const updatedPatch = { ...patch, version: nextVersion, updatedAt: new Date() };
+      ReadCache.invalidateRelated('superadmin_users');
+      const { version: _ignoredVer, ...cleanPatch } = patch as Record<string, unknown>;
+      const now = new Date();
 
       if (shouldTryPostgres() && !pendingSyncMap.has(`superadmin_users:${id}`)) {
         const start = Date.now();
         try {
           const updated = await withTimeout(
-            prisma.superAdminUser.update({ where: { id }, data: updatedPatch }),
+            prisma.superAdminUser.update({
+              where: { id },
+              data: { ...cleanPatch, version: { increment: 1 }, updatedAt: now } as any,
+            }),
             writeTimeoutMs,
             'Postgres superAdmins.update'
           );
           markPostgresHealth(true, Date.now() - start);
           mirrorToMongo('superadmin_users', updated);
+          ReadCache.set('superadmin_users', `id:${updated.id}`, updated);
+          ReadCache.set('superadmin_users', `email:${updated.email}`, updated);
           return updated;
         } catch (err) {
-          if (!isPostgresTransientError(err)) throw err;
-          handlePostgresFailure(err, 'superAdmins.update');
+          const isNotFoundInPg =
+            Boolean(err && typeof err === 'object' && (err as { code?: string }).code === 'P2025');
+          if (!isNotFoundInPg && !isPostgresTransientError(err)) throw err;
+          if (!isNotFoundInPg) handlePostgresFailure(err, 'superAdmins.update');
         }
       }
 
       const col = await getMongoCollection<SuperAdminUser>('superadmin_users');
       if (!col) throw new Error('Both PostgreSQL and MongoDB are unavailable.');
+      const existingMongo = stripMongoId(await col.findOne({ id })) as SuperAdminUser | null;
+      const nextVersion = (existingMongo?.version ?? 1) + 1;
+      const updatedPatch = { ...cleanPatch, version: nextVersion, updatedAt: now };
       await col.updateOne({ id }, { $set: updatedPatch });
       const updated = stripMongoId(await col.findOne({ id })) as SuperAdminUser | null;
       if (!updated) throw new Error(`Superadmin ${id} not found in MongoDB failover store.`);
@@ -654,6 +699,7 @@ export const ResilientStore = {
     },
 
     async delete(id: string): Promise<void> {
+      ReadCache.invalidateRelated('superadmin_users');
       let handledByPg = false;
       if (shouldTryPostgres()) {
         const start = Date.now();
@@ -744,7 +790,8 @@ export const ResilientStore = {
           ) as SuperAdminUser | null;
           if (!superAdmin) return null;
           return { session, superAdmin };
-        }
+        },
+        { cacheKey: `token:${tokenHash}`, ttlMs: 10_000 }
       );
     },
 
@@ -779,6 +826,7 @@ export const ResilientStore = {
     },
 
     async revokeByTokenHash(tokenHash: string): Promise<boolean> {
+      ReadCache.invalidateRelated('superadmin_sessions');
       const revokedAt = new Date();
       let handledByPg = false;
 
@@ -813,6 +861,7 @@ export const ResilientStore = {
     },
 
     async revokeAllForSuperAdmin(superAdminId: string, exceptSessionId?: string): Promise<number> {
+      ReadCache.invalidateRelated('superadmin_sessions');
       const revokedAt = new Date();
       let count = 0;
       let handledByPg = false;
@@ -1041,6 +1090,123 @@ export const ResilientStore = {
     },
   },
 
+  superAdminPasswordResetTokens: {
+    async invalidateAndCreate(
+      superAdminId: string,
+      tokenHash: string,
+      expiresAt: Date
+    ): Promise<SuperAdminPasswordResetToken> {
+      const now = new Date();
+      const doc: SuperAdminPasswordResetToken = {
+        id: crypto.randomUUID(),
+        superAdminId,
+        tokenHash,
+        expiresAt,
+        usedAt: null,
+        createdAt: now,
+      };
+      if (shouldTryPostgres() && !pendingSyncMap.has(`superadmin_users:${superAdminId}`)) {
+        try {
+          await withTimeout(
+            prisma.superAdminPasswordResetToken.updateMany({
+              where: { superAdminId, usedAt: null },
+              data: { usedAt: now },
+            }),
+            writeTimeoutMs,
+            'Postgres superAdminPasswordReset.invalidate'
+          );
+          const created = await withTimeout(
+            prisma.superAdminPasswordResetToken.create({ data: doc }),
+            writeTimeoutMs,
+            'Postgres superAdminPasswordReset.create'
+          );
+          trackMirror(
+            (async () => {
+              const col = await getMongoCollection<SuperAdminPasswordResetToken>(
+                'superadmin_password_reset_tokens'
+              );
+              if (col) {
+                await col.updateMany({ superAdminId, usedAt: null }, { $set: { usedAt: now } });
+                await col.updateOne({ id: created.id }, { $set: created }, { upsert: true });
+              }
+            })()
+          );
+          return created;
+        } catch (err) {
+          if (!isPostgresTransientError(err)) throw err;
+          handlePostgresFailure(err, 'superAdminPasswordReset.create');
+        }
+      }
+      const col = await getMongoCollection<SuperAdminPasswordResetToken>(
+        'superadmin_password_reset_tokens'
+      );
+      if (!col) throw new Error('Both PostgreSQL and MongoDB are unavailable.');
+      await col.updateMany({ superAdminId, usedAt: null }, { $set: { usedAt: now } });
+      await col.insertOne(doc);
+      recordPendingSync(
+        'superadmin_password_reset_tokens',
+        doc.id,
+        'upsert',
+        doc as unknown as Record<string, unknown>
+      );
+      return doc;
+    },
+
+    async findByTokenHashWithSuperAdmin(
+      tokenHash: string
+    ): Promise<(SuperAdminPasswordResetToken & { superAdmin: SuperAdminUser }) | null> {
+      return readWithFailover(
+        'superAdminPasswordReset.find',
+        'superadmin_password_reset_tokens',
+        () =>
+          prisma.superAdminPasswordResetToken.findUnique({
+            where: { tokenHash },
+            include: { superAdmin: true },
+          }),
+        async () => {
+          const col = await getMongoCollection<SuperAdminPasswordResetToken>(
+            'superadmin_password_reset_tokens'
+          );
+          const saCol = await getMongoCollection<SuperAdminUser>('superadmin_users');
+          if (!col || !saCol) return null;
+          const rec = stripMongoId(
+            await col.findOne({ tokenHash })
+          ) as SuperAdminPasswordResetToken | null;
+          if (!rec) return null;
+          const superAdmin = stripMongoId(
+            await saCol.findOne({ id: rec.superAdminId })
+          ) as SuperAdminUser | null;
+          return superAdmin ? { ...rec, superAdmin } : null;
+        }
+      );
+    },
+
+    async markUsed(id: string): Promise<void> {
+      const usedAt = new Date();
+      let handledByPg = false;
+      if (shouldTryPostgres()) {
+        try {
+          await withTimeout(
+            prisma.superAdminPasswordResetToken.update({ where: { id }, data: { usedAt } }),
+            writeTimeoutMs,
+            'Postgres superAdminPasswordReset.markUsed'
+          );
+          handledByPg = true;
+        } catch (err) {
+          if (!isPostgresTransientError(err)) throw err;
+          handlePostgresFailure(err, 'superAdminPasswordReset.markUsed');
+        }
+      }
+      const col = await getMongoCollection<SuperAdminPasswordResetToken>(
+        'superadmin_password_reset_tokens'
+      );
+      if (col) await col.updateOne({ id }, { $set: { usedAt } });
+      if (!handledByPg) {
+        recordPendingSync('superadmin_password_reset_tokens', id, 'upsert', { usedAt });
+      }
+    },
+  },
+
   mfaEnrollments: {
     async findByUserId(userId: string): Promise<MfaEnrollment | null> {
       return readWithFailover(
@@ -1091,7 +1257,8 @@ export const ResilientStore = {
           const col = await getMongoCollection<Organization>('organizations');
           if (!col) return null;
           return stripMongoId(await col.findOne({ id })) as Organization | null;
-        }
+        },
+        { cacheKey: `id:${id}` }
       );
     },
 
@@ -1105,7 +1272,8 @@ export const ResilientStore = {
           const col = await getMongoCollection<Organization>('organizations');
           if (!col) return null;
           return stripMongoId(await col.findOne({ slug: normalized })) as Organization | null;
-        }
+        },
+        { cacheKey: `slug:${normalized}` }
       );
     },
 
@@ -1119,7 +1287,8 @@ export const ResilientStore = {
           if (!col) return [];
           const docs = await col.find({}).sort({ createdAt: -1 }).toArray();
           return docs.map((d) => stripMongoId(d) as Organization);
-        }
+        },
+        { cacheKey: 'all' }
       );
       return rows ?? [];
     },
@@ -1161,7 +1330,8 @@ export const ResilientStore = {
           const col = await getMongoCollection<Membership>('memberships');
           if (!col) return null;
           return stripMongoId(await col.findOne({ userId, organizationId })) as Membership | null;
-        }
+        },
+        { cacheKey: `uo:${userId}:${organizationId}` }
       );
     },
 
@@ -1190,6 +1360,7 @@ export const ResilientStore = {
     },
 
     async remove(id: string): Promise<void> {
+      ReadCache.invalidateRelated('memberships');
       let handledByPg = false;
       if (shouldTryPostgres()) {
         try {
@@ -1224,7 +1395,8 @@ export const ResilientStore = {
               return org ? { ...(stripMongoId(m) as Membership), organization: org } : null;
             })
             .filter((item): item is Membership & { organization: Organization } => item !== null);
-        }
+        },
+        { cacheKey: `forUser:${userId}` }
       );
       return rows ?? [];
     },
@@ -1261,7 +1433,8 @@ export const ResilientStore = {
               };
             })
             .filter((x): x is any => x !== null);
-        }
+        },
+        { cacheKey: `byOrg:${organizationId}` }
       );
       return rows ?? [];
     },
@@ -1329,7 +1502,8 @@ export const ResilientStore = {
           const col = await getMongoCollection<Application>('applications');
           if (!col) return null;
           return stripMongoId(await col.findOne({ id })) as Application | null;
-        }
+        },
+        { cacheKey: `id:${id}` }
       );
     },
 
@@ -1342,7 +1516,8 @@ export const ResilientStore = {
           const col = await getMongoCollection<Application>('applications');
           if (!col) return null;
           return stripMongoId(await col.findOne({ slug: slug.toLowerCase() })) as Application | null;
-        }
+        },
+        { cacheKey: `slug:${slug.toLowerCase()}` }
       );
     },
 
@@ -1356,7 +1531,8 @@ export const ResilientStore = {
           if (!col) return [];
           const docs = await col.find({ ownerUserId }).sort({ updatedAt: -1 }).toArray();
           return docs.map((d) => stripMongoId(d) as Application);
-        }
+        },
+        { cacheKey: `owner:${ownerUserId}` }
       );
       return rows ?? [];
     },
@@ -1371,7 +1547,8 @@ export const ResilientStore = {
           if (!col) return [];
           const docs = await col.find({}).sort({ updatedAt: -1 }).toArray();
           return docs.map((d) => stripMongoId(d) as Application);
-        }
+        },
+        { cacheKey: 'all' }
       );
       return rows ?? [];
     },
@@ -1400,6 +1577,7 @@ export const ResilientStore = {
     },
 
     async deleteById(id: string): Promise<void> {
+      ReadCache.invalidateRelated('applications');
       let handledByPg = false;
       if (shouldTryPostgres()) {
         try {
@@ -1427,7 +1605,8 @@ export const ResilientStore = {
           if (!col) return [];
           const docs = await col.find({ applicationId }).sort({ createdAt: 1 }).toArray();
           return docs.map((d) => stripMongoId(d) as ApplicationEnvironment);
-        }
+        },
+        { cacheKey: `app:${applicationId}` }
       );
       return rows ?? [];
     },
@@ -1459,7 +1638,8 @@ export const ResilientStore = {
           const col = await getMongoCollection<ApplicationAuthenticationConfig>('application_authentication_configs');
           if (!col) return null;
           return stripMongoId(await col.findOne({ applicationId })) as ApplicationAuthenticationConfig | null;
-        }
+        },
+        { cacheKey: `app:${applicationId}` }
       );
     },
 
@@ -1501,7 +1681,8 @@ export const ResilientStore = {
           const col = await getMongoCollection<ApplicationBranding>('application_brandings');
           if (!col) return null;
           return stripMongoId(await col.findOne({ applicationId })) as ApplicationBranding | null;
-        }
+        },
+        { cacheKey: `app:${applicationId}` }
       );
     },
 
@@ -1514,7 +1695,8 @@ export const ResilientStore = {
           const col = await getMongoCollection<ApplicationBranding>('application_brandings');
           if (!col) return null;
           return stripMongoId(await col.findOne({ organizationId })) as ApplicationBranding | null;
-        }
+        },
+        { cacheKey: `org:${organizationId}` }
       );
     },
 
@@ -1560,7 +1742,8 @@ export const ResilientStore = {
           const col = await getMongoCollection<Service>('services');
           if (!col) return null;
           return stripMongoId(await col.findOne({ oauthClientId })) as Service | null;
-        }
+        },
+        { cacheKey: `client:${oauthClientId}` }
       );
     },
 
@@ -1573,7 +1756,8 @@ export const ResilientStore = {
           const col = await getMongoCollection<Service>('services');
           if (!col) return null;
           return stripMongoId(await col.findOne({ appname })) as Service | null;
-        }
+        },
+        { cacheKey: `appname:${appname}` }
       );
     },
 
@@ -1587,7 +1771,8 @@ export const ResilientStore = {
           if (!col) return [];
           const docs = await col.find({ organizationId }).sort({ createdAt: 1 }).toArray();
           return docs.map((d) => stripMongoId(d) as Service);
-        }
+        },
+        { cacheKey: `org:${organizationId}` }
       );
       return rows ?? [];
     },
@@ -1627,12 +1812,14 @@ export const ResilientStore = {
           const col = await getMongoCollection<ServiceAccess>('service_accesses');
           if (!col) return null;
           return stripMongoId(await col.findOne({ serviceId, userId })) as ServiceAccess | null;
-        }
+        },
+        { cacheKey: `su:${serviceId}:${userId}` }
       );
     },
 
     async listByServiceIds(serviceIds: string[]): Promise<ServiceAccess[]> {
       if (serviceIds.length === 0) return [];
+      const key = `ids:${[...serviceIds].sort().join(',')}`;
       const rows = await readWithFailover(
         'serviceAccesses.list',
         'service_accesses',
@@ -1642,7 +1829,8 @@ export const ResilientStore = {
           if (!col) return [];
           const docs = await col.find({ serviceId: { $in: serviceIds } }).toArray();
           return docs.map((d) => stripMongoId(d) as ServiceAccess);
-        }
+        },
+        { cacheKey: key }
       );
       return rows ?? [];
     },
@@ -1681,12 +1869,14 @@ export const ResilientStore = {
           const col = await getMongoCollection<ApplicationCredential>('application_credentials');
           if (!col) return null;
           return stripMongoId(await col.findOne({ secretHash })) as ApplicationCredential | null;
-        }
+        },
+        { cacheKey: `hash:${secretHash}` }
       );
     },
 
     async listByClientIds(clientIds: string[]): Promise<ApplicationCredential[]> {
       if (clientIds.length === 0) return [];
+      const key = `clients:${[...clientIds].sort().join(',')}`;
       const rows = await readWithFailover(
         'credentials.listByClients',
         'application_credentials',
@@ -1696,7 +1886,8 @@ export const ResilientStore = {
           if (!col) return [];
           const docs = await col.find({ clientId: { $in: clientIds } }).sort({ createdAt: -1 }).toArray();
           return docs.map((d) => stripMongoId(d) as ApplicationCredential);
-        }
+        },
+        { cacheKey: key }
       );
       return rows ?? [];
     },
@@ -1733,7 +1924,8 @@ export const ResilientStore = {
           const col = await getMongoCollection<OAuthClient>('oauth_clients');
           if (!col) return null;
           return stripMongoId(await col.findOne({ clientId })) as OAuthClient | null;
-        }
+        },
+        { cacheKey: `cid:${clientId}` }
       );
     },
 
@@ -1753,7 +1945,8 @@ export const ResilientStore = {
           return stripMongoId(
             await col.findOne({ $or: [{ clientId: trimmed }, { appname: trimmed }] })
           ) as OAuthClient | null;
-        }
+        },
+        { cacheKey: `idOrApp:${trimmed}` }
       );
     },
 
@@ -1767,7 +1960,8 @@ export const ResilientStore = {
           if (!col) return [];
           const docs = await col.find({ organizationId }).sort({ createdAt: 1 }).toArray();
           return docs.map((d) => stripMongoId(d) as OAuthClient);
-        }
+        },
+        { cacheKey: `org:${organizationId}` }
       );
       return rows ?? [];
     },
@@ -1782,7 +1976,8 @@ export const ResilientStore = {
           if (!col) return [];
           const docs = await col.find({ applicationId }).sort({ createdAt: 1 }).toArray();
           return docs.map((d) => stripMongoId(d) as OAuthClient);
-        }
+        },
+        { cacheKey: `app:${applicationId}` }
       );
       return rows ?? [];
     },
@@ -1797,7 +1992,8 @@ export const ResilientStore = {
           if (!col) return [];
           const docs = await col.find({ ownerUserId, organizationId: null }).sort({ createdAt: -1 }).toArray();
           return docs.map((d) => stripMongoId(d) as OAuthClient);
-        }
+        },
+        { cacheKey: `owner:${ownerUserId}` }
       );
       return rows ?? [];
     },
@@ -1812,7 +2008,8 @@ export const ResilientStore = {
           if (!col) return [];
           const docs = await col.find({}).sort({ createdAt: -1 }).toArray();
           return docs.map((d) => stripMongoId(d) as OAuthClient);
-        }
+        },
+        { cacheKey: 'all' }
       );
       return rows ?? [];
     },
@@ -1860,7 +2057,8 @@ export const ResilientStore = {
           const col = await getMongoCollection<OAuthConsent>('oauth_consents');
           if (!col) return null;
           return stripMongoId(await col.findOne({ userId, clientId })) as OAuthConsent | null;
-        }
+        },
+        { cacheKey: `uc:${userId}:${clientId}` }
       );
     },
 
@@ -1911,12 +2109,15 @@ export const ResilientStore = {
           const clients = clientsCol && clientIds.length > 0 ? await clientsCol.find({ clientId: { $in: clientIds } }).toArray() : [];
           const clientMap = new Map(clients.map((cl) => [cl.clientId, stripMongoId(cl) as OAuthClient]));
           return consents.map((c) => ({ ...(stripMongoId(c) as OAuthConsent), client: clientMap.get(c.clientId) ?? null }));
-        }
+        },
+        { cacheKey: `forUser:${userId}` }
       );
       return rows ?? [];
     },
 
     async deleteAndRevokeTokens(userId: string, clientId: string): Promise<boolean> {
+      ReadCache.invalidateRelated('oauth_consents');
+      ReadCache.invalidateRelated('application_sessions');
       const revokedAt = new Date();
       let handledByPg = false;
 
@@ -2161,7 +2362,8 @@ export const ResilientStore = {
           const col = await getMongoCollection<ApplicationSession>('application_sessions');
           if (!col) return null;
           return stripMongoId(await col.findOne({ id })) as ApplicationSession | null;
-        }
+        },
+        { cacheKey: `id:${id}`, ttlMs: 10_000 }
       );
     },
 
@@ -2183,7 +2385,8 @@ export const ResilientStore = {
             .sort({ lastActiveAt: -1 })
             .toArray();
           return docs.map((d) => stripMongoId(d) as ApplicationSession);
-        }
+        },
+        { cacheKey: `user:${userId}:${clientId || ''}`, ttlMs: 10_000 }
       );
       return rows ?? [];
     },
@@ -2191,6 +2394,7 @@ export const ResilientStore = {
     async listActiveForClientIds(clientIds: string[]): Promise<ApplicationSession[]> {
       if (clientIds.length === 0) return [];
       const now = new Date();
+      const key = `clients:${[...clientIds].sort().join(',')}`;
       const rows = await readWithFailover(
         'appSessions.listForClients',
         'application_sessions',
@@ -2207,12 +2411,14 @@ export const ResilientStore = {
             .sort({ lastActiveAt: -1 })
             .toArray();
           return docs.map((d) => stripMongoId(d) as ApplicationSession);
-        }
+        },
+        { cacheKey: key, ttlMs: 10_000 }
       );
       return rows ?? [];
     },
 
     async revokeById(id: string, userId?: string): Promise<boolean> {
+      ReadCache.invalidateRelated('application_sessions');
       const revokedAt = new Date();
       const where: Record<string, any> = { id, revokedAt: null, ...(userId ? { userId } : {}) };
       let handledByPg = false;
@@ -2236,6 +2442,7 @@ export const ResilientStore = {
     },
 
     async revokeByUserAndClient(userId: string, clientId: string): Promise<number> {
+      ReadCache.invalidateRelated('application_sessions');
       const revokedAt = new Date();
       let count = 0;
       if (shouldTryPostgres()) {
@@ -2259,6 +2466,7 @@ export const ResilientStore = {
     },
 
     async revokeAllForUser(userId: string): Promise<number> {
+      ReadCache.invalidateRelated('application_sessions');
       const revokedAt = new Date();
       let count = 0;
       if (shouldTryPostgres()) {
@@ -2430,6 +2638,7 @@ export const ResilientStore = {
 
   auditLogs: {
     writeAsync(entry: Omit<AuditLogDoc, 'id' | 'timestamp'>): AuditLogDoc {
+      ReadCache.invalidateRelated('audit_logs');
       const doc: AuditLogDoc = {
         ...entry,
         actorSuperAdminId: entry.actorSuperAdminId ?? null,
@@ -2610,6 +2819,9 @@ export const ResilientStore = {
       const limit = options?.limit ?? 50;
       const offset = options?.offset ?? 0;
       const action = options?.action;
+      const cacheKey = `adminLogs:${limit}:${offset}:${action || ''}`;
+      const cached = ReadCache.get<{ logs: any[]; total: number; limit: number; offset: number }>('audit_logs', cacheKey);
+      if (cached) return cached;
 
       try {
         const col = await getMongoCollection<AuditLogDoc>('audit_logs');
@@ -2630,7 +2842,7 @@ export const ResilientStore = {
             ]);
             const uMap = new Map(users.map((u) => [u.id, { id: u.id, email: u.email, firstName: u.firstName, lastName: u.lastName }]));
             const saMap = new Map(superAdmins.map((sa) => [sa.id, { id: sa.id, email: sa.email, firstName: sa.firstName, lastName: sa.lastName }]));
-            return {
+            const res = {
               logs: docs.map((d) => ({
                 ...(stripMongoId(d) as AuditLogDoc),
                 actor:
@@ -2642,6 +2854,8 @@ export const ResilientStore = {
               limit,
               offset,
             };
+            ReadCache.set('audit_logs', cacheKey, res, 10_000);
+            return res;
           }
         }
       } catch {
@@ -2668,7 +2882,7 @@ export const ResilientStore = {
             readTimeoutMs,
             'Postgres auditLogs.findAdminLogs'
           );
-          return {
+          const res = {
             logs: logs.map(({ actorSuperAdmin, actor, ...rest }) => ({
               ...rest,
               actor: actor ?? actorSuperAdmin ?? null,
@@ -2677,6 +2891,8 @@ export const ResilientStore = {
             limit,
             offset,
           };
+          ReadCache.set('audit_logs', cacheKey, res, 10_000);
+          return res;
         } catch (err) {
           if (isPostgresTransientError(err)) handlePostgresFailure(err, 'auditLogs.findAdminLogs');
         }

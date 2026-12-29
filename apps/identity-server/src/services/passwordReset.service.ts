@@ -24,11 +24,11 @@ export class PasswordResetService {
 
       const resetUrl = `${env.PASSWORD_RESET_URL}?token=${rawToken}`;
 
-      await EmailService.sendPasswordResetEmail(
+      void EmailService.sendPasswordResetEmail(
         user.email,
         `${user.firstName} ${user.lastName}`,
         resetUrl
-      );
+      ).catch(() => {});
 
       await AuditService.logEvent({
         actorUserId: user.id,
@@ -78,9 +78,10 @@ export class PasswordResetService {
     const newPasswordHash = await PasswordService.hashPassword(newPassword);
 
     await ResilientStore.passwordResetTokens.markUsed(tokenRecord.id);
-    await ResilientStore.users.update(tokenRecord.userId, { passwordHash: newPasswordHash });
-
-    await SessionService.revokeAllUserSessions(tokenRecord.userId);
+    await Promise.all([
+      ResilientStore.users.update(tokenRecord.userId, { passwordHash: newPasswordHash }),
+      SessionService.revokeAllUserSessions(tokenRecord.userId),
+    ]);
 
     await AuditService.logEvent({
       actorUserId: tokenRecord.userId,
@@ -92,7 +93,7 @@ export class PasswordResetService {
       userAgent,
     });
 
-    await EmailService.sendPasswordChangedEmail(
+    void EmailService.sendPasswordChangedEmail(
       tokenRecord.user.email,
       `${tokenRecord.user.firstName} ${tokenRecord.user.lastName}`,
       {
@@ -100,7 +101,7 @@ export class PasswordResetService {
         ipAddress,
         userAgent,
       }
-    );
+    ).catch(() => {});
 
     return {
       success: true,

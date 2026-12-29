@@ -6,6 +6,7 @@ import { prisma } from '../../src/config/database.js';
 import { getMongoDb } from '../../src/db/mongo.js';
 import {
   ResilientStore,
+  flushInFlightMirrors,
   getPendingSyncCount,
   resetPostgresCircuitBreaker,
   setResilientTimeouts,
@@ -378,13 +379,13 @@ describe('Phase 1 — Dual-DB Failover, White-Label Branding, Org SSO & Connecte
       userUpdateSpy.mockRestore();
       sessionCreateSpy.mockRestore();
       sessionFindSpy.mockRestore();
-      resetPostgresCircuitBreaker();
       setResilientTimeouts({ readMs: 5000, writeMs: 8000 });
+      await flushInFlightMirrors();
+      resetPostgresCircuitBreaker();
       const db = await getMongoDb();
       if (db) {
         await db.collection('database_sync_queue').deleteMany({
-          collection: { $in: ['users', 'sessions', 'oauth_consents', 'oauth_authorization_codes', 'application_sessions'] },
-          status: 'PENDING',
+          status: { $in: ['PENDING', 'CONFLICT'] },
         });
       }
     }

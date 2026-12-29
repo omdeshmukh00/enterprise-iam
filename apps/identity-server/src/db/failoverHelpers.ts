@@ -13,7 +13,9 @@ import {
   loadPendingSyncItemsFromDurableStore,
   persistSyncQueueItem,
   replayPersistentQueue,
+  resetQueueHydrationFlag,
 } from './syncManager.js';
+import { ReadCache } from './readCache.js';
 
 const TRANSIENT_PRISMA_CODES = new Set(['P1001', 'P1002', 'P1008', 'P1017', 'P2024']);
 
@@ -39,6 +41,8 @@ export function resetPostgresCircuitBreaker() {
   postgresRetryAfterMs = 0;
   pendingSyncMap.clear();
   pendingCollections.clear();
+  resetQueueHydrationFlag();
+  ReadCache.clearAll();
   markPostgresHealth(true, null);
 }
 
@@ -61,9 +65,14 @@ export async function ensureSyncQueueHydrated(): Promise<void> {
 
 export async function triggerSyncReplay(): Promise<{ replayed: number; failed: number; remaining: number }> {
   await ensureSyncQueueHydrated();
-  const res = await replayPersistentQueue((collection, recordKey) => {
-    pendingSyncMap.delete(`${collection}:${recordKey}`);
+  const res = await replayPersistentQueue((collection, recordKey, syncedVersion, _outcome) => {
+    const key = `${collection}:${recordKey}`;
+    const current = pendingSyncMap.get(key);
+    if (!current || (current.version ?? 1) <= syncedVersion) {
+      pendingSyncMap.delete(key);
+    }
   });
+  ReadCache.clearAll();
 
   // Refresh pendingCollections based on remaining pending items
   pendingCollections.clear();
@@ -157,6 +166,7 @@ export function shouldTryPostgres(): boolean {
 export function handlePostgresFailure(err: unknown, context: string) {
   const message = err instanceof Error ? err.message : String(err);
   postgresRetryAfterMs = Date.now() + POSTGRES_COOLDOWN_MS;
+  ReadCache.clearAll();
   markPostgresHealth(false, null, message);
   logger.warn(`PostgreSQL unavailable in ${context}; failing over to MongoDB`, { error: message });
 }
@@ -165,8 +175,16 @@ export async function readWithFailover<T>(
   context: string,
   collection: string,
   pgFn: () => Promise<T | null>,
-  mongoFn: () => Promise<T | null>
+  mongoFn: () => Promise<T | null>,
+  cacheOpts?: { cacheKey?: string; ttlMs?: number }
 ): Promise<T | null> {
+  if (cacheOpts?.cacheKey && ReadCache.isEnabled() && !pendingCollections.has(collection)) {
+    const cached = ReadCache.get<T>(collection, cacheOpts.cacheKey);
+    if (cached !== undefined) {
+      return cached;
+    }
+  }
+
   await ensureSyncQueueHydrated();
 
   if (pendingCollections.has(collection)) {
@@ -187,6 +205,9 @@ export async function readWithFailover<T>(
         void triggerSyncReplay();
       }
       if (result !== null) {
+        if (cacheOpts?.cacheKey) {
+          ReadCache.set(collection, cacheOpts.cacheKey, result, cacheOpts.ttlMs ?? 15_000);
+        }
         return result;
       }
       if (pendingSyncMap.size > 0) {
@@ -203,7 +224,11 @@ export async function readWithFailover<T>(
   }
 
   await flushInFlightMirrors();
-  return mongoFn();
+  const fallbackRes = await mongoFn();
+  if (fallbackRes !== null && cacheOpts?.cacheKey && !pendingCollections.has(collection)) {
+    ReadCache.set(collection, cacheOpts.cacheKey, fallbackRes, cacheOpts.ttlMs ?? 15_000);
+  }
+  return fallbackRes;
 }
 
 export function mirrorToMongo(collectionName: string, doc: Record<string, any>, uniqueField = 'id') {
@@ -237,6 +262,7 @@ export async function writeEntityWithFailover<T extends Record<string, any>>(opt
   allowFkSkip?: boolean;
 }): Promise<T> {
   const uniqueField = options.uniqueField || 'id';
+  ReadCache.invalidateRelated(options.collection);
 
   if (shouldTryPostgres()) {
     const start = Date.now();

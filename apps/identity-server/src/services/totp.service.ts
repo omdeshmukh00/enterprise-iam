@@ -461,10 +461,16 @@ export class TotpService {
             }, timeoutMs)
           ),
         ]);
-        handledByPg = true;
         if (updatedCount.count === 0) {
-          replayBlocked = true;
+          const existsInPg = await prisma.user.count({ where: { id: user.id } });
+          if (existsInPg > 0) {
+            replayBlocked = true;
+          } else {
+            // User record currently lives in Mongo failover store; fall back cleanly to Mongo CAS
+            handledByPg = false;
+          }
         } else {
+          handledByPg = true;
           updatedUser = await ResilientStore.users.update(user.id, {
             totpLastUsedStep: step,
             lastLoginAt: new Date(),

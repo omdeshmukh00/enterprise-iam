@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { ApplicationAuthenticationConfig, User } from '@prisma/client';
 import { env } from '../config/env.js';
 import { ResilientStore } from '../db/resilientStore.js';
+import { ReadCache } from '../db/readCache.js';
 import { PasswordService } from './password.service.js';
 import { SessionService } from './session.service.js';
 import { VerificationService } from './verification.service.js';
@@ -133,12 +134,12 @@ export class AuthService {
       expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
     });
 
-    await EmailService.sendVerificationEmail(
+    void EmailService.sendVerificationEmail(
       user.email,
       `${user.firstName} ${user.lastName}`,
       verificationUrl,
       otpCode
-    );
+    ).catch(() => {});
 
     let totpSetup: TotpSetupPayload | undefined;
     if (data.setupTotp) {
@@ -280,15 +281,11 @@ export class AuthService {
       };
     }
 
-    const { rawToken, session } = await SessionService.createSession(
-      authenticatedUser.id,
-      ipAddress,
-      userAgent
-    );
-
-    const updatedUser = await ResilientStore.users.update(authenticatedUser.id, {
-      lastLoginAt: new Date(),
-    });
+    const [{ rawToken, session }, updatedUser] = await Promise.all([
+      SessionService.createSession(authenticatedUser.id, ipAddress, userAgent),
+      ResilientStore.users.update(authenticatedUser.id, { lastLoginAt: new Date() }),
+    ]);
+    ReadCache.set('sessions', `token:${session.tokenHash}`, { session, user: updatedUser }, 10_000);
 
     await AuditService.logEvent({
       actorUserId: authenticatedUser.id,
@@ -398,7 +395,7 @@ export class AuthService {
     const recipientName = user
       ? `${user.firstName} ${user.lastName}`
       : normalizedEmail.split('@')[0] || 'User';
-    await EmailService.sendOtpLoginEmail(normalizedEmail, recipientName, code);
+    void EmailService.sendOtpLoginEmail(normalizedEmail, recipientName, code).catch(() => {});
 
     await AuditService.logEvent({
       actorUserId: user?.id,
@@ -564,9 +561,12 @@ export class AuthService {
       };
     }
 
-    user = await ResilientStore.users.update(user.id, { lastLoginAt: new Date() });
-
-    const { rawToken, session } = await SessionService.createSession(user.id, ipAddress, userAgent);
+    const [{ rawToken, session }, updatedUser] = await Promise.all([
+      SessionService.createSession(user.id, ipAddress, userAgent),
+      ResilientStore.users.update(user.id, { lastLoginAt: new Date() }),
+    ]);
+    user = updatedUser;
+    ReadCache.set('sessions', `token:${session.tokenHash}`, { session, user }, 10_000);
 
     await AuditService.logEvent({
       actorUserId: user.id,
@@ -785,8 +785,12 @@ export class AuthService {
       };
     }
 
-    user = await ResilientStore.users.update(user.id, { lastLoginAt: new Date() });
-    const { rawToken, session } = await SessionService.createSession(user.id, ipAddress, userAgent);
+    const [{ rawToken, session }, updatedUser] = await Promise.all([
+      SessionService.createSession(user.id, ipAddress, userAgent),
+      ResilientStore.users.update(user.id, { lastLoginAt: new Date() }),
+    ]);
+    user = updatedUser;
+    ReadCache.set('sessions', `token:${session.tokenHash}`, { session, user }, 10_000);
 
     await AuditService.logEvent({
       actorUserId: user.id,

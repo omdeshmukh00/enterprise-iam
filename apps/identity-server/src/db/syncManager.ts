@@ -174,6 +174,33 @@ export function isQueueHydrated(): boolean {
   return hydratedFromMongo;
 }
 
+export function resetQueueHydrationFlag(): void {
+  hydratedFromMongo = false;
+}
+
+async function resolveLatestMongoEntity(
+  collection: string,
+  recordKey: string,
+  raw: Record<string, any> | null,
+  itemVersion: number
+): Promise<Record<string, any> | null> {
+  try {
+    const col = await getMongoCollection(collection);
+    if (!col) return raw;
+    const mongoDoc = await col.findOne({ id: recordKey });
+    if (!mongoDoc) return raw;
+    const { _id, ...clean } = mongoDoc as Record<string, any>;
+    const normalizedMongo = normalizeDates(clean);
+    const mongoVersion = typeof normalizedMongo.version === 'number' ? normalizedMongo.version : 1;
+    if (!raw || mongoVersion >= itemVersion) {
+      return normalizedMongo;
+    }
+    return raw;
+  } catch {
+    return raw;
+  }
+}
+
 async function applySyncItemToPostgres(item: PersistentSyncItem): Promise<void> {
   const raw = item.payload ? normalizeDates(item.payload) : null;
 
@@ -183,18 +210,36 @@ async function applySyncItemToPostgres(item: PersistentSyncItem): Promise<void> 
         await prisma.superAdminUser.deleteMany({ where: { id: item.recordKey } });
         return;
       }
-      if (!raw) return;
+      const latestRaw = await resolveLatestMongoEntity('superadmin_users', item.recordKey, raw, item.version ?? 1);
+      if (!latestRaw) return;
+      const sanitized = { ...latestRaw };
+      if (sanitized.createdById) {
+        const creator = await prisma.superAdminUser.findUnique({
+          where: { id: sanitized.createdById },
+          select: { id: true },
+        });
+        if (!creator) {
+          const saCol = await getMongoCollection('superadmin_users');
+          const creatorInMongo = saCol
+            ? await saCol.findOne({ id: sanitized.createdById }, { projection: { id: 1 } })
+            : null;
+          if (!creatorInMongo) {
+            sanitized.createdById = null;
+          }
+        }
+      }
       const existing = await prisma.superAdminUser.findUnique({ where: { id: item.recordKey } });
+      const effectiveVersion = typeof sanitized.version === 'number' ? sanitized.version : (item.version ?? 1);
       if (existing) {
-        if ((existing.version ?? 1) > (item.version ?? 1) && existing.updatedAt > (raw.updatedAt ?? new Date(0))) {
+        if ((existing.version ?? 1) > effectiveVersion && existing.updatedAt > (sanitized.updatedAt ?? new Date(0))) {
           return;
         }
-        await prisma.superAdminUser.update({ where: { id: item.recordKey }, data: raw });
+        await prisma.superAdminUser.update({ where: { id: item.recordKey }, data: sanitized });
       } else {
         await prisma.superAdminUser.upsert({
-          where: { email: raw.email },
-          create: raw as any,
-          update: raw as any,
+          where: { email: sanitized.email },
+          create: sanitized as any,
+          update: sanitized as any,
         });
       }
       return;
@@ -238,19 +283,21 @@ async function applySyncItemToPostgres(item: PersistentSyncItem): Promise<void> 
         await prisma.user.deleteMany({ where: { id: item.recordKey } });
         return;
       }
-      if (!raw) return;
+      const latestRaw = await resolveLatestMongoEntity('users', item.recordKey, raw, item.version ?? 1);
+      if (!latestRaw) return;
       const existing = await prisma.user.findUnique({ where: { id: item.recordKey } });
+      const effectiveVersion = typeof latestRaw.version === 'number' ? latestRaw.version : (item.version ?? 1);
       if (existing) {
         // Tombstone & version check: keep suspended status if already suspended locally with newer version
-        if ((existing.version ?? 1) > (item.version ?? 1) && existing.updatedAt > (raw.updatedAt ?? new Date(0))) {
+        if ((existing.version ?? 1) > effectiveVersion && existing.updatedAt > (latestRaw.updatedAt ?? new Date(0))) {
           return;
         }
-        await prisma.user.update({ where: { id: item.recordKey }, data: raw });
+        await prisma.user.update({ where: { id: item.recordKey }, data: latestRaw });
       } else {
         await prisma.user.upsert({
-          where: { email: raw.email },
-          create: raw as any,
-          update: raw as any,
+          where: { email: latestRaw.email },
+          create: latestRaw as any,
+          update: latestRaw as any,
         });
       }
       return;
@@ -433,6 +480,22 @@ async function applySyncItemToPostgres(item: PersistentSyncItem): Promise<void> 
       return;
     }
 
+    case 'superadmin_password_reset_tokens': {
+      if (!raw) return;
+      const existing = await prisma.superAdminPasswordResetToken.findUnique({
+        where: { id: item.recordKey },
+      });
+      if (existing) {
+        await prisma.superAdminPasswordResetToken.update({
+          where: { id: item.recordKey },
+          data: { usedAt: existing.usedAt || raw.usedAt || null },
+        });
+      } else {
+        await prisma.superAdminPasswordResetToken.create({ data: raw as any });
+      }
+      return;
+    }
+
     case 'applications': {
       if (!raw) return;
       if (item.operation === 'delete') {
@@ -558,6 +621,7 @@ const REPLAY_PRIORITY: Record<string, number> = {
   oauth_refresh_tokens: 18,
   login_otps: 19,
   password_reset_tokens: 20,
+  superadmin_password_reset_tokens: 20,
   email_verification_tokens: 21,
 };
 
@@ -585,7 +649,12 @@ async function resolveFullDocForCreate(
 }
 
 export async function replayPersistentQueue(
-  onItemSynced?: (collection: string, recordKey: string) => void
+  onItemSynced?: (
+    collection: string,
+    recordKey: string,
+    version: number,
+    outcome: 'synced' | 'conflict'
+  ) => void
 ): Promise<{ replayed: number; failed: number; remaining: number }> {
   if (replayInFlight) return replayInFlight;
 
@@ -654,24 +723,44 @@ export async function replayPersistentQueue(
           })
           .catch(() => {});
         resolvedFallbackKeys.add(`${item.collection}:${item.recordKey}`);
-        onItemSynced?.(item.collection, item.recordKey);
+        onItemSynced?.(item.collection, item.recordKey, item.version ?? 1, 'synced');
         replayed += 1;
       } catch (err) {
         failed += 1;
         const msg = err instanceof Error ? err.message : String(err);
         if (isConflictReplayError(err)) {
-          // Orphaned child or missing target in primary DB — mark as CONFLICT so it cannot poison live failover routing
-          logger.warn(`Sync replay conflict (parent/target missing) for ${item.collection}:${item.recordKey}`, {
-            error: msg,
-          });
-          if (mongoQueueCol) {
-            await mongoQueueCol.updateOne(
-              { id: item.id },
-              { $set: { status: 'CONFLICT', errorMessage: msg, updatedAt: new Date() } }
-            );
+          // Only drop orphaned child records or validation errors; never drop a live primary root entity still in MongoDB
+          const isPrimaryEntity =
+            item.collection === 'users' ||
+            item.collection === 'superadmin_users' ||
+            item.collection === 'organizations' ||
+            item.collection === 'applications';
+          const col = isPrimaryEntity ? await getMongoCollection(item.collection) : null;
+          const stillInMongo = col ? await col.findOne({ id: item.recordKey }, { projection: { id: 1 } }) : null;
+          if (isPrimaryEntity && stillInMongo) {
+            logger.warn(`Primary entity replay deferred due to transient dependency for ${item.collection}:${item.recordKey}`, {
+              error: msg,
+            });
+            if (mongoQueueCol) {
+              await mongoQueueCol.updateOne(
+                { id: item.id },
+                { $set: { errorMessage: msg, updatedAt: new Date() } }
+              );
+            }
+          } else {
+            // Orphaned child or missing target in primary DB — mark as CONFLICT so it cannot poison live failover routing
+            logger.warn(`Sync replay conflict (parent/target missing) for ${item.collection}:${item.recordKey}`, {
+              error: msg,
+            });
+            if (mongoQueueCol) {
+              await mongoQueueCol.updateOne(
+                { id: item.id },
+                { $set: { status: 'CONFLICT', errorMessage: msg, updatedAt: new Date() } }
+              );
+            }
+            resolvedFallbackKeys.add(`${item.collection}:${item.recordKey}`);
+            onItemSynced?.(item.collection, item.recordKey, item.version ?? 1, 'conflict');
           }
-          resolvedFallbackKeys.add(`${item.collection}:${item.recordKey}`);
-          onItemSynced?.(item.collection, item.recordKey);
         } else {
           logger.warn(`Sync replay failed for ${item.collection}:${item.recordKey}`, { error: msg });
           if (mongoQueueCol) {
