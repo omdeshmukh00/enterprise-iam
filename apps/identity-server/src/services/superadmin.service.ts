@@ -1,17 +1,55 @@
+import crypto from 'crypto';
 import { Response } from 'express';
 import { SuperAdminRole, SuperAdminSession, SuperAdminUser, UserStatus } from '@prisma/client';
 import { env } from '../config/env.js';
 import { ResilientStore } from '../db/resilientStore.js';
+import { ReadCache } from '../db/readCache.js';
 import { PasswordService } from './password.service.js';
 import { AuditService } from './audit.service.js';
+import { EmailService } from './email.service.js';
 import {
   BadRequestError,
   ConflictError,
   ForbiddenError,
   NotFoundError,
+  RateLimitError,
   UnauthorizedError,
 } from '../utils/errors.js';
 import { generateSecureToken, hashToken } from '../utils/tokens.js';
+import {
+  createSignedActionToken,
+  decryptSecret,
+  encryptSecret,
+  verifySignedActionToken,
+} from '../crypto/encryption.js';
+import {
+  buildOtpAuthUri,
+  generateTotpQrDataUrl,
+  generateTotpSecret,
+  verifyTotpCode,
+} from '../crypto/totp.js';
+import { logDevAuthOtp } from '../utils/devOtpLogger.js';
+import { logger } from '../utils/logger.js';
+
+const MAX_OTP_ATTEMPTS = 5;
+
+function superAdminOtpKey(email: string): string {
+  return `superadmin:${email.toLowerCase().trim()}`;
+}
+
+function generateRecoveryCodeList(count = 8): string[] {
+  const codes: string[] = [];
+  for (let i = 0; i < count; i++) {
+    const raw = crypto.randomBytes(4).toString('hex').toUpperCase();
+    codes.push(`${raw.slice(0, 4)}-${raw.slice(4, 8)}`);
+  }
+  return codes;
+}
+
+function normalizeRecoveryCode(code: string): string {
+  const clean = code.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+  return clean.length === 8 ? `${clean.slice(0, 4)}-${clean.slice(4, 8)}` : code.trim().toUpperCase();
+}
 
 export const SUPERADMIN_PERMISSIONS: Record<SuperAdminRole, string[]> = {
   VIEWER: [
@@ -62,6 +100,8 @@ export interface SafeSuperAdmin {
   lastName: string;
   role: SuperAdminRole;
   status: UserStatus;
+  totpEnabled: boolean;
+  totpVerifiedAt: Date | null;
   createdById: string | null;
   lastLoginAt: Date | null;
   createdAt: Date;
@@ -76,6 +116,8 @@ export function toSafeSuperAdmin(admin: SuperAdminUser): SafeSuperAdmin {
     lastName: admin.lastName,
     role: admin.role,
     status: admin.status,
+    totpEnabled: Boolean(admin.totpEnabled),
+    totpVerifiedAt: admin.totpVerifiedAt ?? null,
     createdById: admin.createdById ?? null,
     lastLoginAt: admin.lastLoginAt ?? null,
     createdAt: admin.createdAt,
@@ -118,6 +160,53 @@ export class SuperAdminService {
     });
   }
 
+  private static async issueSession(
+    record: SuperAdminUser,
+    method: string,
+    ipAddress?: string,
+    userAgent?: string
+  ): Promise<{ superAdmin: SafeSuperAdmin; rawToken: string; session: SuperAdminSession }> {
+    const rawToken = generateSecureToken(32);
+    const tokenHash = hashToken(rawToken);
+    const expiresAt = new Date(Date.now() + env.SESSION_TTL_SECONDS * 1000);
+    const now = new Date();
+
+    const [session, updated] = await Promise.all([
+      ResilientStore.superAdminSessions.create({
+        superAdminId: record.id,
+        tokenHash,
+        expiresAt,
+        ipAddress: ipAddress ?? null,
+        userAgent: userAgent ?? null,
+      }),
+      ResilientStore.superAdmins.update(record.id, { lastLoginAt: now }),
+    ]);
+
+    ReadCache.set(
+      'superadmin_sessions',
+      `token:${tokenHash}`,
+      { session, superAdmin: updated },
+      10_000
+    );
+
+    await AuditService.logEvent({
+      actorSuperAdminId: updated.id,
+      action: 'SUPERADMIN_LOGIN_SUCCESS',
+      resourceType: 'SUPERADMIN',
+      resourceId: updated.id,
+      status: 'SUCCESS',
+      ipAddress,
+      userAgent,
+      metadata: { email: updated.email, role: updated.role, method },
+    });
+
+    return {
+      superAdmin: toSafeSuperAdmin(updated),
+      rawToken,
+      session,
+    };
+  }
+
   public static async validateSession(
     rawToken: string
   ): Promise<{ session: SuperAdminSession; superAdmin: SuperAdminUser } | null> {
@@ -155,7 +244,10 @@ export class SuperAdminService {
     password: string,
     ipAddress?: string,
     userAgent?: string
-  ): Promise<{ superAdmin: SafeSuperAdmin; rawToken: string; session: SuperAdminSession }> {
+  ): Promise<
+    | { requiresTotp: false; superAdmin: SafeSuperAdmin; rawToken: string; session: SuperAdminSession }
+    | { requiresTotp: true; mfaToken: string; superAdmin: SafeSuperAdmin }
+  > {
     const email = emailInput.toLowerCase().trim();
     const record = await ResilientStore.superAdmins.findByEmail(email);
 
@@ -200,37 +292,580 @@ export class SuperAdminService {
       throw new UnauthorizedError('Invalid superadmin email or password.', 'INVALID_CREDENTIALS');
     }
 
-    const updated = await ResilientStore.superAdmins.update(record.id, {
-      lastLoginAt: new Date(),
+    if (record.totpEnabled && record.totpSecretEncrypted) {
+      const mfaToken = createSignedActionToken(record.id, 'superadmin-totp-mfa', 5 * 60);
+      await AuditService.logEvent({
+        actorSuperAdminId: record.id,
+        action: 'SUPERADMIN_LOGIN_TOTP_CHALLENGE',
+        resourceType: 'SUPERADMIN',
+        resourceId: record.id,
+        status: 'SUCCESS',
+        ipAddress,
+        userAgent,
+        metadata: { email: record.email, method: 'PASSWORD' },
+      });
+      return {
+        requiresTotp: true,
+        mfaToken,
+        superAdmin: toSafeSuperAdmin(record),
+      };
+    }
+
+    const issued = await this.issueSession(record, 'PASSWORD', ipAddress, userAgent);
+    return { requiresTotp: false, ...issued };
+  }
+
+  public static async sendLoginOtp(
+    emailInput: string,
+    ipAddress?: string,
+    userAgent?: string
+  ): Promise<{ success: boolean; message: string }> {
+    const email = emailInput.toLowerCase().trim();
+    const record = await ResilientStore.superAdmins.findByEmail(email);
+
+    if (record && record.status === 'SUSPENDED') {
+      throw new ForbiddenError('Your superadmin account has been suspended.', 'ACCOUNT_SUSPENDED');
+    }
+
+    if (record) {
+      const code = Math.floor(100000 + Math.random() * 900000).toString();
+      const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+      await ResilientStore.loginOtps.invalidateAndCreate(
+        superAdminOtpKey(email),
+        hashToken(code),
+        expiresAt
+      );
+
+      logDevAuthOtp({
+        purpose: 'SUPERADMIN_LOGIN_OTP',
+        email,
+        code,
+        expiresAt,
+      });
+
+      void EmailService.sendOtpLoginEmail(
+        email,
+        `${record.firstName} ${record.lastName}`,
+        code
+      ).catch(() => {});
+
+      await AuditService.logEvent({
+        actorSuperAdminId: record.id,
+        action: 'SUPERADMIN_LOGIN_OTP_REQUESTED',
+        resourceType: 'SUPERADMIN',
+        resourceId: record.id,
+        status: 'SUCCESS',
+        ipAddress,
+        userAgent,
+        metadata: { email },
+      });
+    }
+
+    return {
+      success: true,
+      message: `If an active superadmin account exists for ${email}, a 6-digit login code has been dispatched.`,
+    };
+  }
+
+  public static async verifyLoginOtp(
+    emailInput: string,
+    code: string,
+    ipAddress?: string,
+    userAgent?: string
+  ): Promise<
+    | { requiresTotp: false; superAdmin: SafeSuperAdmin; rawToken: string; session: SuperAdminSession }
+    | { requiresTotp: true; mfaToken: string; superAdmin: SafeSuperAdmin }
+  > {
+    const email = emailInput.toLowerCase().trim();
+    const scopedEmail = superAdminOtpKey(email);
+    const otpRecord = await ResilientStore.loginOtps.findLatestUnusedForEmail(scopedEmail);
+
+    if (!otpRecord) {
+      throw new UnauthorizedError('Invalid or unrecognized login code.', 'INVALID_OTP');
+    }
+
+    if (new Date(otpRecord.expiresAt) <= new Date()) {
+      throw new UnauthorizedError('Login code has expired. Please request a new code.', 'OTP_EXPIRED');
+    }
+
+    if ((otpRecord.attempts ?? 0) >= MAX_OTP_ATTEMPTS) {
+      await ResilientStore.loginOtps.markUsed(otpRecord.id);
+      throw new RateLimitError('Maximum OTP attempts exceeded. Request a new code.', 'OTP_ATTEMPTS_EXCEEDED');
+    }
+
+    if (otpRecord.codeHash !== hashToken(code.trim())) {
+      const nextAttempts = (otpRecord.attempts ?? 0) + 1;
+      await ResilientStore.loginOtps.incrementAttempts(
+        otpRecord.id,
+        nextAttempts,
+        nextAttempts >= MAX_OTP_ATTEMPTS
+      );
+      if (nextAttempts >= MAX_OTP_ATTEMPTS) {
+        throw new RateLimitError('Maximum OTP attempts exceeded. Request a new code.', 'OTP_ATTEMPTS_EXCEEDED');
+      }
+      throw new UnauthorizedError('Invalid or unrecognized login code.', 'INVALID_OTP');
+    }
+
+    await ResilientStore.loginOtps.markUsed(otpRecord.id);
+
+    const record = await ResilientStore.superAdmins.findByEmail(email);
+    if (!record) {
+      throw new UnauthorizedError('Superadmin directory account not found.', 'INVALID_CREDENTIALS');
+    }
+    if (record.status === 'SUSPENDED') {
+      throw new ForbiddenError('Your superadmin account has been suspended.', 'ACCOUNT_SUSPENDED');
+    }
+
+    if (record.totpEnabled && record.totpSecretEncrypted) {
+      const mfaToken = createSignedActionToken(record.id, 'superadmin-totp-mfa', 5 * 60);
+      await AuditService.logEvent({
+        actorSuperAdminId: record.id,
+        action: 'SUPERADMIN_LOGIN_TOTP_CHALLENGE',
+        resourceType: 'SUPERADMIN',
+        resourceId: record.id,
+        status: 'SUCCESS',
+        ipAddress,
+        userAgent,
+        metadata: { email: record.email, method: 'EMAIL_OTP' },
+      });
+      return {
+        requiresTotp: true,
+        mfaToken,
+        superAdmin: toSafeSuperAdmin(record),
+      };
+    }
+
+    const issued = await this.issueSession(record, 'EMAIL_OTP', ipAddress, userAgent);
+    return { requiresTotp: false, ...issued };
+  }
+
+  public static async beginTotpSetup(
+    superAdminId: string,
+    ipAddress?: string,
+    userAgent?: string
+  ) {
+    const admin = await ResilientStore.superAdmins.findById(superAdminId);
+    if (!admin) {
+      throw new NotFoundError('Superadmin account not found.', 'SUPERADMIN_NOT_FOUND');
+    }
+
+    const secret = generateTotpSecret();
+    const pendingEncrypted = encryptSecret(secret);
+    await ResilientStore.superAdmins.update(admin.id, {
+      totpPendingSecretEncrypted: pendingEncrypted,
     });
 
-    const rawToken = generateSecureToken(32);
-    const tokenHash = hashToken(rawToken);
-    const expiresAt = new Date(Date.now() + env.SESSION_TTL_SECONDS * 1000);
-    const session = await ResilientStore.superAdminSessions.create({
-      superAdminId: updated.id,
-      tokenHash,
-      expiresAt,
-      ipAddress: ipAddress ?? null,
-      userAgent: userAgent ?? null,
+    const issuer = `${env.MFA_ISSUER || 'IdentityHub'} Superadmin`;
+    const otpauthUrl = buildOtpAuthUri({
+      email: admin.email,
+      secret,
+      issuer,
+      digits: env.MFA_DIGITS,
+      period: env.MFA_PERIOD,
     });
+    const qrCodeDataUrl = await generateTotpQrDataUrl(otpauthUrl);
 
     await AuditService.logEvent({
-      actorSuperAdminId: updated.id,
-      action: 'SUPERADMIN_LOGIN_SUCCESS',
+      actorSuperAdminId: admin.id,
+      action: 'SUPERADMIN_TOTP_SETUP_INITIATED',
       resourceType: 'SUPERADMIN',
-      resourceId: updated.id,
+      resourceId: admin.id,
       status: 'SUCCESS',
       ipAddress,
       userAgent,
-      metadata: { email: updated.email, role: updated.role },
     });
 
     return {
-      superAdmin: toSafeSuperAdmin(updated),
-      rawToken,
-      session,
+      secret,
+      otpauthUrl,
+      qrCodeDataUrl,
+      issuer,
+      digits: env.MFA_DIGITS,
+      period: env.MFA_PERIOD,
     };
+  }
+
+  public static async confirmTotpSetup(
+    superAdminId: string,
+    code: string,
+    ipAddress?: string,
+    userAgent?: string
+  ): Promise<{ superAdmin: SafeSuperAdmin; recoveryCodes: string[] }> {
+    const admin = await ResilientStore.superAdmins.findById(superAdminId);
+    if (!admin) {
+      throw new NotFoundError('Superadmin account not found.', 'SUPERADMIN_NOT_FOUND');
+    }
+    if (!admin.totpPendingSecretEncrypted) {
+      throw new BadRequestError(
+        'No pending authenticator setup found. Generate a new QR code first.',
+        'TOTP_SETUP_NOT_PENDING'
+      );
+    }
+
+    const secret = decryptSecret(admin.totpPendingSecretEncrypted);
+    const { valid, step } = verifyTotpCode(secret, code);
+    if (!valid || step === null) {
+      throw new UnauthorizedError('Invalid authenticator code. Please try again.', 'INVALID_TOTP');
+    }
+
+    const recoveryCodes = generateRecoveryCodeList(8);
+    const recoveryCodeHashes = recoveryCodes.map((c) => hashToken(c));
+
+    const updated = await ResilientStore.superAdmins.update(admin.id, {
+      totpEnabled: true,
+      totpSecretEncrypted: admin.totpPendingSecretEncrypted,
+      totpPendingSecretEncrypted: null,
+      totpVerifiedAt: new Date(),
+      totpLastUsedStep: step,
+      recoveryCodeHashes,
+    });
+
+    await AuditService.logEvent({
+      actorSuperAdminId: admin.id,
+      action: 'SUPERADMIN_TOTP_ENABLED',
+      resourceType: 'SUPERADMIN',
+      resourceId: admin.id,
+      status: 'SUCCESS',
+      ipAddress,
+      userAgent,
+    });
+
+    return { superAdmin: toSafeSuperAdmin(updated), recoveryCodes };
+  }
+
+  public static async disableTotp(
+    superAdminId: string,
+    verification: { password?: string; code?: string },
+    ipAddress?: string,
+    userAgent?: string
+  ): Promise<SafeSuperAdmin> {
+    const admin = await ResilientStore.superAdmins.findById(superAdminId);
+    if (!admin) {
+      throw new NotFoundError('Superadmin account not found.', 'SUPERADMIN_NOT_FOUND');
+    }
+
+    let verified = false;
+    if (verification.password) {
+      verified = await PasswordService.verifyPassword(admin.passwordHash, verification.password);
+    }
+    if (!verified && verification.code && admin.totpSecretEncrypted) {
+      const secret = decryptSecret(admin.totpSecretEncrypted);
+      const { valid } = verifyTotpCode(secret, verification.code);
+      verified = valid;
+    }
+    if (!verified) {
+      throw new UnauthorizedError(
+        'Invalid password or authenticator code provided.',
+        'INVALID_CREDENTIALS'
+      );
+    }
+
+    const updated = await ResilientStore.superAdmins.update(admin.id, {
+      totpEnabled: false,
+      totpSecretEncrypted: null,
+      totpPendingSecretEncrypted: null,
+      totpVerifiedAt: null,
+      totpLastUsedStep: null,
+      recoveryCodeHashes: [],
+    });
+
+    await AuditService.logEvent({
+      actorSuperAdminId: admin.id,
+      action: 'SUPERADMIN_TOTP_DISABLED',
+      resourceType: 'SUPERADMIN',
+      resourceId: admin.id,
+      status: 'SUCCESS',
+      ipAddress,
+      userAgent,
+    });
+
+    return toSafeSuperAdmin(updated);
+  }
+
+  private static async verifyTotpOrRecovery(
+    admin: SuperAdminUser,
+    code: string,
+    ipAddress?: string,
+    userAgent?: string
+  ): Promise<SuperAdminUser> {
+    if (!admin.totpEnabled || !admin.totpSecretEncrypted) {
+      throw new UnauthorizedError(
+        'Authenticator app is not enabled for this superadmin account.',
+        'TOTP_NOT_ENABLED'
+      );
+    }
+
+    const trimmed = code.trim();
+    const isSixDigit = /^\d{6}$/.test(trimmed);
+
+    if (isSixDigit) {
+      const secret = decryptSecret(admin.totpSecretEncrypted);
+      const { valid, step } = verifyTotpCode(secret, trimmed);
+      if (!valid || step === null) {
+        await AuditService.logEvent({
+          actorSuperAdminId: admin.id,
+          action: 'SUPERADMIN_LOGIN_TOTP_FAILED',
+          resourceType: 'SUPERADMIN',
+          resourceId: admin.id,
+          status: 'FAILURE',
+          ipAddress,
+          userAgent,
+        });
+        throw new UnauthorizedError('Invalid authenticator code.', 'INVALID_TOTP');
+      }
+      if (admin.totpLastUsedStep !== null && step <= admin.totpLastUsedStep) {
+        throw new UnauthorizedError(
+          'This authenticator code has already been used. Wait for the next 30-second code.',
+          'TOTP_REPLAYED'
+        );
+      }
+
+      return ResilientStore.superAdmins.update(admin.id, { totpLastUsedStep: step });
+    }
+
+    const normalized = normalizeRecoveryCode(trimmed);
+    const codeHash = hashToken(normalized);
+    const existingHashes = admin.recoveryCodeHashes || [];
+    const idx = existingHashes.indexOf(codeHash);
+    if (idx === -1) {
+      throw new UnauthorizedError('Invalid recovery code.', 'INVALID_RECOVERY_CODE');
+    }
+
+    const remaining = existingHashes.filter((_, i) => i !== idx);
+    return ResilientStore.superAdmins.update(admin.id, { recoveryCodeHashes: remaining });
+  }
+
+  public static async verifyTotpLogin(
+    emailInput: string,
+    code: string,
+    ipAddress?: string,
+    userAgent?: string
+  ): Promise<{ superAdmin: SafeSuperAdmin; rawToken: string; session: SuperAdminSession }> {
+    const email = emailInput.toLowerCase().trim();
+    const record = await ResilientStore.superAdmins.findByEmail(email);
+
+    if (!record) {
+      throw new UnauthorizedError('Invalid authenticator code or superadmin account.', 'INVALID_TOTP');
+    }
+    if (record.status === 'SUSPENDED') {
+      throw new ForbiddenError('Your superadmin account has been suspended.', 'ACCOUNT_SUSPENDED');
+    }
+
+    const verified = await this.verifyTotpOrRecovery(record, code, ipAddress, userAgent);
+    return this.issueSession(verified, 'TOTP', ipAddress, userAgent);
+  }
+
+  public static async completeTotpChallenge(
+    mfaToken: string,
+    code: string,
+    ipAddress?: string,
+    userAgent?: string
+  ): Promise<{ superAdmin: SafeSuperAdmin; rawToken: string; session: SuperAdminSession }> {
+    const payload = verifySignedActionToken(mfaToken, 'superadmin-totp-mfa');
+    if (!payload) {
+      throw new UnauthorizedError(
+        'Your verification session expired. Please sign in again.',
+        'INVALID_MFA_TOKEN'
+      );
+    }
+
+    const record = await ResilientStore.superAdmins.findById(payload.userId);
+    if (!record) {
+      throw new UnauthorizedError('Invalid verification session.', 'INVALID_MFA_TOKEN');
+    }
+    if (record.status === 'SUSPENDED') {
+      throw new ForbiddenError('Your superadmin account has been suspended.', 'ACCOUNT_SUSPENDED');
+    }
+
+    const verified = await this.verifyTotpOrRecovery(record, code, ipAddress, userAgent);
+    return this.issueSession(verified, 'MFA_CHALLENGE', ipAddress, userAgent);
+  }
+
+  public static async requestPasswordReset(
+    emailInput: string,
+    ipAddress?: string,
+    userAgent?: string
+  ): Promise<{ success: boolean; message: string }> {
+    const email = emailInput.toLowerCase().trim();
+    const record = await ResilientStore.superAdmins.findByEmail(email);
+
+    if (record && record.status === 'ACTIVE') {
+      const rawToken = generateSecureToken(32);
+      const tokenHash = hashToken(rawToken);
+      const expiresAt = new Date(Date.now() + 60 * 60 * 1000);
+
+      await ResilientStore.superAdminPasswordResetTokens.invalidateAndCreate(
+        record.id,
+        tokenHash,
+        expiresAt
+      );
+
+      const adminBase = (env.ADMIN_CONSOLE_URL || 'http://localhost:3000').replace(/\/$/, '');
+      const resetUrl = `${adminBase}/reset-password?token=${rawToken}`;
+
+      if (env.NODE_ENV !== 'production') {
+        logger.info(`[Superadmin Password Reset URL for ${record.email}]: ${resetUrl}`);
+      }
+
+      void EmailService.sendPasswordResetEmail(
+        record.email,
+        `${record.firstName} ${record.lastName}`,
+        resetUrl
+      ).catch(() => {});
+
+      await AuditService.logEvent({
+        actorSuperAdminId: record.id,
+        action: 'SUPERADMIN_PASSWORD_RESET_REQUESTED',
+        resourceType: 'SUPERADMIN',
+        resourceId: record.id,
+        status: 'SUCCESS',
+        ipAddress,
+        userAgent,
+      });
+    }
+
+    return {
+      success: true,
+      message:
+        'If the email matches an active superadmin account, a password reset link has been dispatched.',
+    };
+  }
+
+  public static async resetPassword(
+    rawToken: string,
+    newPassword: string,
+    ipAddress?: string,
+    userAgent?: string
+  ): Promise<{ success: boolean; message: string }> {
+    if (!rawToken) {
+      throw new BadRequestError('Password reset token is required', 'INVALID_TOKEN');
+    }
+
+    const tokenHash = hashToken(rawToken);
+    const tokenRecord =
+      await ResilientStore.superAdminPasswordResetTokens.findByTokenHashWithSuperAdmin(tokenHash);
+
+    if (!tokenRecord) {
+      throw new BadRequestError('Invalid or unrecognized password reset token', 'INVALID_TOKEN');
+    }
+    if (tokenRecord.usedAt !== null) {
+      throw new BadRequestError('This password reset link has already been used', 'TOKEN_ALREADY_USED');
+    }
+    if (new Date(tokenRecord.expiresAt) <= new Date()) {
+      throw new BadRequestError('This password reset link has expired.', 'TOKEN_EXPIRED');
+    }
+
+    const newPasswordHash = await PasswordService.hashPassword(newPassword);
+
+    await ResilientStore.superAdminPasswordResetTokens.markUsed(tokenRecord.id);
+    await Promise.all([
+      ResilientStore.superAdmins.update(tokenRecord.superAdminId, {
+        passwordHash: newPasswordHash,
+      }),
+      ResilientStore.superAdminSessions.revokeAllForSuperAdmin(tokenRecord.superAdminId),
+    ]);
+
+    await AuditService.logEvent({
+      actorSuperAdminId: tokenRecord.superAdminId,
+      action: 'SUPERADMIN_PASSWORD_RESET_COMPLETED',
+      resourceType: 'SUPERADMIN',
+      resourceId: tokenRecord.superAdminId,
+      status: 'SUCCESS',
+      ipAddress,
+      userAgent,
+    });
+
+    void EmailService.sendPasswordChangedEmail(
+      tokenRecord.superAdmin.email,
+      `${tokenRecord.superAdmin.firstName} ${tokenRecord.superAdmin.lastName}`,
+      { timestamp: new Date(), ipAddress, userAgent }
+    ).catch(() => {});
+
+    return {
+      success: true,
+      message: 'Superadmin password reset successfully. Please sign in with your new password.',
+    };
+  }
+
+  public static async changeOwnEmail(
+    superAdminId: string,
+    newEmailInput: string,
+    currentPassword: string,
+    ipAddress?: string,
+    userAgent?: string
+  ): Promise<SafeSuperAdmin> {
+    const actor = await ResilientStore.superAdmins.findById(superAdminId);
+    if (!actor) {
+      throw new NotFoundError('Superadmin account not found.', 'SUPERADMIN_NOT_FOUND');
+    }
+
+    const validPw = await PasswordService.verifyPassword(actor.passwordHash, currentPassword);
+    if (!validPw) {
+      throw new UnauthorizedError('Current password is incorrect.', 'INVALID_CREDENTIALS');
+    }
+
+    const nextEmail = newEmailInput.toLowerCase().trim();
+    if (nextEmail === actor.email) {
+      return toSafeSuperAdmin(actor);
+    }
+
+    const existing = await ResilientStore.superAdmins.findByEmail(nextEmail);
+    if (existing && existing.id !== actor.id) {
+      throw new ConflictError('Another superadmin directory account already uses this email.', 'EMAIL_EXISTS');
+    }
+
+    const updated = await ResilientStore.superAdmins.update(actor.id, { email: nextEmail });
+
+    await AuditService.logEvent({
+      actorSuperAdminId: actor.id,
+      action: 'SUPERADMIN_EMAIL_CHANGED',
+      resourceType: 'SUPERADMIN',
+      resourceId: actor.id,
+      status: 'SUCCESS',
+      ipAddress,
+      userAgent,
+      metadata: { previousEmail: actor.email, newEmail: nextEmail },
+    });
+
+    return toSafeSuperAdmin(updated);
+  }
+
+  public static async updateEmailBySuperAdmin(
+    actor: SuperAdminUser,
+    targetId: string,
+    newEmailInput: string,
+    ipAddress?: string,
+    userAgent?: string
+  ): Promise<SafeSuperAdmin> {
+    const target = await ResilientStore.superAdmins.findById(targetId);
+    if (!target) {
+      throw new NotFoundError('Superadmin directory account not found.', 'SUPERADMIN_NOT_FOUND');
+    }
+
+    const nextEmail = newEmailInput.toLowerCase().trim();
+    if (nextEmail === target.email) {
+      return toSafeSuperAdmin(target);
+    }
+
+    const existing = await ResilientStore.superAdmins.findByEmail(nextEmail);
+    if (existing && existing.id !== target.id) {
+      throw new ConflictError('Another superadmin directory account already uses this email.', 'EMAIL_EXISTS');
+    }
+
+    const updated = await ResilientStore.superAdmins.update(target.id, { email: nextEmail });
+
+    await AuditService.logEvent({
+      actorSuperAdminId: actor.id,
+      action: 'SUPERADMIN_EMAIL_UPDATED',
+      resourceType: 'SUPERADMIN',
+      resourceId: target.id,
+      status: 'SUCCESS',
+      ipAddress,
+      userAgent,
+      metadata: { previousEmail: target.email, newEmail: nextEmail },
+    });
+
+    return toSafeSuperAdmin(updated);
   }
 
   public static async logout(

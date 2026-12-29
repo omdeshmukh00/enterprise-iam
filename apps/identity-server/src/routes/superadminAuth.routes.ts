@@ -3,11 +3,53 @@ import { SuperAdminController } from '../controllers/superadmin.controller.js';
 import { authenticateSuperAdmin } from '../middleware/superAdminAuth.js';
 import { validate } from '../middleware/validate.js';
 import { loginRateLimiter } from '../middleware/rateLimiter.js';
-import { superAdminLoginSchema } from '../validators/admin.schema.js';
+import {
+  superAdminLoginSchema,
+  superAdminOtpSendSchema,
+  superAdminOtpVerifySchema,
+  superAdminTotpVerifySchema,
+  superAdminTotpChallengeSchema,
+  superAdminTotpConfirmSchema,
+  superAdminTotpDisableSchema,
+  superAdminForgotPasswordSchema,
+  superAdminResetPasswordSchema,
+  changeOwnSuperAdminEmailSchema,
+} from '../validators/admin.schema.js';
 
 const router: Router = Router();
 
 router.post('/login', loginRateLimiter, validate(superAdminLoginSchema), SuperAdminController.login);
+router.post('/otp/send', loginRateLimiter, validate(superAdminOtpSendSchema), SuperAdminController.sendOtp);
+router.post('/otp/verify', loginRateLimiter, validate(superAdminOtpVerifySchema), SuperAdminController.verifyOtp);
+router.post('/totp/verify', loginRateLimiter, validate(superAdminTotpVerifySchema), SuperAdminController.verifyTotp);
+router.post(
+  '/totp/challenge',
+  loginRateLimiter,
+  validate(superAdminTotpChallengeSchema),
+  SuperAdminController.verifyTotpChallenge
+);
+router.post('/forgot-password', validate(superAdminForgotPasswordSchema), SuperAdminController.forgotPassword);
+router.post('/reset-password', validate(superAdminResetPasswordSchema), SuperAdminController.resetPassword);
+
+router.post('/totp/setup', authenticateSuperAdmin, SuperAdminController.beginTotpSetup);
+router.post(
+  '/totp/confirm',
+  authenticateSuperAdmin,
+  validate(superAdminTotpConfirmSchema),
+  SuperAdminController.confirmTotpSetup
+);
+router.post(
+  '/totp/disable',
+  authenticateSuperAdmin,
+  validate(superAdminTotpDisableSchema),
+  SuperAdminController.disableTotp
+);
+router.patch(
+  '/email',
+  authenticateSuperAdmin,
+  validate(changeOwnSuperAdminEmailSchema),
+  SuperAdminController.changeOwnEmail
+);
 router.post('/logout', authenticateSuperAdmin, SuperAdminController.logout);
 router.get('/me', authenticateSuperAdmin, SuperAdminController.getMe);
 

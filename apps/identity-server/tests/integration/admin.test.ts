@@ -5,6 +5,8 @@ import { prisma } from '../../src/config/database.js';
 import { getMongoDb } from '../../src/db/mongo.js';
 import { ResilientStore } from '../../src/db/resilientStore.js';
 import { PasswordService } from '../../src/services/password.service.js';
+import { generateTotpCode } from '../../src/crypto/totp.js';
+import { generateSecureToken, hashToken } from '../../src/utils/tokens.js';
 
 describe('Isolated Superadmin Directory & 3-Role RBAC Integration Tests', () => {
   const ts = Date.now();
@@ -286,4 +288,148 @@ describe('Isolated Superadmin Directory & 3-Role RBAC Integration Tests', () => 
     expect(logsRes.status).toBe(200);
     expect(Array.isArray(logsRes.body.data.logs)).toBe(true);
   });
+
+  it('supports Superadmin Email OTP, Authenticator TOTP enrollment & 2FA challenge, Forgot Password, and Email Change', async () => {
+    const emailTestOps = `mfa_ops_${ts}@example.com`;
+    const changedOpsEmail = `mfa_ops_renamed_${ts}@example.com`;
+    const selfRenamedEmail = `mfa_ops_self_${ts}@example.com`;
+    const newPassword = 'ResetSuperPassword123!';
+
+    const createRes = await request(app)
+      .post('/admin/superadmins')
+      .set('Cookie', superAdminCookie)
+      .set('X-IdentityHub-Client', 'true')
+      .send({
+        email: emailTestOps,
+        firstName: 'MFA',
+        lastName: 'Operator',
+        password,
+        role: 'MANAGER',
+      });
+    expect(createRes.status).toBe(201);
+    const opsId = createRes.body.data.superAdmin.id;
+
+    try {
+      // 1) Isolated Email OTP login (unknown email MUST NOT auto-provision)
+      const unknownOtpSend = await request(app)
+        .post('/admin/auth/otp/send')
+        .send({ email: `nobody_${ts}@example.com` });
+      expect(unknownOtpSend.status).toBe(200);
+      const unknownInDb = await ResilientStore.superAdmins.findByEmail(`nobody_${ts}@example.com`);
+      expect(unknownInDb).toBeNull();
+
+      const saOtpCode = '884422';
+      await ResilientStore.loginOtps.invalidateAndCreate(
+        `superadmin:${emailTestOps}`,
+        hashToken(saOtpCode),
+        new Date(Date.now() + 5 * 60_000)
+      );
+      const otpLoginRes = await request(app)
+        .post('/admin/auth/otp/verify')
+        .send({ email: emailTestOps, code: saOtpCode });
+      expect(otpLoginRes.status).toBe(200);
+      let opsCookie = extractCookie(otpLoginRes, 'identityhub_superadmin_session');
+
+      // 2) TOTP enrollment & 2FA challenge enforcement
+      const setupRes = await request(app)
+        .post('/admin/auth/totp/setup')
+        .set('Cookie', opsCookie)
+        .set('X-IdentityHub-Client', 'true');
+      expect(setupRes.status).toBe(200);
+      const totpSecret = setupRes.body.data.secret;
+
+      const confirmRes = await request(app)
+        .post('/admin/auth/totp/confirm')
+        .set('Cookie', opsCookie)
+        .set('X-IdentityHub-Client', 'true')
+        .send({ code: generateTotpCode(totpSecret) });
+      expect(confirmRes.status).toBe(200);
+      expect(confirmRes.body.data.superAdmin.totpEnabled).toBe(true);
+      const recoveryCodes: string[] = confirmRes.body.data.recoveryCodes;
+      expect(recoveryCodes).toHaveLength(8);
+
+      // Password login now requires 2FA TOTP challenge
+      const challengeLogin = await request(app)
+        .post('/admin/auth/login')
+        .send({ email: emailTestOps, password });
+      expect(challengeLogin.status).toBe(200);
+      expect(challengeLogin.body.data.requiresTotp).toBe(true);
+      const mfaToken = challengeLogin.body.data.mfaToken;
+
+      const challengeDone = await request(app)
+        .post('/admin/auth/totp/challenge')
+        .send({ mfaToken, code: recoveryCodes[0] });
+      expect(challengeDone.status).toBe(200);
+      opsCookie = extractCookie(challengeDone, 'identityhub_superadmin_session');
+
+      // Direct authenticator login using next recovery code
+      const directTotp = await request(app)
+        .post('/admin/auth/totp/verify')
+        .send({ email: emailTestOps, code: recoveryCodes[1] });
+      expect(directTotp.status).toBe(200);
+
+      // Disable TOTP cleanly with password
+      const disableTotp = await request(app)
+        .post('/admin/auth/totp/disable')
+        .set('Cookie', opsCookie)
+        .set('X-IdentityHub-Client', 'true')
+        .send({ password });
+      expect(disableTotp.status).toBe(200);
+      expect(disableTotp.body.data.superAdmin.totpEnabled).toBe(false);
+
+      // 3) Email change: SUPERADMIN renames operator, operator self-renames with currentPassword
+      const adminRename = await request(app)
+        .patch(`/admin/superadmins/${opsId}/email`)
+        .set('Cookie', superAdminCookie)
+        .set('X-IdentityHub-Client', 'true')
+        .send({ email: changedOpsEmail });
+      expect(adminRename.status).toBe(200);
+      expect(adminRename.body.data.superAdmin.email).toBe(changedOpsEmail);
+
+      // VIEWER / MANAGER cannot rename someone else's directory email
+      const mgrRenameDenied = await request(app)
+        .patch(`/admin/superadmins/${superAdminId}/email`)
+        .set('Cookie', opsCookie)
+        .set('X-IdentityHub-Client', 'true')
+        .send({ email: `blocked_${ts}@example.com` });
+      expect(mgrRenameDenied.status).toBe(403);
+
+      const selfRename = await request(app)
+        .patch('/admin/auth/email')
+        .set('Cookie', opsCookie)
+        .set('X-IdentityHub-Client', 'true')
+        .send({ newEmail: selfRenamedEmail, currentPassword: password });
+      expect(selfRename.status).toBe(200);
+      expect(selfRename.body.data.superAdmin.email).toBe(selfRenamedEmail);
+
+      // 4) Superadmin Forgot / Reset password revokes existing sessions
+      const rawReset = generateSecureToken(32);
+      await ResilientStore.superAdminPasswordResetTokens.invalidateAndCreate(
+        opsId,
+        hashToken(rawReset),
+        new Date(Date.now() + 60 * 60_000)
+      );
+      const resetRes = await request(app).post('/admin/auth/reset-password').send({
+        token: rawReset,
+        newPassword,
+        confirmPassword: newPassword,
+      });
+      expect(resetRes.status).toBe(200);
+
+      // Previous session invalidated immediately; new password works
+      const oldSessionRes = await request(app).get('/admin/auth/me').set('Cookie', opsCookie);
+      expect(oldSessionRes.status).toBe(401);
+
+      const newLogin = await request(app)
+        .post('/admin/auth/login')
+        .send({ email: selfRenamedEmail, password: newPassword });
+      expect(newLogin.status).toBe(200);
+    } finally {
+      await request(app)
+        .delete(`/admin/superadmins/${opsId}`)
+        .set('Cookie', superAdminCookie)
+        .set('X-IdentityHub-Client', 'true')
+        .catch(() => {});
+    }
+  }, 45000);
 });

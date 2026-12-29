@@ -9,6 +9,7 @@ import {
   createSuperAdminSchema,
   updateSuperAdminRoleSchema,
   updateSuperAdminStatusSchema,
+  updateSuperAdminEmailSchema,
 } from '../validators/admin.schema.js';
 
 const router: Router = Router();
@@ -92,6 +93,12 @@ router.post(
   authorizeSuperAdmin(['SUPERADMIN'], ['admin:superadmins:manage']),
   validate(createSuperAdminSchema),
   SuperAdminController.createAccount
+);
+router.patch(
+  '/superadmins/:id/email',
+  authorizeSuperAdmin(['SUPERADMIN'], ['admin:superadmins:manage']),
+  validate(updateSuperAdminEmailSchema),
+  SuperAdminController.updateEmail
 );
 router.patch(
   '/superadmins/:id/role',
