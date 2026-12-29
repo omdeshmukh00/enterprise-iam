@@ -92,6 +92,11 @@ async function seedDatabase() {
   });
 
   // 1. Seed Regular Users (`users` directory — strictly separated from `superadmin_users`)
+  await prisma.user.updateMany({
+    where: { username: 'om', email: { not: adminEmail } },
+    data: { username: null },
+  });
+
   const adminUser = await prisma.user.upsert({
     where: { email: adminEmail },
     update: {

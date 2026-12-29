@@ -185,23 +185,30 @@ model AuditLog {
 }
 
 model SuperAdminUser {
-  id           String         @id @default(uuid())
-  email        String         @unique
-  passwordHash String
-  firstName    String
-  lastName     String
-  role         SuperAdminRole @default(VIEWER)
-  status       UserStatus     @default(ACTIVE)
-  createdById  String?
-  lastLoginAt  DateTime?
-  version      Int            @default(1)
-  createdAt    DateTime       @default(now())
-  updatedAt    DateTime       @updatedAt
+  id                         String         @id @default(uuid())
+  email                      String         @unique
+  passwordHash               String
+  firstName                  String
+  lastName                   String
+  role                       SuperAdminRole @default(VIEWER)
+  status                     UserStatus     @default(ACTIVE)
+  totpEnabled                Boolean        @default(false)
+  totpSecretEncrypted        String?
+  totpPendingSecretEncrypted String?
+  totpVerifiedAt             DateTime?
+  totpLastUsedStep           Int?
+  recoveryCodeHashes         String[]       @default([])
+  createdById                String?
+  lastLoginAt                DateTime?
+  version                    Int            @default(1)
+  createdAt                  DateTime       @default(now())
+  updatedAt                  DateTime       @updatedAt
 
-  createdBy     SuperAdminUser?     @relation("SuperAdminCreator", fields: [createdById], references: [id], onDelete: SetNull)
-  createdAdmins SuperAdminUser[]    @relation("SuperAdminCreator")
-  sessions      SuperAdminSession[]
-  auditLogs     AuditLog[]          @relation("SuperAdminAuditLogs")
+  createdBy           SuperAdminUser?                @relation("SuperAdminCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  createdAdmins       SuperAdminUser[]               @relation("SuperAdminCreator")
+  sessions            SuperAdminSession[]
+  passwordResetTokens SuperAdminPasswordResetToken[]
+  auditLogs           AuditLog[]                     @relation("SuperAdminAuditLogs")
 
   @@index([email])
   @@index([role])
@@ -226,6 +233,21 @@ model SuperAdminSession {
   @@index([tokenHash])
   @@index([expiresAt])
   @@map("superadmin_sessions")
+}
+
+model SuperAdminPasswordResetToken {
+  id           String    @id @default(uuid())
+  superAdminId String
+  tokenHash    String    @unique
+  expiresAt    DateTime
+  usedAt       DateTime?
+  createdAt    DateTime  @default(now())
+
+  superAdmin SuperAdminUser @relation(fields: [superAdminId], references: [id], onDelete: Cascade)
+
+  @@index([superAdminId])
+  @@index([tokenHash])
+  @@map("superadmin_password_reset_tokens")
 }
 
 model Application {

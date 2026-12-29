@@ -21,6 +21,8 @@ export interface SuperAdminProfile {
   lastName: string;
   role: SuperAdminRole;
   status: UserStatus;
+  totpEnabled: boolean;
+  totpVerifiedAt: string | null;
   createdById: string | null;
   lastLoginAt: string | null;
   createdAt: string;
