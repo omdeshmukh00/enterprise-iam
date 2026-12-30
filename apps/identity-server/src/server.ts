@@ -43,7 +43,6 @@ const server = app.listen(env.PORT, async () => {
       await Promise.allSettled([
         ClientService.ensureDefaultDevelopmentClients(),
         ResilientStore.superAdmins.listAll(),
-        ResilientStore.organizations.findBySlug('neon-org'),
       ]);
       console.log('🛡️ OAuth Clients & Read Cache: Warmed cleanly');
     } catch (err) {

@@ -195,7 +195,41 @@ importers:
         specifier: ^5.0.1
         version: 5.0.1(@types/node@20.19.43)(vite@8.3.1(@types/node@20.19.43)(esbuild@0.28.2)(jiti@1.21.7)(tsx@4.23.12))
 
-  apps/neon-demo:
+  apps/portal-1:
+    dependencies:
+      '@identityhub/node':
+        specifier: workspace:*
+        version: link:../../packages/identityhub-node
+      '@identityhub/shared-types':
+        specifier: workspace:*
+        version: link:../../packages/shared-types
+      cookie-parser:
+        specifier: ^1.4.6
+        version: 1.4.7
+      dotenv:
+        specifier: ^16.4.5
+        version: 16.6.1
+      express:
+        specifier: ^4.19.2
+        version: 4.22.2
+    devDependencies:
+      '@types/cookie-parser':
+        specifier: ^1.4.7
+        version: 1.4.10(@types/express@4.17.25)
+      '@types/express':
+        specifier: ^4.17.21
+        version: 4.17.25
+      '@types/node':
+        specifier: ^20.12.12
+        version: 20.19.43
+      tsx:
+        specifier: ^4.19.1
+        version: 4.23.12
+      typescript:
+        specifier: ^5.4.5
+        version: 5.9.3
+
+  apps/portal-2:
     dependencies:
       '@identityhub/node':
         specifier: workspace:*

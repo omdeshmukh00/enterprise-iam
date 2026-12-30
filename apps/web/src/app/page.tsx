@@ -23,7 +23,7 @@ const DASHBOARD_URL = (process.env.NEXT_PUBLIC_DASHBOARD_URL || 'http://localhos
   /\/$/,
   ''
 );
-const NEON_MAIN_URL = (process.env.NEXT_PUBLIC_NEON_MAIN_URL || 'http://localhost:5173').replace(
+const PORTAL_1_URL = (process.env.NEXT_PUBLIC_PORTAL_1_URL || 'http://localhost:5173').replace(
   /\/$/,
   ''
 );
@@ -76,7 +76,7 @@ export default function LandingPage() {
   const [copiedEnv, setCopiedEnv] = useState(false);
 
   const dashboardHref = DASHBOARD_URL.endsWith('/apps') ? DASHBOARD_URL : `${DASHBOARD_URL}/apps`;
-  const envSample = `IAM_SECRET_KEY=ih_sk_test_<your_service_secret>\nIAM_IDENTITY_URL=http://localhost:5000/oauth/authorize?appname=NEON-MAIN`;
+  const envSample = `IAM_SECRET_KEY=ih_sk_test_<your_service_secret>\nIAM_IDENTITY_URL=http://localhost:5000/oauth/authorize?appname=TESTING-P1-MAIN`;
 
   return (
     <div className="min-h-screen bg-[#F6F6F6] text-[#18181B]">
@@ -176,12 +176,12 @@ export default function LandingPage() {
                 <span>Read documentation</span>
               </Link>
               <a
-                href={NEON_MAIN_URL}
+                href={PORTAL_1_URL}
                 target="_blank"
                 rel="noreferrer"
                 className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg text-xs font-medium text-[#71717A] hover:text-[#18181B]"
               >
-                <span>Explore Neon SSO Demo</span>
+                <span>Open Live SSO Portal</span>
                 <ArrowRight className="w-3 h-3" />
               </a>
             </div>
@@ -191,8 +191,8 @@ export default function LandingPage() {
           <div className="lg:col-span-6 application-grid-background border border-[#E4E4E7] rounded-2xl p-6 sm:p-8 flex items-center justify-center">
             <HostedAuthCard
               isPreview
-              appName="Neon Employee Portal"
-              title="Sign in to Neon"
+              appName="Testing Portal 1"
+              title="Sign in to Workspace"
               subtitle="Welcome back! Please sign in to continue."
             />
           </div>

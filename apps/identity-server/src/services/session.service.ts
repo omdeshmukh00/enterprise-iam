@@ -29,7 +29,8 @@ export class SessionService {
   }
 
   public static async createApplicationSession(options: {
-    userId: string;
+    userId?: string | null;
+    appUserId?: string | null;
     clientId: string;
     applicationId?: string | null;
     centralSessionId?: string | null;
@@ -40,7 +41,8 @@ export class SessionService {
     const { deviceName, browser, os } = parseUserAgentMetadata(options.userAgent);
     const doc: ApplicationSession = {
       id: crypto.randomUUID(),
-      userId: options.userId,
+      userId: options.appUserId ? null : options.userId ?? null,
+      appUserId: options.appUserId ?? null,
       clientId: options.clientId,
       applicationId: options.applicationId ?? null,
       centralSessionId: options.centralSessionId ?? null,
@@ -119,15 +121,26 @@ export class SessionService {
 
   public static async revokeApplicationSession(options: {
     userId?: string;
+    appUserId?: string;
     clientId: string;
     appSessionId?: string;
   }): Promise<number> {
     if (options.appSessionId) {
-      await ResilientStore.applicationSessions.revokeById(options.appSessionId, options.userId);
+      await ResilientStore.applicationSessions.revokeById(options.appSessionId);
       return 1;
     }
+    if (options.appUserId) {
+      return ResilientStore.applicationSessions.revokeByActorAndClient(
+        { appUserId: options.appUserId },
+        options.clientId
+      );
+    }
     if (options.userId) {
-      return ResilientStore.applicationSessions.revokeByUserAndClient(options.userId, options.clientId);
+      const [uCount, auCount] = await Promise.all([
+        ResilientStore.applicationSessions.revokeByActorAndClient({ userId: options.userId }, options.clientId),
+        ResilientStore.applicationSessions.revokeByActorAndClient({ appUserId: options.userId }, options.clientId),
+      ]);
+      return Math.max(uCount, auCount);
     }
     return 0;
   }

@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { Request, Response, NextFunction } from 'express';
 import { AuthService } from '../services/auth.service.js';
+import { AppAuthService } from '../services/appAuth.service.js';
 import { VerificationService } from '../services/verification.service.js';
 import { PasswordResetService } from '../services/passwordReset.service.js';
 import { SessionService } from '../services/session.service.js';
@@ -654,12 +655,14 @@ export class AuthController {
       }
 
       // Bind Google id_token audience to expected OAuth Client ID when present
+      let idTokenPicture: string | undefined;
       if (tokenData.id_token) {
         const parts = tokenData.id_token.split('.');
         if (parts.length === 3) {
           try {
             const claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
               aud?: string;
+              picture?: string;
             };
             if (claims.aud && claims.aud !== googleCfg.clientId) {
               return res.redirect(
@@ -667,6 +670,9 @@ export class AuthController {
                   error: 'Google identity token audience did not match the application client.',
                 })
               );
+            }
+            if (typeof claims.picture === 'string' && claims.picture.trim()) {
+              idTokenPicture = claims.picture.trim();
             }
           } catch {
             // Fall through cleanly to OpenID userinfo fetch
@@ -682,6 +688,7 @@ export class AuthController {
         email: string;
         given_name?: string;
         family_name?: string;
+        picture?: string;
         email_verified?: boolean;
       };
 
@@ -691,12 +698,55 @@ export class AuthController {
         );
       }
 
+      const googleAvatarUrl = profile.picture || idTokenPicture;
+
+      const isAppAuthFlow = Boolean(
+        state.clientId || state.appname || state.applicationId || state.loginPath === '/sso/login'
+      );
+
+      if (isAppAuthFlow && (state.applicationId || appCtx?.application?.id || state.clientId || state.appname)) {
+        const result = await AppAuthService.authenticateWithGoogle(
+          {
+            googleId: profile.sub,
+            email: profile.email,
+            firstName: profile.given_name || 'Google',
+            lastName: profile.family_name || 'User',
+            avatarUrl: googleAvatarUrl,
+            emailVerified: profile.email_verified,
+            clientId: state.clientId || undefined,
+            appname: state.appname || undefined,
+            applicationId: state.applicationId || appCtx?.application?.id || undefined,
+          },
+          getClientIp(req),
+          getUserAgent(req)
+        );
+
+        if (result.requiresTotp) {
+          return res.redirect(buildFrontendUrl({ mfa_token: result.mfaToken }));
+        }
+
+        if (result.requiresMfaSetup) {
+          return res.redirect(
+            buildFrontendUrl({ setup_token: result.totpSetup.setupToken || '' })
+          );
+        }
+
+        AppAuthService.setSessionCookie(res, result.rawToken);
+        const safeTarget = sanitizeAppRedirect(
+          state.returnTo,
+          dashboardUrl,
+          appCtx?.client?.redirectUris ?? []
+        );
+        return res.redirect(safeTarget);
+      }
+
       const result = await AuthService.authenticateWithGoogle(
         {
           googleId: profile.sub,
           email: profile.email,
           firstName: profile.given_name || 'Google',
           lastName: profile.family_name || 'User',
+          avatarUrl: googleAvatarUrl,
           emailVerified: profile.email_verified,
           clientId: state.clientId || state.appname || undefined,
           applicationId: state.applicationId || appCtx?.application?.id || undefined,

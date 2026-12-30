@@ -1,4 +1,13 @@
-import { Membership, OAuthClient, Organization, Role, Service, TenantRole, User } from '@prisma/client';
+import {
+  AppServiceUser,
+  Membership,
+  OAuthClient,
+  Organization,
+  Role,
+  Service,
+  TenantRole,
+  User,
+} from '@prisma/client';
 import { ResilientStore } from '../db/resilientStore.js';
 import { AuditService } from './audit.service.js';
 import { ForbiddenError, NotFoundError } from '../utils/errors.js';
@@ -279,5 +288,143 @@ export class AuthorizationService {
     }
 
     return { organization, membership, service, allowedServices };
+  }
+
+  public static async resolveAppUserServiceKeys(
+    appUser: AppServiceUser,
+    organizationId: string
+  ): Promise<string[]> {
+    const services = await ResilientStore.services.listByOrganization(organizationId);
+    if (services.length === 0) {
+      return appUser.allowedServices ?? [];
+    }
+
+    const accesses = await ResilientStore.serviceAccesses.listByServiceIds(services.map((s) => s.id));
+    const userAccessMap = new Map(
+      accesses.filter((a) => a.appUserId === appUser.id).map((a) => [a.serviceId, a])
+    );
+
+    const effective = new Set<string>(appUser.allowedServices ?? []);
+    for (const svc of services) {
+      if (svc.accessPolicy === 'ALL_MEMBERS') {
+        effective.add(svc.serviceKey);
+        continue;
+      }
+      const explicit = userAccessMap.get(svc.id);
+      if (explicit) {
+        if (explicit.revokedAt !== null || !explicit.granted) {
+          effective.delete(svc.serviceKey);
+        } else {
+          effective.add(svc.serviceKey);
+        }
+      }
+    }
+
+    return Array.from(effective);
+  }
+
+  /**
+   * Authoritative server-side enforcement for isolated AppServices users (app_service_users).
+   * Enforces application scoping, account suspension, active tenant/service, and RBAC ServiceAccess.
+   */
+  public static async assertAppServiceAccess(
+    appUser: AppServiceUser,
+    client: OAuthClient,
+    context?: { ipAddress?: string; userAgent?: string }
+  ): Promise<{
+    organization: Organization | null;
+    service: Service | null;
+    allowedServices: string[];
+  }> {
+    if (appUser.status === 'SUSPENDED') {
+      throw new ForbiddenError('Account has been suspended.', 'ACCOUNT_SUSPENDED');
+    }
+
+    if (!client.applicationId || appUser.applicationId !== client.applicationId) {
+      throw new ForbiddenError(
+        'Your session belongs to a different application directory.',
+        'APPLICATION_ACCESS_DENIED'
+      );
+    }
+
+    const parentApp = await ResilientStore.applications.findById(client.applicationId);
+    if (!parentApp || !parentApp.isActive) {
+      throw new ForbiddenError('This application is currently disabled.', 'APPLICATION_DISABLED');
+    }
+
+    const organization = client.organizationId
+      ? await ResilientStore.organizations.findById(client.organizationId)
+      : null;
+
+    if (organization && !organization.isActive) {
+      throw new ForbiddenError('This organization tenant is currently inactive.', 'TENANT_INACTIVE');
+    }
+
+    if (organization && appUser.organizationId && appUser.organizationId !== organization.id) {
+      throw new ForbiddenError(
+        `You do not belong to organization "${organization.name}".`,
+        'TENANT_ACCESS_DENIED'
+      );
+    }
+
+    const service = await ResilientStore.services.findByClientId(client.clientId);
+    if (service && !service.isActive) {
+      await AuditService.logEvent({
+        actorAppUserId: appUser.id,
+        action: 'SERVICE_ACCESS_DENIED',
+        resourceType: 'SERVICE',
+        resourceId: service.id,
+        status: 'FAILURE',
+        ipAddress: context?.ipAddress,
+        userAgent: context?.userAgent,
+        metadata: { reason: 'SERVICE_INACTIVE', appname: service.appname },
+      });
+      throw new ForbiddenError(
+        `Service "${service.name}" is currently suspended${organization ? ` by ${organization.name}` : ''}.`,
+        'SERVICE_DISABLED'
+      );
+    }
+
+    const allowedServices = organization
+      ? await this.resolveAppUserServiceKeys(appUser, organization.id)
+      : (appUser.allowedServices ?? []);
+
+    if (service && service.accessPolicy !== 'ALL_MEMBERS') {
+      const access = await ResilientStore.serviceAccesses.findByServiceAndAppUser(service.id, appUser.id);
+      const isPermitted = access
+        ? access.granted && access.revokedAt === null
+        : allowedServices.includes(service.serviceKey);
+
+      if (!isPermitted) {
+        await AuditService.logEvent({
+          actorAppUserId: appUser.id,
+          action: 'SERVICE_ACCESS_DENIED',
+          resourceType: 'SERVICE',
+          resourceId: service.id,
+          status: 'FAILURE',
+          ipAddress: context?.ipAddress,
+          userAgent: context?.userAgent,
+          metadata: {
+            reason: 'SERVICE_PERMISSION_NOT_GRANTED',
+            serviceKey: service.serviceKey,
+            serviceName: service.name,
+            organizationName: organization?.name ?? null,
+          },
+        });
+        const err = new ForbiddenError(
+          `You don't have permission to access ${service.name}. Contact your organization administrator to request access.`,
+          'SERVICE_ACCESS_DENIED'
+        ) as ForbiddenError & { details?: Record<string, unknown> };
+        err.details = {
+          serviceName: service.name,
+          serviceKey: service.serviceKey,
+          organizationName: organization?.name ?? null,
+          organizationSlug: organization?.slug ?? null,
+        };
+        throw err;
+      }
+    }
+
+    return { organization, service, allowedServices };
   }
 }

@@ -14,6 +14,10 @@ import {
 import { ConfirmDialog, useToast } from '@identityhub/ui';
 import { useApplication } from '@/context/ApplicationContext';
 import { dashboardApi } from '@/lib/api';
+import {
+  clearOneTimeClientSecret,
+  setOneTimeClientSecret,
+} from '@/lib/ephemeralSecretStore';
 
 export default function ApplicationCredentialsPage() {
   const { applicationId, application, reload } = useApplication();
@@ -64,6 +68,7 @@ export default function ApplicationCredentialsPage() {
         clientId: targetClientId,
         name: newKeyName.trim() || 'Server Secret',
       });
+      setOneTimeClientSecret(res.credential.clientId, res.rawSecret);
       setRevealedSecret({
         label: `${res.credential.name} (${res.credential.clientId})`,
         rawSecret: res.rawSecret,
@@ -82,6 +87,7 @@ export default function ApplicationCredentialsPage() {
     setRotatingId(credId);
     try {
       const res = await dashboardApi.applications.rotateCredential(applicationId, credId);
+      setOneTimeClientSecret(clientId, res.rawSecret);
       setRevealedSecret({
         label: `Rotated secret (${clientId})`,
         rawSecret: res.rawSecret,
@@ -100,7 +106,11 @@ export default function ApplicationCredentialsPage() {
     if (!revokeTargetId) return;
     setRevoking(true);
     try {
+      const revokedCred = application.credentials.find((c) => c.id === revokeTargetId);
       await dashboardApi.applications.revokeCredential(applicationId, revokeTargetId);
+      if (revokedCred?.clientId) {
+        clearOneTimeClientSecret(revokedCred.clientId);
+      }
       notify('Credential revoked.', 'success');
       setRevokeTargetId(null);
       await reload();
@@ -161,7 +171,11 @@ export default function ApplicationCredentialsPage() {
                 onClick={() => copyText('reveal-url', revealedSecret.identityUrl)}
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-white border border-[#E4E4E7] text-[11px] font-sans font-medium shrink-0"
               >
-                <Copy className="w-3 h-3" />
+                {copiedId === 'reveal-url' ? (
+                  <Check className="w-3 h-3 text-[#16A34A]" />
+                ) : (
+                  <Copy className="w-3 h-3" />
+                )}
                 <span>Copy URL</span>
               </button>
             </div>

@@ -12,10 +12,12 @@ import {
   User,
 } from '@prisma/client';
 import { ResilientStore } from '../db/resilientStore.js';
+import { ReadCache } from '../db/readCache.js';
 import { AuthorizationService } from './authorization.service.js';
 import { OrganizationService } from './organization.service.js';
 import { AuditService } from './audit.service.js';
 import { SessionService } from './session.service.js';
+import { PasswordService } from './password.service.js';
 import { EmailService } from './email.service.js';
 import { DEFAULT_GOOGLE_SCOPES, normalizeDomain } from './accessPolicy.service.js';
 import { encryptSecret } from '../crypto/encryption.js';
@@ -211,13 +213,14 @@ export class ApplicationService {
     return Promise.all(apps.map((app) => this.buildSummary(app)));
   }
 
-  private static async buildSummary(app: Application) {
-    const [envs, authCfg, branding, clients, ssoConnections] = await Promise.all([
+  private static async buildSummaryBundle(app: Application) {
+    const [envs, authCfg, branding, clients, ssoConnections, appUsers] = await Promise.all([
       ResilientStore.applicationEnvironments.listByApplication(app.id),
       ResilientStore.authConfigs.findByApplicationId(app.id),
       ResilientStore.brandings.findByApplicationId(app.id),
       ResilientStore.oauthClients.findByApplicationId(app.id),
       ResilientStore.ssoConnections.listByApplication(app.id),
+      ResilientStore.appServiceUsers.listByApplication(app.id),
     ]);
 
     const primaryClient = clients[0] || null;
@@ -228,7 +231,7 @@ export class ApplicationService {
       orgId ? ResilientStore.memberships.listByOrganization(orgId) : Promise.resolve([]),
     ]);
 
-    return {
+    const summary = {
       id: app.id,
       name: app.name,
       slug: app.slug,
@@ -241,7 +244,7 @@ export class ApplicationService {
       organizationId: org?.id ?? null,
       organizationSlug: org?.slug ?? null,
       serviceCount: services.length || clients.length,
-      memberCount: members.length,
+      memberCount: appUsers.length > 0 ? appUsers.length : members.length,
       hasProductionEnvironment: envs.some((e) => e.slug === 'prod' && e.isActive),
       authConfig: toAuthConfigDto(authCfg),
       accessPolicy: toAccessPolicyDto(authCfg),
@@ -267,6 +270,13 @@ export class ApplicationService {
       createdAt: app.createdAt,
       updatedAt: app.updatedAt,
     };
+
+    return { summary, envs, clients, services, appUsers };
+  }
+
+  private static async buildSummary(app: Application) {
+    const bundle = await this.buildSummaryBundle(app);
+    return bundle.summary;
   }
 
   public static async createApplication(
@@ -601,17 +611,27 @@ export class ApplicationService {
   }
 
   public static async getApplicationDetails(user: User, appId: string) {
+    const cacheKey = `details:${user.id}:${appId}`;
+    if (ReadCache.isEnabled()) {
+      const cached = ReadCache.get<Awaited<ReturnType<typeof ApplicationService.computeApplicationDetails>>>(
+        'application_details',
+        cacheKey
+      );
+      if (cached) return cached;
+    }
+
+    const result = await this.computeApplicationDetails(user, appId);
+    ReadCache.set('application_details', cacheKey, result, 60_000);
+    return result;
+  }
+
+  private static async computeApplicationDetails(user: User, appId: string) {
     const app = await this.assertManageApplication(user, appId);
-    const summary = await this.buildSummary(app);
-    const [envs, clients] = await Promise.all([
-      ResilientStore.applicationEnvironments.listByApplication(app.id),
-      ResilientStore.oauthClients.findByApplicationId(app.id),
-    ]);
+    const { summary, envs, clients, services: rawServices } = await this.buildSummaryBundle(app);
 
     const clientIds = clients.map((c) => c.clientId);
-    const [creds, rawServices, appSessions, recentLogs] = await Promise.all([
+    const [creds, appSessions, recentLogs] = await Promise.all([
       ResilientStore.credentials.listByClientIds(clientIds),
-      summary.organizationId ? ResilientStore.services.listByOrganization(summary.organizationId) : Promise.resolve([]),
       ResilientStore.applicationSessions.listActiveForClientIds(clientIds),
       ResilientStore.auditLogs.findForResourceIds([app.id, ...clientIds], 30),
     ]);
@@ -651,9 +671,9 @@ export class ApplicationService {
 
     const successfulLogins = recentLogs.filter((l) => l.action === 'OAUTH_TOKEN_ISSUED').length;
     const failedLogins = recentLogs.filter((l) => l.status === 'FAILURE').length;
-    const uniqueUsers = new Set(appSessions.map((s) => s.userId));
+    const uniqueUsers = new Set(appSessions.map((s) => s.appUserId || s.userId).filter(Boolean));
 
-    return {
+    const result = {
       ...summary,
       environments: envs.map((e) => ({
         id: e.id,
@@ -702,6 +722,7 @@ export class ApplicationService {
         userAgent: l.userAgent,
       })),
     };
+    return result;
   }
 
   public static async updateApplication(
@@ -1246,53 +1267,42 @@ export class ApplicationService {
 
   public static async getApplicationUsersAndMatrix(user: User, appId: string) {
     const app = await this.assertManageApplication(user, appId);
-    const summary = await this.buildSummary(app);
+    const { summary, clients, services, appUsers } = await this.buildSummaryBundle(app);
+    const clientIds = clients.map((c) => c.clientId);
+    const activeSessions = await ResilientStore.applicationSessions.listActiveForClientIds(clientIds);
 
     if (!summary.organizationId) {
-      const clients = await ResilientStore.oauthClients.findByApplicationId(app.id);
-      const clientIds = clients.map((c) => c.clientId);
-      const sessions = await ResilientStore.applicationSessions.listActiveForClientIds(clientIds);
-      const userIds = Array.from(new Set(sessions.map((s) => s.userId)));
-      const users = (await Promise.all(userIds.map((uid) => ResilientStore.users.findById(uid)))).filter(
-        (u): u is User => Boolean(u)
-      );
       return {
         mode: 'CONSUMER' as const,
         services: [],
-        employees: users.map((u) => ({
+        employees: appUsers.map((u) => ({
+          id: u.id,
           userId: u.id,
           email: u.email,
           username: u.username,
           firstName: u.firstName,
           lastName: u.lastName,
           userStatus: u.status,
-          role: 'MEMBER' as TenantRole,
-          department: null,
-          allowedServices: [],
+          systemRole: 'USER' as const,
+          role: u.role,
+          department: u.department,
+          allowedServices: u.allowedServices ?? [],
           joinedAt: u.createdAt,
         })),
         invitations: [],
-        activeSessions: sessions,
+        activeSessions,
       };
     }
 
-    const [members, services, invitations, clients] = await Promise.all([
-      ResilientStore.memberships.listByOrganization(summary.organizationId),
-      ResilientStore.services.listByOrganization(summary.organizationId),
+    const [invitations, accesses] = await Promise.all([
       ResilientStore.invitations.listByOrganization(summary.organizationId),
-      ResilientStore.oauthClients.findByApplicationId(app.id),
+      ResilientStore.serviceAccesses.listByServiceIds(services.map((s) => s.id)),
     ]);
 
-    const serviceIds = services.map((s) => s.id);
-    const accesses = await ResilientStore.serviceAccesses.listByServiceIds(serviceIds);
-    const activeSessions = await ResilientStore.applicationSessions.listActiveForClientIds(
-      clients.map((c) => c.clientId)
-    );
-
-    const employees = members.map((m) => {
-      const grantedSet = new Set<string>(m.allowedServices ?? []);
+    const employees = appUsers.map((u) => {
+      const grantedSet = new Set<string>(u.allowedServices ?? []);
       for (const svc of services) {
-        const explicit = accesses.find((a) => a.serviceId === svc.id && a.userId === m.userId);
+        const explicit = accesses.find((a) => a.serviceId === svc.id && a.appUserId === u.id);
         if (explicit) {
           if (explicit.revokedAt === null && explicit.granted) {
             grantedSet.add(svc.serviceKey);
@@ -1303,18 +1313,18 @@ export class ApplicationService {
       }
 
       return {
-        id: m.id,
-        userId: m.userId,
-        email: m.user.email,
-        username: m.user.username,
-        firstName: m.user.firstName,
-        lastName: m.user.lastName,
-        userStatus: m.user.status,
-        systemRole: m.user.role,
-        role: m.role,
-        department: m.department,
+        id: u.id,
+        userId: u.id,
+        email: u.email,
+        username: u.username,
+        firstName: u.firstName,
+        lastName: u.lastName,
+        userStatus: u.status,
+        systemRole: 'USER' as const,
+        role: u.role,
+        department: u.department,
         allowedServices: Array.from(grantedSet),
-        joinedAt: m.createdAt,
+        joinedAt: u.createdAt,
       };
     });
 
@@ -1333,6 +1343,10 @@ export class ApplicationService {
     appId: string,
     payload: {
       email: string;
+      firstName?: string;
+      lastName?: string;
+      username?: string;
+      password?: string;
       role: TenantRole;
       department?: string | null;
       allowedServices: string[];
@@ -1342,24 +1356,85 @@ export class ApplicationService {
   ) {
     const app = await this.assertManageApplication(user, appId);
     const summary = await this.buildSummary(app);
-    if (!summary.organizationId) {
-      throw new BadRequestError('Invitations require a B2B Organization application.', 'B2B_ONLY');
+    const emailLower = payload.email.toLowerCase().trim();
+    const existingAppUser = await ResilientStore.appServiceUsers.findByEmail(app.id, emailLower);
+    const services = summary.organizationId
+      ? await ResilientStore.services.listByOrganization(summary.organizationId)
+      : [];
+
+    const syncAppUserServiceAccesses = async (appUserId: string, allowed: string[]) => {
+      const now = new Date();
+      for (const svc of services) {
+        const granted = allowed.includes(svc.serviceKey);
+        await ResilientStore.serviceAccesses.upsert({
+          id: crypto.randomUUID(),
+          serviceId: svc.id,
+          userId: null,
+          appUserId,
+          membershipId: null,
+          granted,
+          grantedByUserId: user.id,
+          version: 1,
+          revokedAt: granted ? null : now,
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+    };
+
+    if (existingAppUser) {
+      const patch: Partial<typeof existingAppUser> = {
+        role: payload.role,
+        department: payload.department !== undefined ? payload.department : existingAppUser.department,
+        allowedServices: payload.allowedServices,
+      };
+      if (payload.password) {
+        patch.passwordHash = await PasswordService.hashPassword(payload.password);
+      }
+      const updated = await ResilientStore.appServiceUsers.update(existingAppUser.id, patch);
+      await syncAppUserServiceAccesses(updated.id, payload.allowedServices);
+      return { status: 'ADDED', appUser: updated };
     }
 
-    const emailLower = payload.email.toLowerCase().trim();
-    const existingUser = await ResilientStore.users.findByEmail(emailLower);
+    if (payload.password) {
+      const passwordHash = await PasswordService.hashPassword(payload.password);
+      const localPart = emailLower.split('@')[0] || 'User';
+      const created = await ResilientStore.appServiceUsers.create({
+        applicationId: app.id,
+        organizationId: summary.organizationId ?? null,
+        email: emailLower,
+        username: payload.username?.toLowerCase().trim() ?? null,
+        passwordHash,
+        firstName: (payload.firstName || localPart).trim(),
+        lastName: (payload.lastName || 'User').trim(),
+        role: payload.role,
+        department: payload.department ?? null,
+        allowedServices: payload.allowedServices,
+        status: 'ACTIVE',
+        emailVerified: true,
+        emailVerifiedAt: new Date(),
+      });
+      await syncAppUserServiceAccesses(created.id, payload.allowedServices);
 
-    if (existingUser) {
-      const member = await OrganizationService.addMember(
-        summary.organizationId,
-        user.id,
-        emailLower,
-        payload.role,
+      await AuditService.logEvent({
+        actorUserId: user.id,
+        action: 'APP_USER_CREATED',
+        resourceType: 'APP_SERVICE_USER',
+        resourceId: created.id,
+        status: 'SUCCESS',
         ipAddress,
         userAgent,
-        { department: payload.department ?? null, allowedServices: payload.allowedServices }
+        metadata: { applicationId: app.id, email: created.email, allowedServices: payload.allowedServices },
+      });
+
+      return { status: 'CREATED', appUser: created };
+    }
+
+    if (!summary.organizationId) {
+      throw new BadRequestError(
+        'Initial password is required when adding users to a Consumer application directly.',
+        'PASSWORD_REQUIRED'
       );
-      return { status: 'ADDED', member };
     }
 
     const now = new Date();
@@ -1380,7 +1455,7 @@ export class ApplicationService {
       updatedAt: now,
     });
 
-    const signupUrl = `${(env.FRONTEND_URL || 'http://localhost:3001').replace(/\/$/, '')}/signup?invite=${rawToken}`;
+    const signupUrl = `${(env.FRONTEND_URL || 'http://localhost:3001').replace(/\/$/, '')}/signup?app_id=${app.id}&invite=${rawToken}`;
     await EmailService.sendSecurityNotificationEmail(emailLower, emailLower.split('@')[0], {
       action: `Invited to ${summary.branding.orgName || app.name} (${signupUrl})`,
       timestamp: now,
@@ -1401,8 +1476,68 @@ export class ApplicationService {
   ) {
     const app = await this.assertManageApplication(user, appId);
     const summary = await this.buildSummary(app);
+
+    const appUser = await ResilientStore.appServiceUsers.findById(targetUserId);
+    if (appUser && appUser.applicationId === app.id) {
+      const updated = await ResilientStore.appServiceUsers.update(appUser.id, {
+        role: payload.role ?? appUser.role,
+        department: payload.department !== undefined ? payload.department : appUser.department,
+        allowedServices: payload.allowedServices,
+      });
+
+      if (summary.organizationId) {
+        const services = await ResilientStore.services.listByOrganization(summary.organizationId);
+        const now = new Date();
+        for (const svc of services) {
+          const granted = payload.allowedServices.includes(svc.serviceKey);
+          await ResilientStore.serviceAccesses.upsert({
+            id: crypto.randomUUID(),
+            serviceId: svc.id,
+            userId: null,
+            appUserId: appUser.id,
+            membershipId: null,
+            granted,
+            grantedByUserId: user.id,
+            version: 1,
+            revokedAt: granted ? null : now,
+            createdAt: now,
+            updatedAt: now,
+          });
+        }
+
+        const removedServices = services.filter(
+          (svc) => !payload.allowedServices.includes(svc.serviceKey) && svc.oauthClientId
+        );
+        await Promise.all(
+          removedServices.flatMap((svc) => [
+            SessionService.revokeApplicationSession({
+              appUserId: appUser.id,
+              clientId: svc.oauthClientId!,
+            }),
+            ResilientStore.oauthRefreshTokens.revokeForActorAndClient(
+              { appUserId: appUser.id },
+              svc.oauthClientId!
+            ),
+          ])
+        );
+      }
+
+      await AuditService.logEvent({
+        actorUserId: user.id,
+        action: 'APP_USER_PERMISSIONS_UPDATED',
+        resourceType: 'APP_SERVICE_USER',
+        resourceId: appUser.id,
+        status: 'SUCCESS',
+        ipAddress,
+        userAgent,
+        metadata: { allowedServices: payload.allowedServices, role: updated.role },
+      });
+
+      return updated;
+    }
+
     if (!summary.organizationId) {
-      throw new BadRequestError('Service permissions require a B2B organization.', 'B2B_ONLY');
+      throw new NotFoundError('Application user not found.', 'USER_NOT_FOUND');
     }
 
     await AuthorizationService.assertTenantAccess(user, summary.organizationId, ['member:update_role'], {
@@ -1426,7 +1561,6 @@ export class ApplicationService {
       }
     );
 
-    // Revoke active application sessions & refresh tokens concurrently for removed services
     const services = await ResilientStore.services.listByOrganization(summary.organizationId);
     const removedServices = services.filter(
       (svc) => !payload.allowedServices.includes(svc.serviceKey) && svc.oauthClientId
@@ -1441,6 +1575,74 @@ export class ApplicationService {
     return updated;
   }
 
+  public static async updateAppUserStatus(
+    user: User,
+    appId: string,
+    targetUserId: string,
+    status: 'ACTIVE' | 'SUSPENDED',
+    ipAddress?: string,
+    userAgent?: string
+  ) {
+    const app = await this.assertManageApplication(user, appId);
+    const appUser = await ResilientStore.appServiceUsers.findById(targetUserId);
+    if (!appUser || appUser.applicationId !== app.id) {
+      throw new NotFoundError('Application user not found.', 'USER_NOT_FOUND');
+    }
+
+    const updated = await ResilientStore.appServiceUsers.update(appUser.id, { status });
+    if (status === 'SUSPENDED') {
+      await Promise.all([
+        ResilientStore.appServiceSessions.revokeAllForUser(appUser.id),
+        ResilientStore.applicationSessions.revokeAllForActor({ appUserId: appUser.id }),
+        ResilientStore.oauthRefreshTokens.revokeForActorAndClient({ appUserId: appUser.id }),
+      ]);
+    }
+
+    await AuditService.logEvent({
+      actorUserId: user.id,
+      action: status === 'SUSPENDED' ? 'APP_USER_SUSPENDED' : 'APP_USER_RESTORED',
+      resourceType: 'APP_SERVICE_USER',
+      resourceId: appUser.id,
+      status: 'SUCCESS',
+      ipAddress,
+      userAgent,
+    });
+
+    return updated;
+  }
+
+  public static async revokeAppUserSessions(
+    user: User,
+    appId: string,
+    targetUserId: string,
+    ipAddress?: string,
+    userAgent?: string
+  ) {
+    const app = await this.assertManageApplication(user, appId);
+    const appUser = await ResilientStore.appServiceUsers.findById(targetUserId);
+    if (!appUser || appUser.applicationId !== app.id) {
+      throw new NotFoundError('Application user not found.', 'USER_NOT_FOUND');
+    }
+
+    const [centralRevoked, appSessRevoked] = await Promise.all([
+      ResilientStore.appServiceSessions.revokeAllForUser(appUser.id),
+      ResilientStore.applicationSessions.revokeAllForActor({ appUserId: appUser.id }),
+      ResilientStore.oauthRefreshTokens.revokeForActorAndClient({ appUserId: appUser.id }),
+    ]);
+
+    await AuditService.logEvent({
+      actorUserId: user.id,
+      action: 'APP_USER_SESSIONS_REVOKED',
+      resourceType: 'APP_SERVICE_USER',
+      resourceId: appUser.id,
+      status: 'SUCCESS',
+      ipAddress,
+      userAgent,
+    });
+
+    return { revokedCount: centralRevoked + appSessRevoked };
+  }
+
   public static async removeEmployee(
     user: User,
     appId: string,
@@ -1449,6 +1651,29 @@ export class ApplicationService {
     userAgent?: string
   ) {
     const app = await this.assertManageApplication(user, appId);
+    const appUser = await ResilientStore.appServiceUsers.findById(targetUserId);
+    if (appUser && appUser.applicationId === app.id) {
+      await Promise.all([
+        ResilientStore.appServiceSessions.revokeAllForUser(appUser.id),
+        ResilientStore.applicationSessions.revokeAllForActor({ appUserId: appUser.id }),
+        ResilientStore.oauthRefreshTokens.revokeForActorAndClient({ appUserId: appUser.id }),
+      ]);
+      await ResilientStore.appServiceUsers.delete(appUser.id);
+
+      await AuditService.logEvent({
+        actorUserId: user.id,
+        action: 'APP_USER_REMOVED',
+        resourceType: 'APP_SERVICE_USER',
+        resourceId: appUser.id,
+        status: 'SUCCESS',
+        ipAddress,
+        userAgent,
+        metadata: { email: appUser.email },
+      });
+
+      return { removed: true };
+    }
+
     const summary = await this.buildSummary(app);
     if (!summary.organizationId) throw new BadRequestError('B2B organization required.', 'B2B_ONLY');
 

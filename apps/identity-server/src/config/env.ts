@@ -32,6 +32,7 @@ const envSchema = z.object({
 
   SSO_SESSION_COOKIE_NAME: z.string().default('identityhub_sso_session'),
   SESSION_COOKIE_NAME: z.string().default('identityhub_sso_session'),
+  APP_SSO_SESSION_COOKIE_NAME: z.string().default('identityhub_app_sso_session'),
   SUPERADMIN_SESSION_COOKIE_NAME: z.string().default('identityhub_superadmin_session'),
   SESSION_TTL_SECONDS: z.string().transform((val) => parseInt(val, 10)).default('604800'),
   SESSION_IDLE_TIMEOUT_SECONDS: z.string().transform((val) => parseInt(val, 10)).default('86400'),

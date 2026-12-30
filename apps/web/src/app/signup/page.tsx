@@ -58,14 +58,17 @@ function SignupContent() {
   const primaryColor = branding?.buttonColor || branding?.primaryColor || '#6C47FF';
   const radius = branding?.borderRadius || '12px';
 
+  const isAppScoped = Boolean(clientId || appname || appId);
+
   const loginHref = (() => {
     const q = new URLSearchParams();
     if (clientId) q.set('client_id', clientId);
     if (appname) q.set('appname', appname);
+    if (appId) q.set('app_id', appId);
     if (orgSlug) q.set('org', orgSlug);
     if (returnTo) q.set('return_to', returnTo);
     const qs = q.toString();
-    return `/login${qs ? `?${qs}` : ''}`;
+    return `${isAppScoped ? '/sso/login' : '/login'}${qs ? `?${qs}` : ''}`;
   })();
 
   const checks = [
@@ -90,7 +93,8 @@ function SignupContent() {
 
     setIsLoading(true);
     try {
-      const res = await api.auth.register({
+      const registerFn = isAppScoped ? api.appAuth.register : api.auth.register;
+      const res = await registerFn({
         firstName: firstName.trim(),
         lastName: lastName.trim(),
         ...(username.trim() ? { username: username.trim().toLowerCase() } : {}),
@@ -102,6 +106,7 @@ function SignupContent() {
         ...(clientId ? { clientId } : {}),
         ...(appname ? { appname } : {}),
         ...(appId ? { appId } : {}),
+        ...(orgSlug ? { org: orgSlug } : {}),
       });
       setTotpSetup(res.totpSetup ?? null);
       setIsSuccess(true);
@@ -306,7 +311,10 @@ function SignupContent() {
               submitLabel="Complete Authenticator Setup"
               onConfirm={async (code) => {
                 if (!totpSetup.setupToken) throw new Error('Missing signup setup token.');
-                await api.auth.confirmSignupTotp({ setupToken: totpSetup.setupToken, code });
+                const confirmFn = isAppScoped
+                  ? api.appAuth.confirmSignupTotp
+                  : api.auth.confirmSignupTotp;
+                await confirmFn({ setupToken: totpSetup.setupToken, code });
                 setTotpConfirmed(true);
               }}
               onCancel={() => setTotpSetup(null)}
@@ -319,8 +327,19 @@ function SignupContent() {
               <div className="space-y-1">
                 <h2 className="text-base font-semibold text-[#18181B]">Account created</h2>
                 <p className="text-xs text-[#71717A]">
-                  We sent a verification email to <strong className="text-[#18181B]">{email}</strong>
-                  . Verify your address and sign in below.
+                  {isAppScoped ? (
+                    <>
+                      Your account for{' '}
+                      <strong className="text-[#18181B]">{branding?.name || 'this application'}</strong>{' '}
+                      is ready. Sign in below to continue.
+                    </>
+                  ) : (
+                    <>
+                      We sent a verification email to{' '}
+                      <strong className="text-[#18181B]">{email}</strong>. Verify your address and
+                      sign in below.
+                    </>
+                  )}
                 </p>
               </div>
               <Link

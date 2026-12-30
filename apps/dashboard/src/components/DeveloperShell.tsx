@@ -74,7 +74,7 @@ export function DeveloperShell({ title, action, dotted = true, children }: Devel
         <div className="space-y-3">
           <div className="flex items-center justify-between gap-2 px-1">
             <Link href="/apps" className="flex items-center">
-              <IdentityHubWordmark className="h-6 w-auto" />
+              <IdentityHubWordmark className="h-10 w-auto" />
             </Link>
             <div className="flex items-center gap-1 shrink-0">
               <button
@@ -211,8 +211,8 @@ export function DeveloperShell({ title, action, dotted = true, children }: Devel
             <div
               className={`flex items-center gap-3 overflow-hidden transition-all duration-200 ease-out ${
                 sidebarCollapsed
-                  ? 'max-w-[260px] opacity-100 translate-x-0'
-                  : 'max-w-[220px] opacity-100 lg:max-w-0 lg:opacity-0 lg:-translate-x-2 lg:pointer-events-none'
+                  ? 'max-w-[300px] opacity-100 translate-x-0'
+                  : 'max-w-[260px] opacity-100 lg:max-w-0 lg:opacity-0 lg:-translate-x-2 lg:pointer-events-none'
               }`}
             >
               <button
@@ -225,7 +225,7 @@ export function DeveloperShell({ title, action, dotted = true, children }: Devel
                 <PanelLeftOpen className="w-4 h-4" />
               </button>
               <Link href="/apps" className="flex items-center gap-3 shrink-0">
-                <IdentityHubWordmark className="h-6 w-auto" />
+                <IdentityHubWordmark className="h-10 w-auto" />
                 <span className="text-[#D4D4D8]">/</span>
               </Link>
             </div>

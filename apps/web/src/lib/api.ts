@@ -13,6 +13,7 @@ export interface User {
   id: string;
   email: string;
   username?: string | null;
+  avatarUrl?: string | null;
   firstName: string;
   lastName: string;
   role: SystemRole;
@@ -83,19 +84,26 @@ let csrfPromise: Promise<string | null> | null = null;
 async function getCsrfToken(forceRefresh = false): Promise<string | null> {
   if (cachedCsrfToken && !forceRefresh) return cachedCsrfToken;
   if (!forceRefresh && csrfPromise) return csrfPromise;
-  csrfPromise = fetch('/api/idp/api/public/csrf-token', {
+  if (forceRefresh) cachedCsrfToken = null;
+  csrfPromise = fetch(`/api/idp/api/public/csrf-token${forceRefresh ? '?refresh=1' : ''}`, {
     method: 'GET',
     credentials: 'include',
     cache: 'no-store',
   })
     .then(async (res) => {
-      if (!res.ok) return null;
+      if (!res.ok) {
+        cachedCsrfToken = null;
+        return null;
+      }
       const body = await res.json().catch(() => null);
       const token = (body?.data?.csrfToken as string) || null;
       cachedCsrfToken = token;
       return token;
     })
-    .catch(() => null)
+    .catch(() => {
+      cachedCsrfToken = null;
+      return null;
+    })
     .finally(() => {
       csrfPromise = null;
     });
@@ -297,6 +305,115 @@ export const api = {
       request<{ redirectTo: string; code?: string }>('/oauth/consent', {
         method: 'POST',
         body: JSON.stringify(payload),
+      }),
+  },
+  appAuth: {
+    getMe: (params?: { clientId?: string; appname?: string; appId?: string; org?: string }) => {
+      const q = new URLSearchParams();
+      if (params?.clientId) q.set('client_id', params.clientId);
+      if (params?.appname) q.set('appname', params.appname);
+      if (params?.appId) q.set('app_id', params.appId);
+      if (params?.org) q.set('org', params.org);
+      const qs = q.toString();
+      return request<{ user: User; permissions: string[] }>(`/api/app-auth/me${qs ? `?${qs}` : ''}`);
+    },
+    login: (payload: {
+      identifier?: string;
+      email?: string;
+      password: string;
+      totpCode?: string;
+      clientId?: string;
+      appname?: string;
+      appId?: string;
+      org?: string;
+    }) =>
+      request<AuthResponse>('/api/app-auth/login', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    register: (payload: {
+      firstName: string;
+      lastName: string;
+      username?: string;
+      email: string;
+      password: string;
+      confirmPassword: string;
+      setupTotp?: boolean;
+      inviteToken?: string;
+      clientId?: string;
+      appname?: string;
+      appId?: string;
+      org?: string;
+    }) =>
+      request<{ user: User; totpSetup?: TotpSetupPayload; message: string }>('/api/app-auth/register', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    sendOtp: (payload: {
+      email: string;
+      clientId?: string;
+      appname?: string;
+      appId?: string;
+      org?: string;
+    }) =>
+      request<{ success: boolean; message: string }>('/api/app-auth/otp/send', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    verifyOtp: (payload: {
+      email: string;
+      code: string;
+      clientId?: string;
+      appname?: string;
+      appId?: string;
+      org?: string;
+    }) =>
+      request<AuthResponse>('/api/app-auth/otp/verify', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    verifyTotpLogin: (payload: {
+      identifier?: string;
+      email?: string;
+      code: string;
+      clientId?: string;
+      appname?: string;
+      appId?: string;
+      org?: string;
+    }) =>
+      request<AuthResponse>('/api/app-auth/totp/verify', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    verifyTotpChallenge: (payload: { mfaToken: string; code: string }) =>
+      request<AuthResponse>('/api/app-auth/totp/challenge', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    confirmSignupTotp: (payload: { setupToken: string; code: string }) =>
+      request<{ user: User; recoveryCodes?: string[]; message: string }>('/api/app-auth/totp/confirm-signup', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    forgotPassword: (payload: {
+      email: string;
+      clientId?: string;
+      appname?: string;
+      appId?: string;
+      org?: string;
+    }) =>
+      request<{ message: string }>('/api/app-auth/forgot-password', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    resetPassword: (payload: { token: string; password: string; confirmPassword: string }) =>
+      request<{ message: string }>('/api/app-auth/reset-password', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    logoutAll: () =>
+      request<{ revoked: number; message: string }>('/api/app-auth/logout-all', {
+        method: 'POST',
       }),
   },
 };

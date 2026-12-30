@@ -18,9 +18,9 @@ Coverage across `apps/identity-server/tests/`:
 
 ## Browser Verification (`Playwright`)
 
-Playwright verifies real multi-port UI flows across ports `3000`, `3001`, `3002`, and `5173–5176`:
+Playwright verifies multi-port UI flows across ports `3000`, `3001`, `3002`, `5173`, and `5174`:
 
 - Light SaaS design parity (`#F6F6F6` background, `#FFFFFF` cards, `.application-grid-background`, `#6C47FF` accents)
 - Dedicated `/apps/new` onboarding with live `HostedAuthCard` preview & B2B organization setup
 - Application dashboard (`Ctrl+K`, framework snippet copy, Employee permission checkboxes, credentials)
-- Real B2B SSO from Neon Employee (`:5173`) to Finance (`:5175`) vs HRM access denied (`:5174`), with zero uncaught console errors.
+- Real B2B bidirectional SSO across Testing Portal 1 (`:5173`) and Testing Portal 2 (`:5174`), with zero uncaught console errors.

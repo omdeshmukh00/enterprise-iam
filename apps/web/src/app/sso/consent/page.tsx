@@ -1,10 +1,10 @@
 'use client';
 
-import React, { useEffect, useState, Suspense } from 'react';
+import React, { useEffect, useMemo, useState, Suspense } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { AlertCircle, Check, Loader2 } from 'lucide-react';
 import { IdentityHubMark, toSafeImageSrc } from '@identityhub/ui';
-import { api, type OrgBranding } from '@/lib/api';
+import { api, type OrgBranding, type User } from '@/lib/api';
 import { useAuth } from '@/context/AuthContext';
 
 const SCOPE_DETAILS: Record<string, { title: string; description: string }> = {
@@ -35,31 +35,93 @@ function ConsentContent() {
   const router = useRouter();
   const { user, isLoading: authLoading } = useAuth();
 
-  const clientId = searchParams.get('client_id') || '';
+  const clientIdParam = searchParams.get('client_id') || '';
+  const appnameParam = searchParams.get('appname') || '';
+  const appIdParam = searchParams.get('app_id') || '';
   const scopesParam = searchParams.get('scopes') || 'openid profile email';
   const orgSlug = searchParams.get('org') || '';
   const returnTo = searchParams.get('return_to') || '';
 
+  const parsedReturn = useMemo(() => {
+    if (!returnTo) return { clientId: '', appname: '' };
+    try {
+      const parsed = new URL(returnTo);
+      return {
+        clientId: parsed.searchParams.get('client_id') || '',
+        appname: parsed.searchParams.get('appname') || '',
+      };
+    } catch {
+      return { clientId: '', appname: '' };
+    }
+  }, [returnTo]);
+
+  const clientId = clientIdParam || parsedReturn.clientId;
+  const appname = appnameParam || parsedReturn.appname;
+  const appId = appIdParam;
+
   const [branding, setBranding] = useState<OrgBranding | null>(null);
+  const [appUser, setAppUser] = useState<User | null>(null);
+  const [contextChecked, setContextChecked] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!authLoading && !user) {
+    let cancelled = false;
+    Promise.all([
+      api.public
+        .getBranding({
+          org: orgSlug || undefined,
+          clientId: clientId || undefined,
+          appname: appname || undefined,
+          appId: appId || undefined,
+        })
+        .catch(() => null),
+      api.appAuth
+        .getMe({
+          clientId: clientId || undefined,
+          appname: appname || undefined,
+          appId: appId || undefined,
+          org: orgSlug || undefined,
+        })
+        .catch(() => null),
+    ]).then(([brandRes, appMeRes]) => {
+      if (cancelled) return;
+      if (brandRes?.branding) setBranding(brandRes.branding);
+      if (appMeRes?.user) setAppUser(appMeRes.user);
+      setContextChecked(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [orgSlug, clientId, appname, appId]);
+
+  const isAppScoped = Boolean(branding?.applicationId || appname || appId);
+  const effectiveUser = isAppScoped ? appUser : appUser || user;
+
+  useEffect(() => {
+    if (!contextChecked) return;
+    if (!isAppScoped && authLoading) return;
+    if (!effectiveUser) {
       const q = new URLSearchParams();
       if (clientId) q.set('client_id', clientId);
+      if (appname) q.set('appname', appname);
+      if (appId) q.set('app_id', appId);
       if (orgSlug) q.set('org', orgSlug);
       if (returnTo) q.set('return_to', returnTo);
       router.replace(`/sso/login${q.toString() ? `?${q.toString()}` : ''}`);
     }
-  }, [authLoading, user, clientId, orgSlug, returnTo, router]);
-
-  useEffect(() => {
-    api.public
-      .getBranding({ org: orgSlug || undefined, clientId: clientId || undefined })
-      .then((res) => setBranding(res.branding))
-      .catch(() => {});
-  }, [orgSlug, clientId]);
+  }, [
+    contextChecked,
+    isAppScoped,
+    authLoading,
+    effectiveUser,
+    clientId,
+    appname,
+    appId,
+    orgSlug,
+    returnTo,
+    router,
+  ]);
 
   const scopes = scopesParam
     .split(/\s+/)
@@ -81,7 +143,11 @@ function ConsentContent() {
       const authUrl = new URL(returnTo);
       const res = await api.oauth.submitConsent({
         action,
-        client_id: authUrl.searchParams.get('client_id') || authUrl.searchParams.get('appname') || clientId,
+        client_id:
+          authUrl.searchParams.get('client_id') ||
+          authUrl.searchParams.get('appname') ||
+          clientId ||
+          appname,
         redirect_uri: authUrl.searchParams.get('redirect_uri') || '',
         scope: authUrl.searchParams.get('scope') || scopes.join(' '),
         state: authUrl.searchParams.get('state') || '',
@@ -99,7 +165,7 @@ function ConsentContent() {
     }
   };
 
-  if (authLoading || !user) {
+  if (!contextChecked || (!isAppScoped && authLoading) || !effectiveUser) {
     return (
       <div className="min-h-screen bg-[#F6F6F6] flex items-center justify-center">
         <Loader2 className="w-6 h-6 text-[#6C47FF] animate-spin" />
@@ -126,10 +192,10 @@ function ConsentContent() {
               <IdentityHubMark className="w-11 h-11 mx-auto" />
             )}
             <h1 className="text-lg font-semibold text-[#18181B]">
-              Authorize {branding?.clientName || branding?.name || clientId}
+              Authorize {branding?.clientName || branding?.name || clientId || appname}
             </h1>
             <p className="text-xs text-[#71717A]">
-              Signed in as <strong className="text-[#18181B]">{user.email}</strong>
+              Signed in as <strong className="text-[#18181B]">{effectiveUser.email}</strong>
             </p>
           </div>
 

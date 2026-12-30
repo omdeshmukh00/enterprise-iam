@@ -212,7 +212,7 @@ export async function readWithFailover<T>(
       }
       if (result !== null) {
         if (cacheOpts?.cacheKey) {
-          ReadCache.set(collection, cacheOpts.cacheKey, result, cacheOpts.ttlMs ?? 15_000);
+          ReadCache.set(collection, cacheOpts.cacheKey, result, cacheOpts.ttlMs ?? 60_000);
         }
         return result;
       }
@@ -232,7 +232,7 @@ export async function readWithFailover<T>(
   await flushInFlightMirrors();
   const fallbackRes = await mongoFn();
   if (fallbackRes !== null && cacheOpts?.cacheKey && !pendingCollections.has(collection)) {
-    ReadCache.set(collection, cacheOpts.cacheKey, fallbackRes, cacheOpts.ttlMs ?? 15_000);
+    ReadCache.set(collection, cacheOpts.cacheKey, fallbackRes, cacheOpts.ttlMs ?? 60_000);
   }
   return fallbackRes;
 }

@@ -170,6 +170,19 @@ export const createServiceSchema = z.object({
 
 export const inviteEmployeeSchema = z.object({
   email: z.string().trim().email('Valid email required').toLowerCase(),
+  firstName: z.string().trim().min(1).max(50).optional(),
+  lastName: z.string().trim().min(1).max(50).optional(),
+  username: z
+    .string()
+    .trim()
+    .toLowerCase()
+    .regex(/^[a-z0-9_.-]{3,32}$/, 'Username must be 3-32 characters')
+    .optional(),
+  password: z
+    .string()
+    .min(8, 'Password must be at least 8 characters')
+    .max(128)
+    .optional(),
   role: z.enum(['OWNER', 'ADMIN', 'MEMBER', 'VIEWER']).default('MEMBER'),
   department: z.string().trim().max(60).optional().nullable(),
   allowedServices: z.array(z.string().trim().toLowerCase()).optional().default([]),

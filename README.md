@@ -10,10 +10,8 @@ IdentityHub is an enterprise-grade, white-label Identity-as-a-Service (IDaaS) mo
 | IdentityHub Web (`apps/web`) | `3001` | SaaS landing page, developer docs & hosted white-label SSO |
 | Developer Dashboard (`apps/dashboard`) | `3002` | Clerk-style application builder, service matrix & connected apps |
 | Central Identity Server (`apps/identity-server`) | `5000` | Express OAuth 2.0, RS256 OIDC, Argon2id & Dual-DB engine |
-| Neon Employee Portal (`apps/neon-demo`) | `5173` | B2B main portal (`NEON-MAIN`) |
-| Neon HRM (`apps/neon-demo`) | `5174` | HR department application (`NEON-HRM`) |
-| Neon Finance (`apps/neon-demo`) | `5175` | Finance department application (`NEON-FINANCE`) |
-| Consumer Demo App (`apps/neon-demo`) | `5176` | Independent personal Consumer application (`NOTES-APP`) |
+| Testing Portal 1 (`apps/portal-1`) | `5173` | Primary workspace portal (`TESTING-P1-MAIN`) |
+| Testing Portal 2 (`apps/portal-2`) | `5174` | Connected secondary portal (`TESTING-P2-C`) |
 
 ## Workspace SDKs & Packages
 
@@ -26,7 +24,7 @@ IdentityHub is an enterprise-grade, white-label Identity-as-a-Service (IDaaS) mo
 
 ### 1. Install dependencies & configure `.env`
 
-Copy `.env.example` into `.env` files inside `apps/identity-server`, `apps/admin-console`, `apps/web`, `apps/dashboard`, and `apps/neon-demo`:
+Copy `.env.example` into `.env` files inside `apps/identity-server`, `apps/admin-console`, `apps/web`, `apps/dashboard`, `apps/portal-1`, and `apps/portal-2`:
 
 ```bash
 pnpm install

@@ -42,6 +42,7 @@ export interface User {
   id: string;
   email: string;
   username?: string | null;
+  avatarUrl?: string | null;
   firstName: string;
   lastName: string;
   role: SystemRole;
@@ -94,19 +95,26 @@ let csrfPromise: Promise<string | null> | null = null;
 async function getCsrfToken(forceRefresh = false): Promise<string | null> {
   if (cachedCsrfToken && !forceRefresh) return cachedCsrfToken;
   if (!forceRefresh && csrfPromise) return csrfPromise;
-  csrfPromise = fetch('/api/idp/api/public/csrf-token', {
+  if (forceRefresh) cachedCsrfToken = null;
+  csrfPromise = fetch(`/api/idp/api/public/csrf-token${forceRefresh ? '?refresh=1' : ''}`, {
     method: 'GET',
     credentials: 'include',
     cache: 'no-store',
   })
     .then(async (res) => {
-      if (!res.ok) return null;
+      if (!res.ok) {
+        cachedCsrfToken = null;
+        return null;
+      }
       const body = await res.json().catch(() => null);
       const token = (body?.data?.csrfToken as string) || null;
       cachedCsrfToken = token;
       return token;
     })
-    .catch(() => null)
+    .catch(() => {
+      cachedCsrfToken = null;
+      return null;
+    })
     .finally(() => {
       csrfPromise = null;
     });
@@ -387,15 +395,18 @@ export const dashboardApi = {
       applicationId: string,
       payload: {
         email: string;
+        firstName?: string;
+        lastName?: string;
+        username?: string;
+        password?: string;
         role: TenantRole;
         department?: string | null;
         allowedServices: string[];
       }
     ) =>
       request<{
-        invited: boolean;
-        addedDirectly: boolean;
-        employee?: OrganizationEmployeeRow;
+        status: 'CREATED' | 'ADDED' | 'INVITED';
+        appUser?: import('@identityhub/shared-types').AppServiceUserItem;
         invitation?: OrganizationInvitationItem;
       }>(`/api/applications/${encodeURIComponent(applicationId)}/users/invite`, {
         method: 'POST',
@@ -412,6 +423,19 @@ export const dashboardApi = {
           method: 'PUT',
           body: JSON.stringify(payload),
         }
+      ),
+    updateUserStatus: (applicationId: string, userId: string, status: 'ACTIVE' | 'SUSPENDED') =>
+      request<{ appUser: import('@identityhub/shared-types').AppServiceUserItem }>(
+        `/api/applications/${encodeURIComponent(applicationId)}/users/${encodeURIComponent(userId)}/status`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ status }),
+        }
+      ),
+    revokeAppUserSessions: (applicationId: string, userId: string) =>
+      request<{ revokedCount: number }>(
+        `/api/applications/${encodeURIComponent(applicationId)}/users/${encodeURIComponent(userId)}/revoke-sessions`,
+        { method: 'POST' }
       ),
     removeUser: (applicationId: string, userId: string) =>
       request<{ message: string }>(

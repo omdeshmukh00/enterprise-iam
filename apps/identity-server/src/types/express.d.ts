@@ -5,6 +5,8 @@ import {
   Membership,
   SuperAdminUser,
   SuperAdminSession,
+  AppServiceUser,
+  AppServiceSession,
 } from '@prisma/client';
 
 declare global {
@@ -13,6 +15,9 @@ declare global {
       user?: User;
       session?: Session;
       rawSessionToken?: string;
+      appUser?: AppServiceUser;
+      appUserSession?: AppServiceSession;
+      rawAppSessionToken?: string;
       superAdmin?: SuperAdminUser;
       superAdminSession?: SuperAdminSession;
       rawSuperAdminSessionToken?: string;

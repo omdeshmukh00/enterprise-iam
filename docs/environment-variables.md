@@ -21,10 +21,11 @@ Each application includes an `.env.example` template. Never commit live secrets 
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD` | SMTP email transport credentials |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI` | Optional Google upstream OAuth credentials |
 
-## Downstream Client Apps (`apps/neon-demo/.env`)
+## Downstream Portal Apps (`apps/portal-1/.env` & `apps/portal-2/.env`)
 
-- `IAM_SECRET_KEY_<SERVICE>`: Server-only secret key (`ih_sk_test_...`).
-- `IAM_IDENTITY_URL_<SERVICE>`: `http://localhost:5000/oauth/authorize?appname=<APPNAME>`
+- `PORT`: `5173` (`portal-1`) or `5174` (`portal-2`).
+- `IAM_SECRET_KEY`: Server-only secret key (`ih_sk_test_...`).
+- `IAM_IDENTITY_URL`: `http://localhost:5000/oauth/authorize?appname=<APPNAME>`
 
 ## Next.js Frontends (`3000`, `3001`, `3002`)
 

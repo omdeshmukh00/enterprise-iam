@@ -31,6 +31,7 @@ import {
 import { IdentityHubWordmark, Skeleton, useToast } from '@identityhub/ui';
 import {
   adminApi,
+  type AdminAppServiceUser,
   type AdminApplicationItem,
   type AdminAuditLog,
   type AdminOAuthClient,
@@ -47,6 +48,7 @@ type AdminSection =
   | 'overview'
   | 'superadmins'
   | 'users'
+  | 'app-users'
   | 'organizations'
   | 'applications'
   | 'clients'
@@ -70,6 +72,7 @@ const NAV_ITEMS: Array<{
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'superadmins', label: 'Superadmin directory', icon: ShieldAlert },
   { id: 'users', label: 'Platform users', icon: Users },
+  { id: 'app-users', label: 'AppServices users', icon: AppWindow },
   { id: 'organizations', label: 'Organizations', icon: Building2 },
   { id: 'applications', label: 'Applications', icon: Boxes },
   { id: 'clients', label: 'OAuth clients', icon: KeyRound },
@@ -99,36 +102,42 @@ export default function AdminConsolePage() {
     totalUsers: number;
     activeUsers: number;
     suspendedUsers: number;
+    totalAppServiceUsers?: number;
   } | null>(null);
   const [superAdmins, setSuperAdmins] = useState<SuperAdminProfile[]>([]);
   const [users, setUsers] = useState<AdminUser[]>([]);
+  const [appUsers, setAppUsers] = useState<AdminAppServiceUser[]>([]);
   const [organizations, setOrganizations] = useState<AdminOrganization[]>([]);
   const [applications, setApplications] = useState<AdminApplicationItem[]>([]);
   const [clients, setClients] = useState<AdminOAuthClient[]>([]);
   const [sessions, setSessions] = useState<AdminSessionItem[]>([]);
   const [auditLogs, setAuditLogs] = useState<AdminAuditLog[]>([]);
   const [userSearch, setUserSearch] = useState('');
+  const [appUserSearch, setAppUserSearch] = useState('');
   const [logActionFilter, setLogActionFilter] = useState('');
 
-  const loadConsoleData = useCallback(async (search = '', actionFilter = '') => {
+  const loadConsoleData = useCallback(async (search = '', actionFilter = '', appSearch = '') => {
     setLoadingData(true);
     try {
-      const [hRes, sRes, saRes, uRes, oRes, aRes, cRes, sessRes, logRes] = await Promise.allSettled([
-        adminApi.getHealth(),
-        adminApi.getStats(),
-        adminApi.listSuperAdmins(),
-        adminApi.listUsers(search),
-        adminApi.listOrganizations(),
-        adminApi.listApplications(),
-        adminApi.listClients(),
-        adminApi.listSessions(),
-        adminApi.getAuditLogs(actionFilter),
-      ]);
+      const [hRes, sRes, saRes, uRes, auRes, oRes, aRes, cRes, sessRes, logRes] =
+        await Promise.allSettled([
+          adminApi.getHealth(),
+          adminApi.getStats(),
+          adminApi.listSuperAdmins(),
+          adminApi.listUsers(search),
+          adminApi.listAppUsers(appSearch),
+          adminApi.listOrganizations(),
+          adminApi.listApplications(),
+          adminApi.listClients(),
+          adminApi.listSessions(),
+          adminApi.getAuditLogs(actionFilter),
+        ]);
 
       if (hRes.status === 'fulfilled') setHealth(hRes.value);
       if (sRes.status === 'fulfilled') setStats(sRes.value);
       if (saRes.status === 'fulfilled') setSuperAdmins(saRes.value.superAdmins || []);
       if (uRes.status === 'fulfilled') setUsers(uRes.value.users || []);
+      if (auRes.status === 'fulfilled') setAppUsers(auRes.value.appUsers || []);
       if (oRes.status === 'fulfilled') setOrganizations(oRes.value.organizations || []);
       if (aRes.status === 'fulfilled') setApplications(aRes.value.applications || []);
       if (cRes.status === 'fulfilled') setClients(cRes.value.clients || []);
@@ -353,8 +362,8 @@ export default function AdminConsolePage() {
             <div
               className={`flex items-center gap-3 overflow-hidden transition-all duration-200 ease-out ${
                 sidebarCollapsed
-                  ? 'max-w-[260px] opacity-100 translate-x-0'
-                  : 'max-w-[220px] opacity-100 lg:max-w-0 lg:opacity-0 lg:-translate-x-2 lg:pointer-events-none'
+                  ? 'max-w-[300px] opacity-100 translate-x-0'
+                  : 'max-w-[260px] opacity-100 lg:max-w-0 lg:opacity-0 lg:-translate-x-2 lg:pointer-events-none'
               }`}
             >
               <button
@@ -366,7 +375,7 @@ export default function AdminConsolePage() {
               >
                 <PanelLeftOpen className="w-4 h-4" />
               </button>
-              <IdentityHubWordmark className="h-9 w-auto" />
+              <IdentityHubWordmark className="h-10 w-auto" />
               <span className="text-[#D4D4D8]">/</span>
             </div>
             <h1 className="text-base font-semibold text-[#18181B] truncate">{activeNav.label}</h1>
@@ -393,10 +402,14 @@ export default function AdminConsolePage() {
         <main className="flex-1 p-6 sm:p-8 max-w-6xl w-full mx-auto space-y-6">
           {section === 'overview' && (
             <>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-4">
                 {[
-                  { label: 'Total users', value: stats?.totalUsers ?? users.length },
-                  { label: 'Active users', value: stats?.activeUsers ?? 0 },
+                  { label: 'Developer users', value: stats?.totalUsers ?? users.length },
+                  {
+                    label: 'AppServices users',
+                    value: stats?.totalAppServiceUsers ?? appUsers.length,
+                  },
+                  { label: 'Active devs', value: stats?.activeUsers ?? 0 },
                   { label: 'Organizations', value: organizations.length },
                   { label: 'Applications', value: applications.length },
                 ].map((m) => (
@@ -610,6 +623,156 @@ export default function AdminConsolePage() {
                         </td>
                       </tr>
                     ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {section === 'app-users' && (
+            <div className="space-y-4">
+              <div className="flex items-center gap-2">
+                <div className="relative flex-1 max-w-sm">
+                  <Search className="w-3.5 h-3.5 text-[#71717A] absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={appUserSearch}
+                    onChange={(e) => setAppUserSearch(e.target.value)}
+                    onKeyDown={(e) =>
+                      e.key === 'Enter' &&
+                      loadConsoleData(userSearch, logActionFilter, appUserSearch)
+                    }
+                    placeholder="Search AppServices users..."
+                    className="w-full pl-8 pr-3 py-2 rounded-lg border border-[#E4E4E7] bg-white text-xs"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => loadConsoleData(userSearch, logActionFilter, appUserSearch)}
+                  className="px-3.5 py-2 rounded-lg border border-[#E4E4E7] bg-white text-xs font-medium"
+                >
+                  Search
+                </button>
+              </div>
+
+              <div className="bg-white border border-[#E4E4E7] rounded-[14px] overflow-x-auto shadow-2xs">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-[#E4E4E7] bg-[#FAFAFA] text-[11px] font-semibold uppercase text-[#71717A]">
+                      <th className="py-3 px-4">AppServices User</th>
+                      <th className="py-3 px-4">Application / Org</th>
+                      <th className="py-3 px-4">Allowed Services</th>
+                      <th className="py-3 px-4">Status</th>
+                      <th className="py-3 px-4 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#E4E4E7]">
+                    {appUsers.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="py-8 text-center text-[#71717A]">
+                          No AppServices users found.
+                        </td>
+                      </tr>
+                    ) : (
+                      appUsers.map((au) => (
+                        <tr key={au.id} className="hover:bg-[#FAFAFA]">
+                          <td className="py-3 px-4">
+                            <p className="font-semibold text-[#18181B]">
+                              {au.firstName} {au.lastName}
+                            </p>
+                            <p className="text-[11px] text-[#71717A]">{au.email}</p>
+                          </td>
+                          <td className="py-3 px-4">
+                            <p className="font-medium text-[#18181B]">
+                              {au.applicationName || au.applicationId}
+                            </p>
+                            <p className="text-[11px] text-[#71717A]">
+                              {au.organizationName
+                                ? `${au.organizationName} · ${au.role}`
+                                : `Consumer · ${au.role}`}
+                            </p>
+                          </td>
+                          <td className="py-3 px-4">
+                            <div className="flex flex-wrap gap-1">
+                              {(au.allowedServices || []).length > 0 ? (
+                                au.allowedServices.map((srv) => (
+                                  <span
+                                    key={srv}
+                                    className="px-1.5 py-0.5 rounded bg-[#F6F6F6] border border-[#E4E4E7] font-mono text-[10px]"
+                                  >
+                                    {srv}
+                                  </span>
+                                ))
+                              ) : (
+                                <span className="text-[#71717A]">—</span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="py-3 px-4">
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${
+                                au.status === 'ACTIVE'
+                                  ? 'bg-emerald-50 text-[#16A34A] border-emerald-200'
+                                  : 'bg-red-50 text-[#DC2626] border-red-200'
+                              }`}
+                            >
+                              {au.status}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 text-right space-x-2 whitespace-nowrap">
+                            {canManageOperations ? (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    await adminApi.updateAppUserStatus(
+                                      au.id,
+                                      au.status === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE'
+                                    );
+                                    notify('AppServices user status updated.', 'success');
+                                    await loadConsoleData(
+                                      userSearch,
+                                      logActionFilter,
+                                      appUserSearch
+                                    );
+                                  }}
+                                  className="px-2.5 py-1 rounded border border-[#E4E4E7] bg-white hover:bg-[#EFEFEF] text-[11px] font-medium"
+                                >
+                                  {au.status === 'ACTIVE' ? 'Suspend' : 'Restore'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    const r = await adminApi.revokeAppUserSessions(au.id);
+                                    notify(`Revoked ${r.revokedCount} session(s).`, 'success');
+                                  }}
+                                  className="px-2.5 py-1 rounded border border-[#E4E4E7] bg-white hover:bg-[#EFEFEF] text-[11px] font-medium"
+                                >
+                                  Revoke sessions
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    await adminApi.deleteAppUser(au.id);
+                                    notify('AppServices user deleted.', 'success');
+                                    await loadConsoleData(
+                                      userSearch,
+                                      logActionFilter,
+                                      appUserSearch
+                                    );
+                                  }}
+                                  className="px-2.5 py-1 rounded border border-red-200 text-[#DC2626] hover:bg-red-50 text-[11px] font-medium"
+                                >
+                                  Delete
+                                </button>
+                              </>
+                            ) : (
+                              <span className="text-[11px] text-[#71717A]">Read-only</span>
+                            )}
+                          </td>
+                        </tr>
+                      ))
+                    )}
                   </tbody>
                 </table>
               </div>

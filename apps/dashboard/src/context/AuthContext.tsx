@@ -20,11 +20,34 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [isLoading, setIsLoading] = useState(true);
 
   const refreshUser = useCallback(async () => {
-    try {
+    const fetchMe = async () => {
       const res = await dashboardApi.auth.getMe();
       setUser(res.user);
       return res.user;
-    } catch {
+    };
+
+    try {
+      return await fetchMe();
+    } catch (err) {
+      const status =
+        typeof err === 'object' && err !== null && 'status' in err
+          ? Number((err as { status?: unknown }).status)
+          : undefined;
+      if (status !== 401) {
+        await new Promise((r) => setTimeout(r, 300));
+        try {
+          return await fetchMe();
+        } catch (retryErr) {
+          const retryStatus =
+            typeof retryErr === 'object' && retryErr !== null && 'status' in retryErr
+              ? Number((retryErr as { status?: unknown }).status)
+              : undefined;
+          if (retryStatus !== 401) {
+            setUser((prev) => prev ?? null);
+            return null;
+          }
+        }
+      }
       setUser(null);
       return null;
     } finally {

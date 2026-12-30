@@ -258,6 +258,38 @@ router.put(
   }
 );
 
+router.patch('/:id/users/:userId/status', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const status = req.body?.status === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE';
+    const appUser = await ApplicationService.updateAppUserStatus(
+      req.user!,
+      req.params.id,
+      req.params.userId,
+      status,
+      getClientIp(req),
+      getUserAgent(req)
+    );
+    res.status(200).json({ success: true, data: { appUser } });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/:id/users/:userId/revoke-sessions', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const result = await ApplicationService.revokeAppUserSessions(
+      req.user!,
+      req.params.id,
+      req.params.userId,
+      getClientIp(req),
+      getUserAgent(req)
+    );
+    res.status(200).json({ success: true, data: result });
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.delete('/:id/users/:userId', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const result = await ApplicationService.removeEmployee(

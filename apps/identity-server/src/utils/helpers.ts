@@ -48,6 +48,7 @@ export interface SafeUser {
   email: string;
   username: string | null;
   hasGoogleAccount: boolean;
+  avatarUrl: string | null;
   firstName: string;
   lastName: string;
   role: string;
@@ -67,6 +68,7 @@ export function toSafeUser(user: User): SafeUser {
     email: user.email,
     username: user.username ?? null,
     hasGoogleAccount: Boolean(user.googleId),
+    avatarUrl: user.avatarUrl ?? null,
     firstName: user.firstName,
     lastName: user.lastName,
     role: user.role,

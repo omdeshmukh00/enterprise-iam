@@ -4,6 +4,7 @@ import { ClientService } from '../services/client.service.js';
 import { ConsentService } from '../services/consent.service.js';
 import { SessionService } from '../services/session.service.js';
 import { AuthorizationService } from '../services/authorization.service.js';
+import { AppAuthService } from '../services/appAuth.service.js';
 import { ResilientStore } from '../db/resilientStore.js';
 import { apiRateLimiter } from '../middleware/rateLimiter.js';
 import { env } from '../config/env.js';
@@ -16,6 +17,10 @@ router.use(apiRateLimiter);
 function getCentralSessionToken(req: Request): string | undefined {
   const cookieName = env.SSO_SESSION_COOKIE_NAME || env.SESSION_COOKIE_NAME || 'identityhub_sso_session';
   return req.cookies?.[cookieName] || (env.SESSION_COOKIE_NAME ? req.cookies?.[env.SESSION_COOKIE_NAME] : undefined);
+}
+
+function getAppSessionToken(req: Request): string | undefined {
+  return req.cookies?.[AppAuthService.getCookieName()];
 }
 
 function buildReturnToUrl(req: Request, stripPromptLogin = false): string {
@@ -64,14 +69,31 @@ router.get('/authorize', async (req: Request, res: Response, next: NextFunction)
       : null;
     const orgSlug = clientOrg?.slug || requestedOrgSlug;
 
-    const ssoToken = getCentralSessionToken(req);
-    const sessionContext = ssoToken ? await SessionService.validateSession(ssoToken) : null;
+    // Downstream Application clients (client.applicationId !== null) strictly authenticate via
+    // isolated AppServices directory sessions (`identityhub_app_sso_session`), NEVER Developer Dashboard cookies.
+    const usesIsolatedAppDirectory = Boolean(client.applicationId);
+    const appSessionContext = usesIsolatedAppDirectory
+      ? await (async () => {
+          const t = getAppSessionToken(req);
+          return t ? AppAuthService.validateSession(t, client.applicationId!) : null;
+        })()
+      : null;
+    const legacySessionContext = !usesIsolatedAppDirectory
+      ? await (async () => {
+          const t = getCentralSessionToken(req);
+          return t ? SessionService.validateSession(t) : null;
+        })()
+      : null;
 
-    if (!sessionContext || prompt === 'login') {
+    const authenticated = usesIsolatedAppDirectory
+      ? Boolean(appSessionContext)
+      : Boolean(legacySessionContext);
+
+    if (!authenticated || prompt === 'login') {
       if (prompt === 'none') {
         const errorRedirect = new URL(redirectUri);
         errorRedirect.searchParams.set('error', 'login_required');
-        errorRedirect.searchParams.set('error_description', 'Active central session required.');
+        errorRedirect.searchParams.set('error_description', 'Active session required.');
         if (state) errorRedirect.searchParams.set('state', state);
         return res.redirect(errorRedirect.toString());
       }
@@ -81,12 +103,13 @@ router.get('/authorize', async (req: Request, res: Response, next: NextFunction)
       loginTarget.searchParams.set('client_id', client.clientId);
       if (client.appname) loginTarget.searchParams.set('appname', client.appname);
       if (orgSlug) loginTarget.searchParams.set('org', orgSlug);
+      if (prompt === 'login') loginTarget.searchParams.set('switch_account', '1');
       loginTarget.searchParams.set('return_to', returnTo);
 
       if (req.headers.accept?.includes('application/json')) {
         return res.status(401).json({
           error: 'login_required',
-          error_description: 'Active central session required to complete authorization.',
+          error_description: 'Active session required to complete authorization.',
           login_url: loginTarget.toString(),
           client_id: client.clientId,
           appname: client.appname ?? null,
@@ -98,7 +121,105 @@ router.get('/authorize', async (req: Request, res: Response, next: NextFunction)
       return res.redirect(loginTarget.toString());
     }
 
-    const user = sessionContext.user;
+    if (usesIsolatedAppDirectory && appSessionContext) {
+      const appUser = appSessionContext.appUser;
+      try {
+        await AuthorizationService.assertAppServiceAccess(appUser, client, {
+          ipAddress: getClientIp(req),
+          userAgent: getUserAgent(req),
+        });
+      } catch (authErr) {
+        if (
+          authErr instanceof ForbiddenError &&
+          Boolean(req.headers.accept?.includes('text/html')) &&
+          (authErr.code === 'SERVICE_ACCESS_DENIED' ||
+            authErr.code === 'TENANT_ACCESS_DENIED' ||
+            authErr.code === 'APPLICATION_ACCESS_DENIED' ||
+            authErr.code === 'SERVICE_DISABLED')
+        ) {
+          const denyUrl = new URL(`${frontendUrl}/access-denied`);
+          denyUrl.searchParams.set('scope', 'app');
+          denyUrl.searchParams.set('app', client.name);
+          denyUrl.searchParams.set('client_id', client.clientId);
+          if (client.appname) denyUrl.searchParams.set('appname', client.appname);
+          if (orgSlug) denyUrl.searchParams.set('org_slug', orgSlug);
+          if (clientOrg?.name) denyUrl.searchParams.set('org', clientOrg.name);
+          try {
+            denyUrl.searchParams.set('app_url', new URL(redirectUri).origin);
+          } catch {
+            // Skip invalid origin
+          }
+          denyUrl.searchParams.set('return_to', buildReturnToUrl(req, true));
+          denyUrl.searchParams.set('message', authErr.message);
+          return res.redirect(denyUrl.toString());
+        }
+        throw authErr;
+      }
+
+      const alreadyConsented = await ConsentService.hasActorConsent(
+        { appUserId: appUser.id },
+        client.clientId,
+        scopes
+      );
+      const shouldIssueCode =
+        (alreadyConsented && prompt !== 'consent') || (client.isFirstParty && prompt !== 'consent');
+
+      if (shouldIssueCode) {
+        if (client.isFirstParty && !alreadyConsented) {
+          await ConsentService.grantActorConsent(
+            { appUserId: appUser.id },
+            client.clientId,
+            scopes,
+            getClientIp(req),
+            getUserAgent(req)
+          );
+        }
+
+        const code = await OAuthService.createAuthorizationCode({
+          clientId: client.clientId,
+          appUserId: appUser.id,
+          redirectUri,
+          codeChallenge,
+          codeChallengeMethod,
+          scopes,
+          nonce,
+        });
+
+        const redirectTarget = new URL(redirectUri);
+        redirectTarget.searchParams.set('code', code);
+        if (state) redirectTarget.searchParams.set('state', state);
+
+        return res.redirect(redirectTarget.toString());
+      }
+
+      const returnTo = buildReturnToUrl(req, false);
+      const consentTarget = new URL(`${frontendUrl}/sso/consent`);
+      consentTarget.searchParams.set('client_id', client.clientId);
+      if (client.appname) consentTarget.searchParams.set('appname', client.appname);
+      consentTarget.searchParams.set('scopes', scopes.join(' '));
+      if (orgSlug) consentTarget.searchParams.set('org', orgSlug);
+      consentTarget.searchParams.set('return_to', returnTo);
+
+      if (req.headers.accept?.includes('application/json')) {
+        return res.status(200).json({
+          requires_consent: true,
+          consent_url: consentTarget.toString(),
+          client: {
+            clientId: client.clientId,
+            appname: client.appname ?? null,
+            name: client.name,
+            organizationId: client.organizationId,
+            isFirstParty: client.isFirstParty,
+          },
+          scopes: ConsentService.describeScopes(scopes),
+          return_to: returnTo,
+        });
+      }
+
+      return res.redirect(consentTarget.toString());
+    }
+
+    const user = legacySessionContext!.user;
 
     if (scopes.includes('admin') && user.role !== 'ADMIN') {
       throw new ForbiddenError(
@@ -214,10 +335,21 @@ router.post('/consent', async (req: Request, res: Response, next: NextFunction) 
         .json({ error: 'invalid_redirect_uri', error_description: 'Redirect URI is invalid.' });
     }
 
-    const ssoToken = getCentralSessionToken(req);
-    const sessionContext = ssoToken ? await SessionService.validateSession(ssoToken) : null;
+    const usesIsolatedAppDirectory = Boolean(client.applicationId);
+    const appSessionContext = usesIsolatedAppDirectory
+      ? await (async () => {
+          const t = getAppSessionToken(req);
+          return t ? AppAuthService.validateSession(t, client.applicationId!) : null;
+        })()
+      : null;
+    const legacySessionContext = !usesIsolatedAppDirectory
+      ? await (async () => {
+          const t = getCentralSessionToken(req);
+          return t ? SessionService.validateSession(t) : null;
+        })()
+      : null;
 
-    if (!sessionContext) {
+    if (!appSessionContext && !legacySessionContext) {
       return res.status(401).json({
         success: false,
         error: { code: 'SESSION_REQUIRED', message: 'Active IdentityHub SSO session required.' },
@@ -246,6 +378,42 @@ router.post('/consent', async (req: Request, res: Response, next: NextFunction) 
           .map((s) => s.trim())
           .filter(Boolean)
       : ['openid', 'profile', 'email'];
+
+    if (appSessionContext) {
+      await AuthorizationService.assertAppServiceAccess(appSessionContext.appUser, client, {
+        ipAddress: ip,
+        userAgent: ua,
+      });
+      await ConsentService.grantActorConsent(
+        { appUserId: appSessionContext.appUser.id },
+        client.clientId,
+        scopes,
+        ip,
+        ua
+      );
+
+      const code = await OAuthService.createAuthorizationCode({
+        clientId: client.clientId,
+        appUserId: appSessionContext.appUser.id,
+        redirectUri: redirect_uri,
+        codeChallenge: code_challenge,
+        codeChallengeMethod: code_challenge_method || 'S256',
+        scopes,
+        nonce,
+      });
+
+      redirectTarget.searchParams.set('code', code);
+
+      if (req.headers.accept?.includes('application/json') && req.headers['x-identityhub-client']) {
+        return res.status(200).json({
+          success: true,
+          data: { redirectTo: redirectTarget.toString(), code },
+        });
+      }
+      return res.redirect(redirectTarget.toString());
+    }
+
+    const sessionContext = legacySessionContext!;
 
     if (scopes.includes('admin') && sessionContext.user.role !== 'ADMIN') {
       throw new ForbiddenError(
@@ -305,8 +473,17 @@ router.post('/token', async (req: Request, res: Response, next: NextFunction) =>
       clientSecret = req.headers['x-iam-secret-key'].trim();
     }
 
-    const ssoToken = getCentralSessionToken(req);
-    const centralCtx = ssoToken ? await SessionService.validateSession(ssoToken) : null;
+    const appToken = getAppSessionToken(req);
+    const centralToken = getCentralSessionToken(req);
+    const client = clientId ? await ResilientStore.oauthClients.findByClientIdOrAppname(clientId) : null;
+    const isAppFlow = Boolean(client?.applicationId);
+
+    const appSessionCtx =
+      isAppFlow && appToken
+        ? await AppAuthService.validateSession(appToken, client!.applicationId!)
+        : null;
+    const centralCtx =
+      !isAppFlow && centralToken ? await SessionService.validateSession(centralToken) : null;
 
     const tokenResponse = await OAuthService.exchangeAuthorizationCode(
       {
@@ -320,7 +497,7 @@ router.post('/token', async (req: Request, res: Response, next: NextFunction) =>
       },
       ip,
       ua,
-      centralCtx?.session.id ?? null
+      (appSessionCtx?.session.id ?? centralCtx?.session.id) ?? null
     );
 
     res.setHeader('Cache-Control', 'no-store');
@@ -340,15 +517,23 @@ router.post('/app-logout', async (req: Request, res: Response, next: NextFunctio
     const clientIdentifier = req.body.clientId || req.body.client_id || req.body.appname;
     const appSessionId = req.body.appSessionId || req.body.app_sid;
 
-    const ssoToken = getCentralSessionToken(req);
-    const sessionContext = ssoToken ? await SessionService.validateSession(ssoToken) : null;
-
     const client = clientIdentifier
       ? await ResilientStore.oauthClients.findByClientIdOrAppname(String(clientIdentifier))
       : null;
 
+    const appToken = getAppSessionToken(req);
+    const ssoToken = getCentralSessionToken(req);
+    const appCtx =
+      client?.applicationId && appToken
+        ? await AppAuthService.validateSession(appToken, client.applicationId)
+        : null;
+    const sessionContext = !client?.applicationId && ssoToken
+      ? await SessionService.validateSession(ssoToken)
+      : null;
+
     const revoked = await SessionService.revokeApplicationSession({
       userId: sessionContext?.user.id,
+      appUserId: appCtx?.appUser.id,
       clientId: client?.clientId || String(clientIdentifier || ''),
       appSessionId: appSessionId ? String(appSessionId) : undefined,
     });
@@ -357,7 +542,7 @@ router.post('/app-logout', async (req: Request, res: Response, next: NextFunctio
       success: true,
       data: {
         revoked,
-        message: 'Application session ended. Central IdentityHub SSO session preserved.',
+        message: 'Application session ended. Central SSO session preserved.',
       },
     });
   } catch (err) {
@@ -367,16 +552,32 @@ router.post('/app-logout', async (req: Request, res: Response, next: NextFunctio
 
 router.post('/revoke', async (req: Request, res: Response, next: NextFunction) => {
   try {
+    const { clientId } = req.body;
+    if (!clientId) {
+      return res.status(400).json({ success: false, error: 'clientId is required' });
+    }
+
+    const client = await ResilientStore.oauthClients.findByClientIdOrAppname(String(clientId));
+    if (client?.applicationId) {
+      const appToken = getAppSessionToken(req);
+      const appCtx = appToken ? await AppAuthService.validateSession(appToken, client.applicationId) : null;
+      if (!appCtx) {
+        return res.status(401).json({ success: false, error: 'Authentication required' });
+      }
+      const success = await ConsentService.revokeActorConsent(
+        { appUserId: appCtx.appUser.id },
+        client.clientId,
+        getClientIp(req),
+        getUserAgent(req)
+      );
+      return res.json({ success, message: 'Application access revoked successfully.' });
+    }
+
     const ssoToken = getCentralSessionToken(req);
     const sessionContext = ssoToken ? await SessionService.validateSession(ssoToken) : null;
 
     if (!sessionContext) {
       return res.status(401).json({ success: false, error: 'Authentication required' });
-    }
-
-    const { clientId } = req.body;
-    if (!clientId) {
-      return res.status(400).json({ success: false, error: 'clientId is required' });
     }
 
     const success = await ConsentService.revokeConsent(

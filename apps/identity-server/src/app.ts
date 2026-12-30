@@ -16,6 +16,7 @@ import organizationRoutes from './routes/organization.routes.js';
 import publicRoutes from './routes/public.routes.js';
 import userAppsRoutes from './routes/userApps.routes.js';
 import applicationRoutes from './routes/application.routes.js';
+import appAuthRoutes from './routes/appAuth.routes.js';
 import sdkRoutes from './routes/sdk.routes.js';
 import { errorHandler } from './middleware/errorHandler.js';
 import { NotFoundError } from './utils/errors.js';
@@ -64,7 +65,13 @@ app.use(
     },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-IdentityHub-Client'],
+    allowedHeaders: [
+      'Content-Type',
+      'Authorization',
+      'X-Requested-With',
+      'X-IdentityHub-Client',
+      'X-CSRF-Token',
+    ],
   })
 );
 
@@ -91,6 +98,7 @@ app.use(doubleCsrfProtection);
 // Mount Application Routes
 app.use('/', healthRoutes);
 app.use('/api/public', publicRoutes);
+app.use('/api/app-auth', appAuthRoutes);
 app.use('/api/sdk', sdkRoutes);
 app.use('/api/applications', applicationRoutes);
 app.use('/api/user/connected-apps', consentRoutes);

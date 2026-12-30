@@ -8,6 +8,9 @@ import {
   ApplicationSession,
   ApplicationSsoConnection,
   ApplicationWaitlistEntry,
+  AppServicePasswordResetToken,
+  AppServiceSession,
+  AppServiceUser,
   EmailVerificationToken,
   LoginOtp,
   Membership,
@@ -26,6 +29,7 @@ import {
   SuperAdminRole,
   SuperAdminSession,
   SuperAdminUser,
+  TenantRole,
   User,
   UserStatus,
 } from '@prisma/client';
@@ -72,6 +76,7 @@ export interface AuditLogDoc {
   timestamp: Date;
   actorUserId: string | null;
   actorSuperAdminId?: string | null;
+  actorAppUserId?: string | null;
   action: string;
   resourceType: string;
   resourceId: string | null;
@@ -153,6 +158,7 @@ export const ResilientStore = {
       email: string;
       username?: string | null;
       googleId?: string | null;
+      avatarUrl?: string | null;
       passwordHash: string;
       firstName: string;
       lastName: string;
@@ -167,6 +173,7 @@ export const ResilientStore = {
         email: data.email.toLowerCase().trim(),
         username: data.username ? data.username.toLowerCase().trim() : null,
         googleId: data.googleId ?? null,
+        avatarUrl: data.avatarUrl ?? null,
         passwordHash: data.passwordHash,
         firstName: data.firstName,
         lastName: data.lastName,
@@ -372,7 +379,7 @@ export const ResilientStore = {
           if (!user) return null;
           return { session, user };
         },
-        { cacheKey: `token:${tokenHash}`, ttlMs: 10_000 }
+        { cacheKey: `token:${tokenHash}`, ttlMs: 60_000 }
       );
     },
 
@@ -581,6 +588,630 @@ export const ResilientStore = {
         recordPendingSync('sessions', `user:${userId}`, 'upsert', { revokedAt });
       }
       return count;
+    },
+  },
+
+  appServiceUsers: {
+    async findById(id: string): Promise<AppServiceUser | null> {
+      return readWithFailover(
+        'appServiceUsers.findById',
+        'app_service_users',
+        () => prisma.appServiceUser.findUnique({ where: { id } }),
+        async () => {
+          const col = await getMongoCollection<AppServiceUser>('app_service_users');
+          if (!col) return null;
+          return stripMongoId(await col.findOne({ id: mongoEq(id) })) as AppServiceUser | null;
+        },
+        { cacheKey: `id:${id}` }
+      );
+    },
+
+    async findByEmail(applicationId: string, email: string): Promise<AppServiceUser | null> {
+      const normalized = email.toLowerCase().trim();
+      return readWithFailover(
+        'appServiceUsers.findByEmail',
+        'app_service_users',
+        () =>
+          prisma.appServiceUser.findUnique({
+            where: { applicationId_email: { applicationId, email: normalized } },
+          }),
+        async () => {
+          const col = await getMongoCollection<AppServiceUser>('app_service_users');
+          if (!col) return null;
+          return stripMongoId(
+            await col.findOne({
+              applicationId: mongoEq(applicationId),
+              email: mongoEq(normalized),
+            })
+          ) as AppServiceUser | null;
+        },
+        { cacheKey: `appEmail:${applicationId}:${normalized}` }
+      );
+    },
+
+    async findByUsername(applicationId: string, username: string): Promise<AppServiceUser | null> {
+      const normalized = username.toLowerCase().trim();
+      return readWithFailover(
+        'appServiceUsers.findByUsername',
+        'app_service_users',
+        () =>
+          prisma.appServiceUser.findUnique({
+            where: { applicationId_username: { applicationId, username: normalized } },
+          }),
+        async () => {
+          const col = await getMongoCollection<AppServiceUser>('app_service_users');
+          if (!col) return null;
+          return stripMongoId(
+            await col.findOne({
+              applicationId: mongoEq(applicationId),
+              username: mongoEq(normalized),
+            })
+          ) as AppServiceUser | null;
+        },
+        { cacheKey: `appUname:${applicationId}:${normalized}` }
+      );
+    },
+
+    async findByGoogleId(applicationId: string, googleId: string): Promise<AppServiceUser | null> {
+      return readWithFailover(
+        'appServiceUsers.findByGoogleId',
+        'app_service_users',
+        () =>
+          prisma.appServiceUser.findUnique({
+            where: { applicationId_googleId: { applicationId, googleId } },
+          }),
+        async () => {
+          const col = await getMongoCollection<AppServiceUser>('app_service_users');
+          if (!col) return null;
+          return stripMongoId(
+            await col.findOne({
+              applicationId: mongoEq(applicationId),
+              googleId: mongoEq(googleId),
+            })
+          ) as AppServiceUser | null;
+        },
+        { cacheKey: `appGoogle:${applicationId}:${googleId}` }
+      );
+    },
+
+    async findByIdentifier(applicationId: string, identifier: string): Promise<AppServiceUser | null> {
+      const clean = identifier.toLowerCase().trim();
+      if (clean.includes('@')) {
+        return this.findByEmail(applicationId, clean);
+      }
+      return (
+        (await this.findByUsername(applicationId, clean)) ||
+        (await this.findByEmail(applicationId, clean))
+      );
+    },
+
+    async listByApplication(applicationId: string): Promise<AppServiceUser[]> {
+      const rows = await readWithFailover(
+        'appServiceUsers.listByApplication',
+        'app_service_users',
+        () =>
+          prisma.appServiceUser.findMany({
+            where: { applicationId },
+            orderBy: { createdAt: 'desc' },
+          }),
+        async () => {
+          const col = await getMongoCollection<AppServiceUser>('app_service_users');
+          if (!col) return [];
+          const docs = await col
+            .find({ applicationId: mongoEq(applicationId) })
+            .sort({ createdAt: -1 })
+            .toArray();
+          return docs.map((d) => stripMongoId(d) as AppServiceUser);
+        },
+        { cacheKey: `byApp:${applicationId}`, ttlMs: 30_000 }
+      );
+      return rows ?? [];
+    },
+
+    async listAll(options?: { search?: string; applicationId?: string; limit?: number }): Promise<AppServiceUser[]> {
+      const limit = options?.limit ?? 100;
+      const search = options?.search?.trim();
+      const applicationId = options?.applicationId?.trim();
+      const cacheKey = `listAll:${limit}:${applicationId || ''}:${search || ''}`;
+      const rows = await readWithFailover(
+        'appServiceUsers.listAll',
+        'app_service_users',
+        () =>
+          prisma.appServiceUser.findMany({
+            where: {
+              ...(applicationId ? { applicationId } : {}),
+              ...(search
+                ? {
+                    OR: [
+                      { email: { contains: search, mode: 'insensitive' } },
+                      { firstName: { contains: search, mode: 'insensitive' } },
+                      { lastName: { contains: search, mode: 'insensitive' } },
+                      { username: { contains: search, mode: 'insensitive' } },
+                    ],
+                  }
+                : {}),
+            },
+            orderBy: { createdAt: 'desc' },
+            take: limit,
+          }),
+        async () => {
+          const col = await getMongoCollection<AppServiceUser>('app_service_users');
+          if (!col) return [];
+          const filter: Record<string, any> = applicationId ? { applicationId: mongoEq(applicationId) } : {};
+          const docs = await col.find(filter).sort({ createdAt: -1 }).limit(limit * 2).toArray();
+          const cleaned = docs.map((d) => stripMongoId(d) as AppServiceUser);
+          const q = search?.toLowerCase();
+          return (
+            q
+              ? cleaned.filter(
+                  (u) =>
+                    u.email.toLowerCase().includes(q) ||
+                    u.firstName.toLowerCase().includes(q) ||
+                    u.lastName.toLowerCase().includes(q) ||
+                    (u.username || '').toLowerCase().includes(q)
+                )
+              : cleaned
+          ).slice(0, limit);
+        },
+        { cacheKey, ttlMs: 15_000 }
+      );
+      return rows ?? [];
+    },
+
+    async create(data: {
+      applicationId: string;
+      organizationId?: string | null;
+      email: string;
+      username?: string | null;
+      googleId?: string | null;
+      avatarUrl?: string | null;
+      passwordHash: string;
+      firstName: string;
+      lastName: string;
+      role?: TenantRole;
+      department?: string | null;
+      allowedServices?: string[];
+      status?: UserStatus;
+      emailVerified?: boolean;
+      emailVerifiedAt?: Date | null;
+    }): Promise<AppServiceUser> {
+      const now = new Date();
+      const doc: AppServiceUser = {
+        id: crypto.randomUUID(),
+        applicationId: data.applicationId,
+        organizationId: data.organizationId ?? null,
+        email: data.email.toLowerCase().trim(),
+        username: data.username?.toLowerCase().trim() ?? null,
+        googleId: data.googleId ?? null,
+        avatarUrl: data.avatarUrl ?? null,
+        passwordHash: data.passwordHash,
+        firstName: data.firstName.trim(),
+        lastName: data.lastName.trim(),
+        role: data.role ?? 'MEMBER',
+        department: data.department ?? null,
+        allowedServices: data.allowedServices ?? [],
+        status: data.status ?? 'ACTIVE',
+        emailVerified: data.emailVerified ?? false,
+        emailVerifiedAt: data.emailVerifiedAt ?? null,
+        totpEnabled: false,
+        totpSecretEncrypted: null,
+        totpPendingSecretEncrypted: null,
+        totpVerifiedAt: null,
+        totpLastUsedStep: null,
+        recoveryCodeHashes: [],
+        lastLoginAt: null,
+        version: 1,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      return writeEntityWithFailover({
+        context: 'appServiceUsers.create',
+        collection: 'app_service_users',
+        recordKey: doc.id,
+        doc,
+        allowFkSkip: true,
+        parentPendingKeys: [`applications:${doc.applicationId}`],
+        pgWrite: () => prisma.appServiceUser.create({ data: doc }),
+      });
+    },
+
+    async update(id: string, patch: Partial<AppServiceUser>): Promise<AppServiceUser> {
+      ReadCache.invalidateRelated('app_service_users');
+      const { version: _ignoredVer, ...cleanPatch } = patch as Record<string, unknown>;
+      const now = new Date();
+
+      if (shouldTryPostgres() && !pendingSyncMap.has(`app_service_users:${id}`)) {
+        const start = Date.now();
+        try {
+          const updated = await withTimeout(
+            prisma.appServiceUser.update({
+              where: { id },
+              data: { ...cleanPatch, version: { increment: 1 }, updatedAt: now } as any,
+            }),
+            writeTimeoutMs,
+            'Postgres appServiceUsers.update'
+          );
+          markPostgresHealth(true, Date.now() - start);
+          mirrorToMongo('app_service_users', updated);
+          ReadCache.set('app_service_users', `id:${updated.id}`, updated);
+          return updated;
+        } catch (err) {
+          const isNotFoundInPg =
+            Boolean(err && typeof err === 'object' && (err as { code?: string }).code === 'P2025');
+          if (!isNotFoundInPg && !isPostgresTransientError(err)) throw err;
+          if (!isNotFoundInPg) handlePostgresFailure(err, 'appServiceUsers.update');
+        }
+      }
+
+      const col = await getMongoCollection<AppServiceUser>('app_service_users');
+      if (!col) throw new Error('Both PostgreSQL and MongoDB are unavailable.');
+      const existingMongo = stripMongoId(await col.findOne({ id: mongoEq(id) })) as AppServiceUser | null;
+      const nextVersion = (existingMongo?.version ?? 1) + 1;
+      const updatedPatch = sanitizeMongoDoc({ ...cleanPatch, version: nextVersion, updatedAt: now });
+      await col.updateOne({ id: mongoEq(id) }, { $set: updatedPatch });
+      const updated = stripMongoId(await col.findOne({ id: mongoEq(id) })) as AppServiceUser | null;
+      if (!updated) throw new Error(`AppServiceUser ${id} not found in MongoDB failover store.`);
+      recordPendingSync(
+        'app_service_users',
+        id,
+        'upsert',
+        updated as unknown as Record<string, unknown>,
+        nextVersion
+      );
+      return updated;
+    },
+
+    async delete(id: string): Promise<void> {
+      ReadCache.invalidateRelated('app_service_users');
+      let handledByPg = false;
+      if (shouldTryPostgres()) {
+        const start = Date.now();
+        try {
+          await withTimeout(
+            prisma.appServiceUser.deleteMany({ where: { id } }),
+            writeTimeoutMs,
+            'Postgres appServiceUsers.delete'
+          );
+          markPostgresHealth(true, Date.now() - start);
+          handledByPg = true;
+        } catch (err) {
+          if (!isPostgresTransientError(err)) throw err;
+          handlePostgresFailure(err, 'appServiceUsers.delete');
+        }
+      }
+
+      const mirrorPromise = (async () => {
+        const col = await getMongoCollection<AppServiceUser>('app_service_users');
+        if (col) await col.deleteOne({ id: mongoEq(id) });
+        const sCol = await getMongoCollection<AppServiceSession>('app_service_sessions');
+        if (sCol) await sCol.deleteMany({ appUserId: mongoEq(id) });
+      })();
+
+      if (handledByPg) {
+        trackMirror(mirrorPromise);
+      } else {
+        await mirrorPromise;
+        recordPendingSync('app_service_users', id, 'delete', { id });
+      }
+    },
+  },
+
+  appServiceSessions: {
+    async create(data: {
+      appUserId: string;
+      applicationId: string;
+      tokenHash: string;
+      expiresAt: Date;
+      ipAddress?: string | null;
+      userAgent?: string | null;
+    }): Promise<AppServiceSession> {
+      const now = new Date();
+      const doc: AppServiceSession = {
+        id: crypto.randomUUID(),
+        appUserId: data.appUserId,
+        applicationId: data.applicationId,
+        tokenHash: data.tokenHash,
+        expiresAt: data.expiresAt,
+        lastActiveAt: now,
+        createdAt: now,
+        revokedAt: null,
+        ipAddress: data.ipAddress ?? null,
+        userAgent: data.userAgent ?? null,
+      };
+
+      return writeEntityWithFailover({
+        context: 'appServiceSessions.create',
+        collection: 'app_service_sessions',
+        recordKey: doc.id,
+        doc,
+        allowFkSkip: true,
+        parentPendingKeys: [
+          `app_service_users:${doc.appUserId}`,
+          `applications:${doc.applicationId}`,
+        ],
+        pgWrite: () => prisma.appServiceSession.create({ data: doc }),
+      });
+    },
+
+    async findByTokenHashWithUser(
+      tokenHash: string
+    ): Promise<{ session: AppServiceSession; appUser: AppServiceUser } | null> {
+      return readWithFailover(
+        'appServiceSessions.findByTokenHashWithUser',
+        'app_service_sessions',
+        async () => {
+          const row = await prisma.appServiceSession.findUnique({
+            where: { tokenHash },
+            include: { appUser: true },
+          });
+          if (!row) return null;
+          const { appUser, ...session } = row;
+          return { session, appUser };
+        },
+        async () => {
+          const sCol = await getMongoCollection<AppServiceSession>('app_service_sessions');
+          const uCol = await getMongoCollection<AppServiceUser>('app_service_users');
+          if (!sCol || !uCol) return null;
+          const session = stripMongoId(
+            await sCol.findOne({ tokenHash: mongoEq(tokenHash) })
+          ) as AppServiceSession | null;
+          if (!session) return null;
+          const appUser = stripMongoId(
+            await uCol.findOne({ id: mongoEq(session.appUserId) })
+          ) as AppServiceUser | null;
+          if (!appUser) return null;
+          return { session, appUser };
+        },
+        { cacheKey: `token:${tokenHash}`, ttlMs: 60_000 }
+      );
+    },
+
+    async updateById(id: string, patch: Partial<AppServiceSession>): Promise<void> {
+      const safePatch = sanitizeMongoDoc(patch);
+      if (shouldTryPostgres() && !pendingSyncMap.has(`app_service_sessions:${id}`)) {
+        const start = Date.now();
+        try {
+          await withTimeout(
+            prisma.appServiceSession.update({ where: { id }, data: patch }),
+            writeTimeoutMs,
+            'Postgres appServiceSessions.updateById'
+          );
+          markPostgresHealth(true, Date.now() - start);
+          trackMirror(
+            (async () => {
+              const col = await getMongoCollection<AppServiceSession>('app_service_sessions');
+              if (col) await col.updateOne({ id: mongoEq(id) }, { $set: safePatch });
+            })()
+          );
+          return;
+        } catch (err) {
+          if (!isPostgresTransientError(err)) throw err;
+          handlePostgresFailure(err, 'appServiceSessions.updateById');
+        }
+      }
+
+      const col = await getMongoCollection<AppServiceSession>('app_service_sessions');
+      if (col) {
+        await col.updateOne({ id: mongoEq(id) }, { $set: safePatch });
+        recordPendingSync('app_service_sessions', id, 'upsert', safePatch as Record<string, unknown>);
+      }
+    },
+
+    async revokeByTokenHash(tokenHash: string): Promise<boolean> {
+      ReadCache.invalidateRelated('app_service_sessions');
+      const revokedAt = new Date();
+      let handledByPg = false;
+
+      if (shouldTryPostgres()) {
+        const start = Date.now();
+        try {
+          await withTimeout(
+            prisma.appServiceSession.updateMany({
+              where: { tokenHash, revokedAt: null },
+              data: { revokedAt },
+            }),
+            writeTimeoutMs,
+            'Postgres appServiceSessions.revokeByTokenHash'
+          );
+          markPostgresHealth(true, Date.now() - start);
+          handledByPg = true;
+        } catch (err) {
+          if (!isPostgresTransientError(err)) throw err;
+          handlePostgresFailure(err, 'appServiceSessions.revokeByTokenHash');
+        }
+      }
+
+      const mirrorPromise = (async () => {
+        const col = await getMongoCollection<AppServiceSession>('app_service_sessions');
+        if (col) {
+          await col.updateMany(
+            { tokenHash: mongoEq(tokenHash), revokedAt: null },
+            { $set: { revokedAt } }
+          );
+        }
+      })();
+
+      if (handledByPg) {
+        trackMirror(mirrorPromise);
+      } else {
+        await mirrorPromise;
+        recordPendingSync('app_service_sessions', `tokenHash:${tokenHash}`, 'upsert', { revokedAt });
+      }
+      return true;
+    },
+
+    async revokeAllForUser(appUserId: string, exceptSessionId?: string): Promise<number> {
+      ReadCache.invalidateRelated('app_service_sessions');
+      const revokedAt = new Date();
+      const where: Record<string, any> = {
+        appUserId,
+        revokedAt: null,
+        ...(exceptSessionId ? { id: { not: exceptSessionId } } : {}),
+      };
+      let revokedCount = 0;
+
+      if (shouldTryPostgres()) {
+        const start = Date.now();
+        try {
+          const result = await withTimeout(
+            prisma.appServiceSession.updateMany({ where, data: { revokedAt } }),
+            writeTimeoutMs,
+            'Postgres appServiceSessions.revokeAll'
+          );
+          markPostgresHealth(true, Date.now() - start);
+          revokedCount = result.count;
+        } catch (err) {
+          if (!isPostgresTransientError(err)) throw err;
+          handlePostgresFailure(err, 'appServiceSessions.revokeAll');
+        }
+      }
+
+      const col = await getMongoCollection<AppServiceSession>('app_service_sessions');
+      if (col) {
+        const filter: Record<string, any> = {
+          appUserId: mongoEq(appUserId),
+          revokedAt: null,
+          ...(exceptSessionId ? { id: { $ne: exceptSessionId } } : {}),
+        };
+        const mRes = await col.updateMany(filter, { $set: { revokedAt } });
+        if (mRes.modifiedCount > revokedCount) revokedCount = mRes.modifiedCount;
+      }
+
+      if (!shouldTryPostgres()) {
+        recordPendingSync('app_service_sessions', `appUser:${appUserId}`, 'upsert', { revokedAt });
+      }
+      return revokedCount;
+    },
+  },
+
+  appServicePasswordResetTokens: {
+    async createForUser(
+      appUserId: string,
+      tokenHash: string,
+      expiresAt: Date
+    ): Promise<AppServicePasswordResetToken> {
+      const now = new Date();
+      const doc: AppServicePasswordResetToken = {
+        id: crypto.randomUUID(),
+        appUserId,
+        tokenHash,
+        expiresAt,
+        usedAt: null,
+        createdAt: now,
+      };
+
+      if (shouldTryPostgres() && !pendingSyncMap.has(`app_service_users:${appUserId}`)) {
+        const start = Date.now();
+        try {
+          await withTimeout(
+            prisma.appServicePasswordResetToken.updateMany({
+              where: { appUserId, usedAt: null },
+              data: { usedAt: now },
+            }),
+            writeTimeoutMs,
+            'Postgres appServicePasswordReset.invalidate'
+          );
+          const created = await withTimeout(
+            prisma.appServicePasswordResetToken.create({ data: doc }),
+            writeTimeoutMs,
+            'Postgres appServicePasswordReset.create'
+          );
+          markPostgresHealth(true, Date.now() - start);
+          trackMirror(
+            (async () => {
+              const col = await getMongoCollection<AppServicePasswordResetToken>(
+                'app_service_password_reset_tokens'
+              );
+              if (col) {
+                await col.updateMany(
+                  { appUserId: mongoEq(appUserId), usedAt: null },
+                  { $set: { usedAt: now } }
+                );
+                await col.updateOne(
+                  { id: mongoEq(created.id) },
+                  { $set: sanitizeMongoDoc(created) },
+                  { upsert: true }
+                );
+              }
+            })()
+          );
+          return created;
+        } catch (err) {
+          if (!isForeignKeyError(err)) {
+            if (!isPostgresTransientError(err)) throw err;
+            handlePostgresFailure(err, 'appServicePasswordReset.create');
+          }
+        }
+      }
+
+      const col = await getMongoCollection<AppServicePasswordResetToken>(
+        'app_service_password_reset_tokens'
+      );
+      if (!col) throw new Error('Both PostgreSQL and MongoDB are unavailable.');
+      await col.updateMany({ appUserId: mongoEq(appUserId), usedAt: null }, { $set: { usedAt: now } });
+      await col.insertOne(sanitizeMongoDoc(doc));
+      recordPendingSync(
+        'app_service_password_reset_tokens',
+        doc.id,
+        'upsert',
+        doc as unknown as Record<string, unknown>
+      );
+      return doc;
+    },
+
+    async findByTokenHash(
+      tokenHash: string
+    ): Promise<(AppServicePasswordResetToken & { appUser: AppServiceUser }) | null> {
+      return readWithFailover(
+        'appServicePasswordReset.find',
+        'app_service_password_reset_tokens',
+        () =>
+          prisma.appServicePasswordResetToken.findUnique({
+            where: { tokenHash },
+            include: { appUser: true },
+          }),
+        async () => {
+          const col = await getMongoCollection<AppServicePasswordResetToken>(
+            'app_service_password_reset_tokens'
+          );
+          const uCol = await getMongoCollection<AppServiceUser>('app_service_users');
+          if (!col || !uCol) return null;
+          const rec = stripMongoId(
+            await col.findOne({ tokenHash: mongoEq(tokenHash) })
+          ) as AppServicePasswordResetToken | null;
+          if (!rec) return null;
+          const appUser = stripMongoId(
+            await uCol.findOne({ id: mongoEq(rec.appUserId) })
+          ) as AppServiceUser | null;
+          return appUser ? { ...rec, appUser } : null;
+        }
+      );
+    },
+
+    async markUsed(id: string): Promise<void> {
+      const usedAt = new Date();
+      let handledByPg = false;
+      if (shouldTryPostgres()) {
+        try {
+          const res = await withTimeout(
+            prisma.appServicePasswordResetToken.updateMany({ where: { id }, data: { usedAt } }),
+            writeTimeoutMs,
+            'Postgres appServicePasswordReset.markUsed'
+          );
+          handledByPg = res.count > 0;
+        } catch (err) {
+          if (!isPostgresTransientError(err)) throw err;
+          handlePostgresFailure(err, 'appServicePasswordReset.markUsed');
+        }
+      }
+      const col = await getMongoCollection<AppServicePasswordResetToken>(
+        'app_service_password_reset_tokens'
+      );
+      if (col) await col.updateOne({ id: mongoEq(id) }, { $set: { usedAt } });
+      if (!handledByPg) {
+        recordPendingSync('app_service_password_reset_tokens', id, 'upsert', { usedAt });
+      }
     },
   },
 
@@ -812,7 +1443,7 @@ export const ResilientStore = {
           if (!superAdmin) return null;
           return { session, superAdmin };
         },
-        { cacheKey: `token:${tokenHash}`, ttlMs: 10_000 }
+        { cacheKey: `token:${tokenHash}`, ttlMs: 60_000 }
       );
     },
 
@@ -2042,6 +2673,22 @@ export const ResilientStore = {
       );
     },
 
+    async findByServiceAndAppUser(serviceId: string, appUserId: string): Promise<ServiceAccess | null> {
+      return readWithFailover(
+        'serviceAccesses.findAppUser',
+        'service_accesses',
+        () => prisma.serviceAccess.findUnique({ where: { serviceId_appUserId: { serviceId, appUserId } } }),
+        async () => {
+          const col = await getMongoCollection<ServiceAccess>('service_accesses');
+          if (!col) return null;
+          return stripMongoId(
+            await col.findOne({ serviceId: mongoEq(serviceId), appUserId: mongoEq(appUserId) })
+          ) as ServiceAccess | null;
+        },
+        { cacheKey: `sau:${serviceId}:${appUserId}` }
+      );
+    },
+
     async listByServiceIds(serviceIds: string[]): Promise<ServiceAccess[]> {
       if (serviceIds.length === 0) return [];
       const key = `ids:${[...serviceIds].sort().join(',')}`;
@@ -2060,27 +2707,58 @@ export const ResilientStore = {
       return rows ?? [];
     },
 
-    async upsert(access: ServiceAccess): Promise<ServiceAccess> {
+    async upsert(
+      rawAccess: Omit<ServiceAccess, 'userId' | 'appUserId'> & {
+        userId?: string | null;
+        appUserId?: string | null;
+      }
+    ): Promise<ServiceAccess> {
+      const access: ServiceAccess = {
+        ...rawAccess,
+        userId: rawAccess.appUserId ? null : rawAccess.userId ?? null,
+        appUserId: rawAccess.appUserId ?? null,
+      };
+      const isAppUser = Boolean(access.appUserId);
+      const actorKey = access.appUserId || access.userId || access.id;
       return writeEntityWithFailover({
         context: 'serviceAccesses.upsert',
         collection: 'service_accesses',
-        recordKey: `${access.serviceId}:${access.userId}`,
+        recordKey: `${access.serviceId}:${isAppUser ? 'app:' : ''}${actorKey}`,
         doc: access,
         allowFkSkip: true,
-        parentPendingKeys: [`services:${access.serviceId}`, `users:${access.userId}`],
-        mongoFilter: { serviceId: access.serviceId, userId: access.userId },
+        parentPendingKeys: [
+          `services:${access.serviceId}`,
+          access.appUserId ? `app_service_users:${access.appUserId}` : access.userId ? `users:${access.userId}` : null,
+        ],
+        mongoFilter: isAppUser
+          ? { serviceId: access.serviceId, appUserId: access.appUserId }
+          : { serviceId: access.serviceId, userId: access.userId },
         pgWrite: () =>
-          prisma.serviceAccess.upsert({
-            where: { serviceId_userId: { serviceId: access.serviceId, userId: access.userId } },
-            create: access,
-            update: {
-              granted: access.granted,
-              revokedAt: access.revokedAt,
-              membershipId: access.membershipId,
-              grantedByUserId: access.grantedByUserId,
-              version: access.version,
-            },
-          }),
+          isAppUser
+            ? prisma.serviceAccess.upsert({
+                where: {
+                  serviceId_appUserId: { serviceId: access.serviceId, appUserId: access.appUserId! },
+                },
+                create: access,
+                update: {
+                  granted: access.granted,
+                  revokedAt: access.revokedAt,
+                  membershipId: access.membershipId,
+                  grantedByUserId: access.grantedByUserId,
+                  version: access.version,
+                },
+              })
+            : prisma.serviceAccess.upsert({
+                where: { serviceId_userId: { serviceId: access.serviceId, userId: access.userId! } },
+                create: access,
+                update: {
+                  granted: access.granted,
+                  revokedAt: access.revokedAt,
+                  membershipId: access.membershipId,
+                  grantedByUserId: access.grantedByUserId,
+                  version: access.version,
+                },
+              }),
       });
     },
   },
@@ -2285,26 +2963,53 @@ export const ResilientStore = {
 
   oauthConsents: {
     async findByUserAndClient(userId: string, clientId: string): Promise<OAuthConsent | null> {
+      return this.findByActorAndClient({ userId }, clientId);
+    },
+
+    async findByActorAndClient(
+      actor: { userId?: string; appUserId?: string },
+      clientId: string
+    ): Promise<OAuthConsent | null> {
+      const isAppUser = Boolean(actor.appUserId);
+      const actorId = actor.appUserId || actor.userId || '';
+      if (!actorId) return null;
       return readWithFailover(
-        'oauthConsents.findByUserAndClient',
+        'oauthConsents.findByActorAndClient',
         'oauth_consents',
-        () => prisma.oAuthConsent.findUnique({ where: { userId_clientId: { userId, clientId } } }),
+        () =>
+          isAppUser
+            ? prisma.oAuthConsent.findUnique({ where: { appUserId_clientId: { appUserId: actorId, clientId } } })
+            : prisma.oAuthConsent.findUnique({ where: { userId_clientId: { userId: actorId, clientId } } }),
         async () => {
           const col = await getMongoCollection<OAuthConsent>('oauth_consents');
           if (!col) return null;
           return stripMongoId(
-            await col.findOne({ userId: mongoEq(userId), clientId: mongoEq(clientId) })
+            await col.findOne(
+              isAppUser
+                ? { appUserId: mongoEq(actorId), clientId: mongoEq(clientId) }
+                : { userId: mongoEq(actorId), clientId: mongoEq(clientId) }
+            )
           ) as OAuthConsent | null;
         },
-        { cacheKey: `uc:${userId}:${clientId}` }
+        { cacheKey: `${isAppUser ? 'auc' : 'uc'}:${actorId}:${clientId}` }
       );
     },
 
     async upsert(userId: string, clientId: string, scopes: string[]): Promise<OAuthConsent> {
+      return this.upsertForActor({ userId }, clientId, scopes);
+    },
+
+    async upsertForActor(
+      actor: { userId?: string; appUserId?: string },
+      clientId: string,
+      scopes: string[]
+    ): Promise<OAuthConsent> {
       const now = new Date();
+      const isAppUser = Boolean(actor.appUserId);
       const doc: OAuthConsent = {
         id: crypto.randomUUID(),
-        userId,
+        userId: actor.appUserId ? null : actor.userId ?? null,
+        appUserId: actor.appUserId ?? null,
         clientId,
         scopes,
         version: 1,
@@ -2318,14 +3023,25 @@ export const ResilientStore = {
         recordKey: doc.id,
         doc,
         allowFkSkip: true,
-        parentPendingKeys: [`users:${doc.userId}`, `oauth_clients:${doc.clientId}`],
-        mongoFilter: { userId, clientId },
+        parentPendingKeys: [
+          doc.appUserId ? `app_service_users:${doc.appUserId}` : doc.userId ? `users:${doc.userId}` : null,
+          `oauth_clients:${doc.clientId}`,
+        ],
+        mongoFilter: isAppUser
+          ? { appUserId: doc.appUserId, clientId }
+          : { userId: doc.userId, clientId },
         pgWrite: () =>
-          prisma.oAuthConsent.upsert({
-            where: { userId_clientId: { userId, clientId } },
-            create: doc,
-            update: { scopes, revokedAt: null, version: { increment: 1 } },
-          }),
+          isAppUser
+            ? prisma.oAuthConsent.upsert({
+                where: { appUserId_clientId: { appUserId: doc.appUserId!, clientId } },
+                create: doc,
+                update: { scopes, revokedAt: null, version: { increment: 1 } },
+              })
+            : prisma.oAuthConsent.upsert({
+                where: { userId_clientId: { userId: doc.userId!, clientId } },
+                create: doc,
+                update: { scopes, revokedAt: null, version: { increment: 1 } },
+              }),
       });
     },
 
@@ -2355,9 +3071,21 @@ export const ResilientStore = {
     },
 
     async deleteAndRevokeTokens(userId: string, clientId: string): Promise<boolean> {
+      return this.deleteAndRevokeTokensForActor({ userId }, clientId);
+    },
+
+    async deleteAndRevokeTokensForActor(
+      actor: { userId?: string; appUserId?: string },
+      clientId: string
+    ): Promise<boolean> {
       ReadCache.invalidateRelated('oauth_consents');
       ReadCache.invalidateRelated('application_sessions');
       const revokedAt = new Date();
+      const isAppUser = Boolean(actor.appUserId);
+      const actorId = actor.appUserId || actor.userId || '';
+      if (!actorId) return false;
+      const whereActor = isAppUser ? { appUserId: actorId } : { userId: actorId };
+      const mongoActor = isAppUser ? { appUserId: mongoEq(actorId) } : { userId: mongoEq(actorId) };
       let handledByPg = false;
 
       if (shouldTryPostgres()) {
@@ -2365,9 +3093,9 @@ export const ResilientStore = {
         try {
           await withTimeout(
             prisma.$transaction([
-              prisma.oAuthRefreshToken.updateMany({ where: { userId, clientId, revokedAt: null }, data: { revokedAt } }),
-              prisma.applicationSession.updateMany({ where: { userId, clientId, revokedAt: null }, data: { revokedAt } }),
-              prisma.oAuthConsent.deleteMany({ where: { userId, clientId } }),
+              prisma.oAuthRefreshToken.updateMany({ where: { ...whereActor, clientId, revokedAt: null }, data: { revokedAt } }),
+              prisma.applicationSession.updateMany({ where: { ...whereActor, clientId, revokedAt: null }, data: { revokedAt } }),
+              prisma.oAuthConsent.deleteMany({ where: { ...whereActor, clientId } }),
             ]),
             writeTimeoutMs,
             'Postgres oauthConsents.deleteAndRevokeTokens'
@@ -2384,16 +3112,20 @@ export const ResilientStore = {
         const consentsCol = await getMongoCollection<OAuthConsent>('oauth_consents');
         const refreshCol = await getMongoCollection('oauth_refresh_tokens');
         const appSessCol = await getMongoCollection<ApplicationSession>('application_sessions');
-        if (refreshCol) await refreshCol.updateMany({ userId: mongoEq(userId), clientId: mongoEq(clientId), revokedAt: null }, { $set: { revokedAt } });
-        if (appSessCol) await appSessCol.updateMany({ userId: mongoEq(userId), clientId: mongoEq(clientId), revokedAt: null }, { $set: { revokedAt } });
-        if (consentsCol) await consentsCol.deleteMany({ userId: mongoEq(userId), clientId: mongoEq(clientId) });
+        if (refreshCol) await refreshCol.updateMany({ ...mongoActor, clientId: mongoEq(clientId), revokedAt: null }, { $set: { revokedAt } });
+        if (appSessCol) await appSessCol.updateMany({ ...mongoActor, clientId: mongoEq(clientId), revokedAt: null }, { $set: { revokedAt } });
+        if (consentsCol) await consentsCol.deleteMany({ ...mongoActor, clientId: mongoEq(clientId) });
       })();
 
       if (handledByPg) {
         trackMirror(mongoWork);
       } else {
         await mongoWork;
-        recordPendingSync('oauth_consents', `${userId}:${clientId}`, 'delete');
+        recordPendingSync(
+          'oauth_consents',
+          isAppUser ? `app:${actorId}:${clientId}` : `${actorId}:${clientId}`,
+          'delete'
+        );
       }
       return true;
     },
@@ -2403,7 +3135,8 @@ export const ResilientStore = {
     async create(data: {
       codeHash: string;
       clientId: string;
-      userId: string;
+      userId?: string | null;
+      appUserId?: string | null;
       redirectUri: string;
       codeChallenge: string;
       codeChallengeMethod: string;
@@ -2415,7 +3148,8 @@ export const ResilientStore = {
         id: crypto.randomUUID(),
         codeHash: data.codeHash,
         clientId: data.clientId,
-        userId: data.userId,
+        userId: data.appUserId ? null : data.userId ?? null,
+        appUserId: data.appUserId ?? null,
         redirectUri: data.redirectUri,
         codeChallenge: data.codeChallenge,
         codeChallengeMethod: data.codeChallengeMethod,
@@ -2431,26 +3165,53 @@ export const ResilientStore = {
         recordKey: doc.id,
         doc,
         allowFkSkip: true,
-        parentPendingKeys: [`users:${doc.userId}`, `oauth_clients:${doc.clientId}`],
+        parentPendingKeys: [
+          doc.appUserId ? `app_service_users:${doc.appUserId}` : doc.userId ? `users:${doc.userId}` : null,
+          `oauth_clients:${doc.clientId}`,
+        ],
         pgWrite: () => prisma.oAuthAuthorizationCode.create({ data: doc }),
       });
     },
 
-    async findByCodeHashWithUser(codeHash: string): Promise<(OAuthAuthorizationCode & { user: User }) | null> {
+    async findByCodeHashWithActor(
+      codeHash: string
+    ): Promise<(OAuthAuthorizationCode & { user: User | null; appUser: AppServiceUser | null }) | null> {
       return readWithFailover(
-        'oauthCodes.findByCodeHashWithUser',
+        'oauthCodes.findByCodeHashWithActor',
         'oauth_authorization_codes',
-        () => prisma.oAuthAuthorizationCode.findUnique({ where: { codeHash }, include: { user: true } }),
+        () =>
+          prisma.oAuthAuthorizationCode.findUnique({
+            where: { codeHash },
+            include: { user: true, appUser: true },
+          }),
         async () => {
           const codesCol = await getMongoCollection<OAuthAuthorizationCode>('oauth_authorization_codes');
           const usersCol = await getMongoCollection<User>('users');
-          if (!codesCol || !usersCol) return null;
-          const codeDoc = stripMongoId(await codesCol.findOne({ codeHash: mongoEq(codeHash) })) as OAuthAuthorizationCode | null;
+          const appUsersCol = await getMongoCollection<AppServiceUser>('app_service_users');
+          if (!codesCol) return null;
+          const codeDoc = stripMongoId(
+            await codesCol.findOne({ codeHash: mongoEq(codeHash) })
+          ) as OAuthAuthorizationCode | null;
           if (!codeDoc) return null;
-          const user = stripMongoId(await usersCol.findOne({ id: mongoEq(codeDoc.userId) })) as User | null;
-          return user ? { ...codeDoc, user } : null;
+          const user =
+            codeDoc.userId && usersCol
+              ? (stripMongoId(await usersCol.findOne({ id: mongoEq(codeDoc.userId) })) as User | null)
+              : null;
+          const appUser =
+            codeDoc.appUserId && appUsersCol
+              ? (stripMongoId(
+                  await appUsersCol.findOne({ id: mongoEq(codeDoc.appUserId) })
+                ) as AppServiceUser | null)
+              : null;
+          return user || appUser ? { ...codeDoc, user, appUser } : null;
         }
       );
+    },
+
+    async findByCodeHashWithUser(codeHash: string): Promise<(OAuthAuthorizationCode & { user: User }) | null> {
+      const rec = await this.findByCodeHashWithActor(codeHash);
+      if (!rec || !rec.user) return null;
+      return { ...rec, user: rec.user };
     },
 
     async markUsed(id: string): Promise<void> {
@@ -2491,7 +3252,8 @@ export const ResilientStore = {
     async create(data: {
       tokenHash: string;
       clientId: string;
-      userId: string;
+      userId?: string | null;
+      appUserId?: string | null;
       scopes: string[];
       expiresAt: Date;
     }): Promise<OAuthRefreshToken> {
@@ -2499,7 +3261,8 @@ export const ResilientStore = {
         id: crypto.randomUUID(),
         tokenHash: data.tokenHash,
         clientId: data.clientId,
-        userId: data.userId,
+        userId: data.appUserId ? null : data.userId ?? null,
+        appUserId: data.appUserId ?? null,
         scopes: data.scopes,
         expiresAt: data.expiresAt,
         revokedAt: null,
@@ -2513,26 +3276,51 @@ export const ResilientStore = {
         uniqueField: 'tokenHash',
         doc,
         allowFkSkip: true,
-        parentPendingKeys: [`users:${doc.userId}`, `oauth_clients:${doc.clientId}`],
+        parentPendingKeys: [
+          doc.appUserId ? `app_service_users:${doc.appUserId}` : doc.userId ? `users:${doc.userId}` : null,
+          `oauth_clients:${doc.clientId}`,
+        ],
         pgWrite: () => prisma.oAuthRefreshToken.create({ data: doc }),
       });
     },
 
-    async findByTokenHashWithUser(tokenHash: string): Promise<(OAuthRefreshToken & { user: User }) | null> {
+    async findByTokenHashWithActor(
+      tokenHash: string
+    ): Promise<(OAuthRefreshToken & { user: User | null; appUser: AppServiceUser | null }) | null> {
       return readWithFailover(
-        'oauthRefreshTokens.find',
+        'oauthRefreshTokens.findActor',
         'oauth_refresh_tokens',
-        () => prisma.oAuthRefreshToken.findUnique({ where: { tokenHash }, include: { user: true } }),
+        () =>
+          prisma.oAuthRefreshToken.findUnique({
+            where: { tokenHash },
+            include: { user: true, appUser: true },
+          }),
         async () => {
           const col = await getMongoCollection<OAuthRefreshToken>('oauth_refresh_tokens');
           const uCol = await getMongoCollection<User>('users');
-          if (!col || !uCol) return null;
-          const doc = stripMongoId(await col.findOne({ tokenHash: mongoEq(tokenHash) })) as OAuthRefreshToken | null;
+          const auCol = await getMongoCollection<AppServiceUser>('app_service_users');
+          if (!col) return null;
+          const doc = stripMongoId(
+            await col.findOne({ tokenHash: mongoEq(tokenHash) })
+          ) as OAuthRefreshToken | null;
           if (!doc) return null;
-          const user = stripMongoId(await uCol.findOne({ id: mongoEq(doc.userId) })) as User | null;
-          return user ? { ...doc, user } : null;
+          const user =
+            doc.userId && uCol
+              ? (stripMongoId(await uCol.findOne({ id: mongoEq(doc.userId) })) as User | null)
+              : null;
+          const appUser =
+            doc.appUserId && auCol
+              ? (stripMongoId(await auCol.findOne({ id: mongoEq(doc.appUserId) })) as AppServiceUser | null)
+              : null;
+          return user || appUser ? { ...doc, user, appUser } : null;
         }
       );
+    },
+
+    async findByTokenHashWithUser(tokenHash: string): Promise<(OAuthRefreshToken & { user: User }) | null> {
+      const rec = await this.findByTokenHashWithActor(tokenHash);
+      if (!rec || !rec.user) return null;
+      return { ...rec, user: rec.user };
     },
 
     async markRotated(id: string, tokenHash: string, replacedByTokenHash: string): Promise<void> {
@@ -2563,8 +3351,20 @@ export const ResilientStore = {
     },
 
     async revokeForUserAndClient(userId: string, clientId?: string): Promise<void> {
+      return this.revokeForActorAndClient({ userId }, clientId);
+    },
+
+    async revokeForActorAndClient(
+      actor: { userId?: string; appUserId?: string },
+      clientId?: string
+    ): Promise<void> {
       const revokedAt = new Date();
-      const where: Record<string, any> = { userId, revokedAt: null };
+      const isAppUser = Boolean(actor.appUserId);
+      const actorId = actor.appUserId || actor.userId || '';
+      if (!actorId) return;
+      const where: Record<string, any> = isAppUser
+        ? { appUserId: actorId, revokedAt: null }
+        : { userId: actorId, revokedAt: null };
       if (clientId) where.clientId = clientId;
       if (shouldTryPostgres()) {
         try {
@@ -2581,7 +3381,7 @@ export const ResilientStore = {
       if (col) {
         await col.updateMany(
           {
-            userId: mongoEq(userId),
+            ...(isAppUser ? { appUserId: mongoEq(actorId) } : { userId: mongoEq(actorId) }),
             revokedAt: null,
             ...(clientId ? { clientId: mongoEq(clientId) } : {}),
           },
@@ -2599,7 +3399,10 @@ export const ResilientStore = {
         recordKey: doc.id,
         doc,
         allowFkSkip: true,
-        parentPendingKeys: [`users:${doc.userId}`, `oauth_clients:${doc.clientId}`],
+        parentPendingKeys: [
+          doc.appUserId ? `app_service_users:${doc.appUserId}` : doc.userId ? `users:${doc.userId}` : null,
+          `oauth_clients:${doc.clientId}`,
+        ],
         pgWrite: () => prisma.applicationSession.create({ data: doc }),
       });
     },
@@ -2703,25 +3506,44 @@ export const ResilientStore = {
     },
 
     async revokeByUserAndClient(userId: string, clientId: string): Promise<number> {
+      return this.revokeByActorAndClient({ userId }, clientId);
+    },
+
+    async revokeByActorAndClient(
+      actor: { userId?: string; appUserId?: string },
+      clientId: string
+    ): Promise<number> {
       ReadCache.invalidateRelated('application_sessions');
       const revokedAt = new Date();
+      const isAppUser = Boolean(actor.appUserId);
+      const actorId = actor.appUserId || actor.userId || '';
+      if (!actorId) return 0;
       let count = 0;
       if (shouldTryPostgres()) {
         try {
           const r = await withTimeout(
-            prisma.applicationSession.updateMany({ where: { userId, clientId, revokedAt: null }, data: { revokedAt } }),
+            prisma.applicationSession.updateMany({
+              where: isAppUser
+                ? { appUserId: actorId, clientId, revokedAt: null }
+                : { userId: actorId, clientId, revokedAt: null },
+              data: { revokedAt },
+            }),
             writeTimeoutMs,
-            'Postgres appSessions.revokeByUserAndClient'
+            'Postgres appSessions.revokeByActorAndClient'
           );
           count = r.count;
         } catch (err) {
-          if (isPostgresTransientError(err)) handlePostgresFailure(err, 'appSessions.revokeByUserAndClient');
+          if (isPostgresTransientError(err)) handlePostgresFailure(err, 'appSessions.revokeByActorAndClient');
         }
       }
       const col = await getMongoCollection<ApplicationSession>('application_sessions');
       if (col) {
         const mr = await col.updateMany(
-          { userId: mongoEq(userId), clientId: mongoEq(clientId), revokedAt: null },
+          {
+            ...(isAppUser ? { appUserId: mongoEq(actorId) } : { userId: mongoEq(actorId) }),
+            clientId: mongoEq(clientId),
+            revokedAt: null,
+          },
           { $set: { revokedAt } }
         );
         if (mr.modifiedCount > count) count = mr.modifiedCount;
@@ -2730,24 +3552,37 @@ export const ResilientStore = {
     },
 
     async revokeAllForUser(userId: string): Promise<number> {
+      return this.revokeAllForActor({ userId });
+    },
+
+    async revokeAllForActor(actor: { userId?: string; appUserId?: string }): Promise<number> {
       ReadCache.invalidateRelated('application_sessions');
       const revokedAt = new Date();
+      const isAppUser = Boolean(actor.appUserId);
+      const actorId = actor.appUserId || actor.userId || '';
+      if (!actorId) return 0;
       let count = 0;
       if (shouldTryPostgres()) {
         try {
           const r = await withTimeout(
-            prisma.applicationSession.updateMany({ where: { userId, revokedAt: null }, data: { revokedAt } }),
+            prisma.applicationSession.updateMany({
+              where: isAppUser ? { appUserId: actorId, revokedAt: null } : { userId: actorId, revokedAt: null },
+              data: { revokedAt },
+            }),
             writeTimeoutMs,
-            'Postgres appSessions.revokeAllForUser'
+            'Postgres appSessions.revokeAllForActor'
           );
           count = r.count;
         } catch (err) {
-          if (isPostgresTransientError(err)) handlePostgresFailure(err, 'appSessions.revokeAllForUser');
+          if (isPostgresTransientError(err)) handlePostgresFailure(err, 'appSessions.revokeAllForActor');
         }
       }
       const col = await getMongoCollection<ApplicationSession>('application_sessions');
       if (col) {
-        const mr = await col.updateMany({ userId: mongoEq(userId), revokedAt: null }, { $set: { revokedAt } });
+        const mr = await col.updateMany(
+          { ...(isAppUser ? { appUserId: mongoEq(actorId) } : { userId: mongoEq(actorId) }), revokedAt: null },
+          { $set: { revokedAt } }
+        );
         if (mr.modifiedCount > count) count = mr.modifiedCount;
       }
       return count;
@@ -2906,6 +3741,7 @@ export const ResilientStore = {
       const doc: AuditLogDoc = {
         ...entry,
         actorSuperAdminId: entry.actorSuperAdminId ?? null,
+        actorAppUserId: entry.actorAppUserId ?? null,
         id: crypto.randomUUID(),
         timestamp: new Date(),
       };
@@ -2927,7 +3763,8 @@ export const ResilientStore = {
 
       const actorPending =
         (doc.actorUserId && pendingSyncMap.has(`users:${doc.actorUserId}`)) ||
-        (doc.actorSuperAdminId && pendingSyncMap.has(`superadmin_users:${doc.actorSuperAdminId}`));
+        (doc.actorSuperAdminId && pendingSyncMap.has(`superadmin_users:${doc.actorSuperAdminId}`)) ||
+        (doc.actorAppUserId && pendingSyncMap.has(`app_service_users:${doc.actorAppUserId}`));
       if (shouldTryPostgres() && !actorPending) {
         void (async () => {
           try {
@@ -2937,6 +3774,7 @@ export const ResilientStore = {
                 timestamp: doc.timestamp,
                 actorUserId: doc.actorUserId,
                 actorSuperAdminId: doc.actorSuperAdminId ?? null,
+                actorAppUserId: doc.actorAppUserId ?? null,
                 action: doc.action,
                 resourceType: doc.resourceType,
                 resourceId: doc.resourceId,
@@ -3094,6 +3932,7 @@ export const ResilientStore = {
         const col = await getMongoCollection<AuditLogDoc>('audit_logs');
         const uCol = await getMongoCollection<User>('users');
         const saCol = await getMongoCollection<SuperAdminUser>('superadmin_users');
+        const auCol = await getMongoCollection<AppServiceUser>('app_service_users');
         if (col) {
           const filter: Record<string, any> = action ? { action: mongoEq(action) } : {};
           const [docs, total] = await Promise.all([
@@ -3103,18 +3942,22 @@ export const ResilientStore = {
           if (docs.length > 0) {
             const actorIds = docs.map((d) => d.actorUserId).filter((x): x is string => Boolean(x));
             const saIds = docs.map((d) => d.actorSuperAdminId).filter((x): x is string => Boolean(x));
-            const [users, superAdmins] = await Promise.all([
+            const auIds = docs.map((d) => d.actorAppUserId).filter((x): x is string => Boolean(x));
+            const [users, superAdmins, appUsers] = await Promise.all([
               uCol && actorIds.length > 0 ? uCol.find({ id: mongoIn(actorIds) }).toArray() : Promise.resolve([]),
               saCol && saIds.length > 0 ? saCol.find({ id: mongoIn(saIds) }).toArray() : Promise.resolve([]),
+              auCol && auIds.length > 0 ? auCol.find({ id: mongoIn(auIds) }).toArray() : Promise.resolve([]),
             ]);
             const uMap = new Map(users.map((u) => [u.id, { id: u.id, email: u.email, firstName: u.firstName, lastName: u.lastName }]));
             const saMap = new Map(superAdmins.map((sa) => [sa.id, { id: sa.id, email: sa.email, firstName: sa.firstName, lastName: sa.lastName }]));
+            const auMap = new Map(appUsers.map((au) => [au.id, { id: au.id, email: au.email, firstName: au.firstName, lastName: au.lastName }]));
             const res = {
               logs: docs.map((d) => ({
                 ...(stripMongoId(d) as AuditLogDoc),
                 actor:
                   (d.actorUserId ? uMap.get(d.actorUserId) : null) ??
                   (d.actorSuperAdminId ? saMap.get(d.actorSuperAdminId) : null) ??
+                  (d.actorAppUserId ? auMap.get(d.actorAppUserId) : null) ??
                   null,
               })),
               total,
@@ -3142,6 +3985,7 @@ export const ResilientStore = {
                 include: {
                   actor: { select: { id: true, email: true, firstName: true, lastName: true } },
                   actorSuperAdmin: { select: { id: true, email: true, firstName: true, lastName: true } },
+                  actorAppUser: { select: { id: true, email: true, firstName: true, lastName: true } },
                 },
               }),
               prisma.auditLog.count({ where }),
@@ -3150,9 +3994,9 @@ export const ResilientStore = {
             'Postgres auditLogs.findAdminLogs'
           );
           const res = {
-            logs: logs.map(({ actorSuperAdmin, actor, ...rest }) => ({
+            logs: logs.map(({ actorSuperAdmin, actorAppUser, actor, ...rest }) => ({
               ...rest,
-              actor: actor ?? actorSuperAdmin ?? null,
+              actor: actor ?? actorSuperAdmin ?? actorAppUser ?? null,
             })),
             total,
             limit,

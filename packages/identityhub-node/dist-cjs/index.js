@@ -259,6 +259,7 @@ class IdentityHub {
                     id: ui.sub || claims.sub,
                     email: ui.email || claims.email || '',
                     username: ui.preferred_username ?? null,
+                    avatarUrl: typeof ui.picture === 'string' ? ui.picture : claims.picture ?? null,
                     firstName: ui.given_name || '',
                     lastName: ui.family_name || '',
                     role: ui.role || 'USER',
@@ -319,6 +320,22 @@ class IdentityHub {
             return { revokedCount: 0 };
         }
         const res = await this.fetchFn(`${this.baseUrl}/api/sdk/logout-app`, {
+            method: 'POST',
+            headers: {
+                Authorization: `Bearer ${this.secretKey}`,
+                'Content-Type': 'application/json',
+                Accept: 'application/json',
+            },
+            body: JSON.stringify({ userId: options.userId }),
+        });
+        const json = (await res.json().catch(() => null));
+        return { revokedCount: json?.data?.revokedCount ?? 0 };
+    }
+    async revokeAllSessions(options) {
+        if (!this.secretKey) {
+            return { revokedCount: 0 };
+        }
+        const res = await this.fetchFn(`${this.baseUrl}/api/sdk/revoke-all`, {
             method: 'POST',
             headers: {
                 Authorization: `Bearer ${this.secretKey}`,

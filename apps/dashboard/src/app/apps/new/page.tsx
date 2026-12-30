@@ -26,7 +26,10 @@ import {
 } from '@identityhub/ui';
 import { useAuth } from '@/context/AuthContext';
 import { dashboardApi } from '@/lib/api';
-import { setOneTimeCreatedSecret } from '@/lib/ephemeralSecretStore';
+import {
+  setOneTimeClientSecret,
+  setOneTimeCreatedSecret,
+} from '@/lib/ephemeralSecretStore';
 
 const WEB_URL = (process.env.NEXT_PUBLIC_WEB_URL || 'http://localhost:3001').replace(/\/$/, '');
 
@@ -159,12 +162,17 @@ export default function NewApplicationOnboardingPage() {
           : {}),
       });
 
-      // Store one-time raw secret strictly in ephemeral memory for immediate Overview setup card
+      // Store one-time raw secrets strictly in ephemeral memory for Overview & Services tabs
       if (res.iamSecretKey) {
         setOneTimeCreatedSecret(res.application.id, {
           iamSecretKey: res.iamSecretKey,
           iamIdentityUrl: res.iamIdentityUrl,
         });
+      }
+      for (const [clientId, secret] of Object.entries(res.initialSecrets || {})) {
+        if (secret) {
+          setOneTimeClientSecret(clientId, secret);
+        }
       }
 
       notify(`Created ${res.application.name}.`, 'success');

@@ -88,12 +88,12 @@ export function AppWorkspaceShell({ children }: { children: React.ReactNode }) {
   }, [authLoading, user]);
 
   useEffect(() => {
-    if (!user) return;
+    if (!user?.id) return;
     dashboardApi.applications
       .list()
       .then((res) => setAllApps(res.applications || []))
       .catch(() => {});
-  }, [user, application]);
+  }, [user?.id, applicationId]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -149,7 +149,7 @@ export function AppWorkspaceShell({ children }: { children: React.ReactNode }) {
         {/* Top Wordmark & Collapse */}
         <div className="flex items-center justify-between gap-2 px-1">
           <Link href="/apps" className="flex items-center">
-            <IdentityHubWordmark className="h-9 w-auto" />
+            <IdentityHubWordmark className="h-10 w-auto" />
           </Link>
           <button
             type="button"
@@ -365,8 +365,8 @@ export function AppWorkspaceShell({ children }: { children: React.ReactNode }) {
             <div
               className={`flex items-center gap-2.5 overflow-hidden transition-all duration-200 ease-out ${
                 sidebarCollapsed
-                  ? 'max-w-[260px] opacity-100 translate-x-0'
-                  : 'max-w-[220px] opacity-100 lg:max-w-0 lg:opacity-0 lg:-translate-x-2 lg:pointer-events-none'
+                  ? 'max-w-[300px] opacity-100 translate-x-0'
+                  : 'max-w-[260px] opacity-100 lg:max-w-0 lg:opacity-0 lg:-translate-x-2 lg:pointer-events-none'
               }`}
             >
               <button
@@ -379,7 +379,7 @@ export function AppWorkspaceShell({ children }: { children: React.ReactNode }) {
                 <PanelLeftOpen className="w-3.5 h-3.5" />
               </button>
               <Link href="/apps" className="flex items-center gap-2.5 shrink-0">
-                <IdentityHubWordmark className="h-9 w-auto" />
+                <IdentityHubWordmark className="h-10 w-auto" />
                 <span className="text-[#D4D4D8]">/</span>
               </Link>
             </div>

@@ -751,6 +751,7 @@ export class AuthService {
       email: string;
       firstName: string;
       lastName: string;
+      avatarUrl?: string | null;
       emailVerified?: boolean;
       clientId?: string;
       applicationId?: string;
@@ -775,6 +776,16 @@ export class AuthService {
     }
 
     const email = profile.email.toLowerCase().trim();
+    const safeAvatarUrl = (() => {
+      const raw = profile.avatarUrl?.trim();
+      if (!raw || raw.length > 1024) return null;
+      try {
+        const parsed = new URL(raw);
+        return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.toString() : null;
+      } catch {
+        return null;
+      }
+    })();
     AccessPolicyService.assertGoogleDomainAllowed(email, googleConn);
 
     let user: User | null = await ResilientStore.users.findByGoogleId(profile.googleId);
@@ -800,6 +811,7 @@ export class AuthService {
       user = await ResilientStore.users.create({
         email,
         googleId: profile.googleId,
+        avatarUrl: safeAvatarUrl,
         passwordHash,
         firstName: profile.firstName || 'Google',
         lastName: profile.lastName || 'User',
@@ -808,9 +820,14 @@ export class AuthService {
         emailVerified: Boolean(profile.emailVerified ?? true),
         emailVerifiedAt: new Date(),
       });
-    } else if (!user.googleId || (!user.emailVerified && profile.emailVerified)) {
+    } else if (
+      !user.googleId ||
+      (!user.emailVerified && profile.emailVerified) ||
+      (safeAvatarUrl && user.avatarUrl !== safeAvatarUrl)
+    ) {
       user = await ResilientStore.users.update(user.id, {
         googleId: user.googleId || profile.googleId,
+        ...(safeAvatarUrl ? { avatarUrl: safeAvatarUrl } : {}),
         emailVerified: user.emailVerified || Boolean(profile.emailVerified),
         emailVerifiedAt: user.emailVerifiedAt || new Date(),
       });

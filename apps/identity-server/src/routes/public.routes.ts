@@ -10,11 +10,11 @@ import { getClientIp, getUserAgent } from '../utils/helpers.js';
 import { env } from '../config/env.js';
 
 const router: Router = Router();
-router.use(apiRateLimiter);
 
 /**
  * GET /api/public/csrf-token
  * Issues a signed double-submit CSRF cookie + header token pair for browser SPAs.
+ * Mounted before apiRateLimiter so rate-limit activity never locks out auth/CSRF handshakes.
  */
 router.get('/csrf-token', (req: Request, res: Response) => {
   let csrfSid = req.cookies?.[CSRF_SID_COOKIE_NAME];
@@ -30,12 +30,16 @@ router.get('/csrf-token', (req: Request, res: Response) => {
     req.cookies = { ...(req.cookies || {}), [CSRF_SID_COOKIE_NAME]: csrfSid };
   }
 
-  const csrfToken = generateCsrfToken(req, res, { overwrite: false });
+  const csrfToken = generateCsrfToken(req, res, {
+    overwrite: req.query.refresh === '1',
+  });
   return res.status(200).json({
     success: true,
     data: { csrfToken },
   });
 });
+
+router.use(apiRateLimiter);
 
 const waitlistJoinSchema = z.object({
   email: z.string().trim().email('Valid email address required').toLowerCase(),

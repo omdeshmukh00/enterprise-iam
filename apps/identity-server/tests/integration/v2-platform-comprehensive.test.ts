@@ -108,8 +108,11 @@ describe('IdentityHub V2 — Comprehensive Platform, Dual-Role, SDK, SSO & Resil
 
     const db = await getMongoDb();
     if (db) {
+      const appIds = [adminB2BAppId, adminConsumerAppId, privateDevBAppId].filter(Boolean);
+      await db.collection('app_service_sessions').deleteMany({ applicationId: { $in: appIds } });
+      await db.collection('app_service_users').deleteMany({ applicationId: { $in: appIds } });
       await db.collection('applications').deleteMany({
-        id: { $in: [adminB2BAppId, adminConsumerAppId, privateDevBAppId].filter(Boolean) },
+        id: { $in: appIds },
       });
       await db.collection('superadmin_users').deleteMany({ id: superAdminId });
       await db.collection('users').deleteMany({ id: { $in: [adminId, devBId, empXId] } });
@@ -287,7 +290,8 @@ describe('IdentityHub V2 — Comprehensive Platform, Dual-Role, SDK, SSO & Resil
     expect(appAccessDenied.status).toBe(403);
 
     const v = generateCodeVerifier(43);
-    const tenantBypassAttempt = await request(app)
+    // Developer Dashboard session (identityhub_sso_session) cannot authorize AppServices apps directly
+    const devSessionBlocked = await request(app)
       .get('/oauth/authorize')
       .set('Cookie', adminCookie)
       .set('Accept', 'application/json')
@@ -298,8 +302,46 @@ describe('IdentityHub V2 — Comprehensive Platform, Dual-Role, SDK, SSO & Resil
         code_challenge: generateCodeChallenge(v),
         code_challenge_method: 'S256',
       });
-    expect(tenantBypassAttempt.status).toBe(403);
-  }, 45000);
+    expect(devSessionBlocked.status).toBe(401);
+
+    // An AppService user belonging to Admin B2B App has no session/identity in DevB's private tenant (401 login_required)
+    const crossTenantUserRes = await request(app)
+      .post(`/api/applications/${adminB2BAppId}/users/invite`)
+      .set('Cookie', adminCookie)
+      .set('X-IdentityHub-Client', 'true')
+      .send({
+        email: `b2b_cross_${ts}@example.com`,
+        firstName: 'Cross',
+        lastName: 'User',
+        password,
+        role: 'MEMBER',
+        department: 'Ops',
+        allowedServices: ['main'],
+      });
+    expect(crossTenantUserRes.status).toBe(201);
+
+    const crossAppLogin = await request(app).post('/api/app-auth/login').send({
+      email: `b2b_cross_${ts}@example.com`,
+      password,
+      appname: mainAppname,
+    });
+    expect(crossAppLogin.status).toBe(200);
+    const crossAppCookie = crossAppLogin.headers['set-cookie'][0].split(';')[0];
+
+    const v2 = generateCodeVerifier(43);
+    const tenantBypassAttempt = await request(app)
+      .get('/oauth/authorize')
+      .set('Cookie', crossAppCookie)
+      .set('Accept', 'application/json')
+      .query({
+        client_id: privateClientId,
+        redirect_uri: 'http://localhost:5173/api/auth/callback',
+        response_type: 'code',
+        code_challenge: generateCodeChallenge(v2),
+        code_challenge_method: 'S256',
+      });
+    expect(tenantBypassAttempt.status).toBe(401);
+  }, 90000);
 
   it('3. Service Management, Auth Anti-Lockout, Branding XSS Rejection & Credential Rotation', async () => {
     // Reject lockout auth config (no methods enabled)
@@ -380,24 +422,41 @@ describe('IdentityHub V2 — Comprehensive Platform, Dual-Role, SDK, SSO & Resil
   }, 45000);
 
   it('4. B2B SSO, Browser Access Denied vs Allowed, Mid-Session Service Revocation & App Logout Isolation', async () => {
-    // Invite/Add Employee X with ONLY ['main', 'finance'] (NO hrm)
+    // Create Employee X inside separated AppServices directory with ONLY ['main', 'finance'] (NO hrm)
     const addEmp = await request(app)
       .post(`/api/applications/${adminB2BAppId}/users/invite`)
       .set('Cookie', adminCookie)
       .set('X-IdentityHub-Client', 'true')
       .send({
         email: empXEmail,
+        firstName: 'Employee',
+        lastName: 'X',
+        password,
         role: 'MEMBER',
         department: 'Finance',
         allowedServices: ['main', 'finance'],
       });
     expect(addEmp.status).toBe(201);
+    const empXAppUserId = addEmp.body.data.appUser.id as string;
+
+    // Authenticate Employee X via isolated AppServices login endpoint (sets identityhub_app_sso_session)
+    const empAppLogin = await request(app).post('/api/app-auth/login').send({
+      email: empXEmail,
+      password,
+      appname: mainAppname,
+    });
+    expect(empAppLogin.status).toBe(200);
+    const empXAppCookie = empAppLogin.headers['set-cookie'][0].split(';')[0];
+
+    // AppServices cookie cannot access Developer Dashboard APIs
+    const appOnDevBlocked = await request(app).get('/auth/me').set('Cookie', empXAppCookie);
+    expect(appOnDevBlocked.status).toBe(401);
 
     // Employee X authorizes V2 Main via appname
     const vMain = generateCodeVerifier(43);
     const mainAuth = await request(app)
       .get('/oauth/authorize')
-      .set('Cookie', empXCookie)
+      .set('Cookie', empXAppCookie)
       .query({
         appname: mainAppname,
         redirect_uri: 'http://localhost:5173/api/auth/callback',
@@ -414,7 +473,7 @@ describe('IdentityHub V2 — Comprehensive Platform, Dual-Role, SDK, SSO & Resil
     const vFin = generateCodeVerifier(43);
     const finAuth = await request(app)
       .get('/oauth/authorize')
-      .set('Cookie', empXCookie)
+      .set('Cookie', empXAppCookie)
       .query({
         appname: financeAppname,
         redirect_uri: 'http://localhost:5175/api/auth/callback',
@@ -448,7 +507,7 @@ describe('IdentityHub V2 — Comprehensive Platform, Dual-Role, SDK, SSO & Resil
     const vHrm = generateCodeVerifier(43);
     const hrmBrowserDenied = await request(app)
       .get('/oauth/authorize')
-      .set('Cookie', empXCookie)
+      .set('Cookie', empXAppCookie)
       .set('Accept', 'text/html')
       .query({
         appname: hrmAppname,
@@ -463,7 +522,7 @@ describe('IdentityHub V2 — Comprehensive Platform, Dual-Role, SDK, SSO & Resil
 
     const hrmApiDenied = await request(app)
       .get('/oauth/authorize')
-      .set('Cookie', empXCookie)
+      .set('Cookie', empXAppCookie)
       .set('Accept', 'application/json')
       .query({
         appname: hrmAppname,
@@ -486,7 +545,7 @@ describe('IdentityHub V2 — Comprehensive Platform, Dual-Role, SDK, SSO & Resil
 
     // Mid-session revocation: remove 'finance' permission from Employee X!
     const revokeMatrixRes = await request(app)
-      .put(`/api/applications/${adminB2BAppId}/users/${empXId}/services`)
+      .put(`/api/applications/${adminB2BAppId}/users/${empXAppUserId}/services`)
       .set('Cookie', adminCookie)
       .set('X-IdentityHub-Client', 'true')
       .send({ allowedServices: ['main'], department: 'Operations' });
@@ -505,9 +564,9 @@ describe('IdentityHub V2 — Comprehensive Platform, Dual-Role, SDK, SSO & Resil
     expect(sdkDenied.status).toBe(403);
     expect(sdkDenied.body.data.active).toBe(false);
 
-    // Grant Finance back briefly, sign in, and verify isolated app logout preserves central SSO & Main!
+    // Grant Finance back briefly, sign in, and verify isolated app logout preserves central AppServices SSO AND Developer session!
     await request(app)
-      .put(`/api/applications/${adminB2BAppId}/users/${empXId}/services`)
+      .put(`/api/applications/${adminB2BAppId}/users/${empXAppUserId}/services`)
       .set('Cookie', adminCookie)
       .set('X-IdentityHub-Client', 'true')
       .send({ allowedServices: ['main', 'finance'], department: 'Finance' });
@@ -515,22 +574,29 @@ describe('IdentityHub V2 — Comprehensive Platform, Dual-Role, SDK, SSO & Resil
     const appLogout = await request(app)
       .post('/api/sdk/logout-app')
       .set('Authorization', `Bearer ${financeSecretKey}`)
-      .send({ userId: empXId });
+      .send({ userId: empXAppUserId });
     expect(appLogout.status).toBe(200);
 
-    // Central SSO cookie STILL works for /auth/me!
-    const stillActiveCentral = await request(app).get('/auth/me').set('Cookie', empXCookie);
+    // AppServices central SSO cookie STILL works for /api/app-auth/me!
+    const stillActiveCentral = await request(app)
+      .get(`/api/app-auth/me?appname=${encodeURIComponent(mainAppname)}`)
+      .set('Cookie', empXAppCookie);
     expect(stillActiveCentral.status).toBe(200);
 
-    // Global logout revokes central SSO session too
+    // Global AppServices logout revokes AppServices SSO session while leaving Developer Dashboard session active!
     const globalOut = await request(app)
-      .post('/auth/logout-all')
-      .set('Cookie', empXCookie)
+      .post('/api/app-auth/logout-all')
+      .set('Cookie', empXAppCookie)
       .set('X-IdentityHub-Client', 'true');
     expect(globalOut.status).toBe(200);
 
-    const afterGlobalOut = await request(app).get('/auth/me').set('Cookie', empXCookie);
+    const afterGlobalOut = await request(app)
+      .get(`/api/app-auth/me?appname=${encodeURIComponent(mainAppname)}`)
+      .set('Cookie', empXAppCookie);
     expect(afterGlobalOut.status).toBe(401);
+
+    const devStillActive = await request(app).get('/auth/me').set('Cookie', adminCookie);
+    expect(devStillActive.status).toBe(200);
   }, 120000);
 
   it('5. Dual-DB Resilience: Failover write, persistent queue replay on recovery, no code replay across DBs', async () => {

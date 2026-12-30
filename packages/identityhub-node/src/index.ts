@@ -27,6 +27,7 @@ export interface VerifiedClaims {
   name?: string;
   given_name?: string;
   family_name?: string;
+  picture?: string | null;
   role?: string;
   org_id?: string | null;
   org_slug?: string | null;
@@ -58,6 +59,7 @@ export interface SdkVerifyResult {
     id: string;
     email: string;
     username?: string | null;
+    avatarUrl?: string | null;
     firstName: string;
     lastName: string;
     role: string;
@@ -427,6 +429,7 @@ export class IdentityHub {
           id: ui.sub || claims.sub,
           email: ui.email || claims.email || '',
           username: ui.preferred_username ?? null,
+          avatarUrl: typeof ui.picture === 'string' ? ui.picture : claims.picture ?? null,
           firstName: ui.given_name || '',
           lastName: ui.family_name || '',
           role: ui.role || 'USER',
@@ -501,6 +504,25 @@ export class IdentityHub {
       return { revokedCount: 0 };
     }
     const res = await this.fetchFn(`${this.baseUrl}/api/sdk/logout-app`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${this.secretKey}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({ userId: options.userId }),
+    });
+    const json = (await res.json().catch(() => null)) as {
+      data?: { revokedCount?: number };
+    } | null;
+    return { revokedCount: json?.data?.revokedCount ?? 0 };
+  }
+
+  public async revokeAllSessions(options: { userId: string }): Promise<{ revokedCount: number }> {
+    if (!this.secretKey) {
+      return { revokedCount: 0 };
+    }
+    const res = await this.fetchFn(`${this.baseUrl}/api/sdk/revoke-all`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${this.secretKey}`,

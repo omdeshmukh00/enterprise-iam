@@ -4,6 +4,7 @@ import { logger } from '../utils/logger.js';
 export interface CreateAuditLogParams {
   actorUserId?: string | null;
   actorSuperAdminId?: string | null;
+  actorAppUserId?: string | null;
   action: string;
   resourceType: string;
   resourceId?: string | null;
@@ -19,6 +20,7 @@ export class AuditService {
       return ResilientStore.auditLogs.writeAsync({
         actorUserId: params.actorUserId || null,
         actorSuperAdminId: params.actorSuperAdminId || null,
+        actorAppUserId: params.actorAppUserId || null,
         action: params.action,
         resourceType: params.resourceType,
         resourceId: params.resourceId || null,

@@ -56,8 +56,12 @@ export const apiRateLimiter: RateLimitRequestHandler = createRateLimiter({
   windowSeconds: env.API_RATE_LIMIT_WINDOW_SECONDS,
   maxRequests:
     env.NODE_ENV === 'development'
-      ? Math.max(env.API_RATE_LIMIT_MAX_REQUESTS, 1000)
+      ? Math.max(env.API_RATE_LIMIT_MAX_REQUESTS, 5000)
       : env.API_RATE_LIMIT_MAX_REQUESTS,
   prefix: 'api',
-  skip: (req: Request) => req.path === '/health' || req.path === '/ready',
+  skip: (req: Request) =>
+    req.path === '/health' ||
+    req.path === '/ready' ||
+    req.path === '/csrf-token' ||
+    req.originalUrl?.startsWith('/api/public/csrf-token') === true,
 });

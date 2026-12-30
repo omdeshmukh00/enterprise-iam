@@ -5,6 +5,7 @@ import { SessionService } from '../services/session.service.js';
 import { verifyJwt } from '../crypto/jwt.js';
 import { hashToken } from '../utils/tokens.js';
 import { toSafeUser } from '../utils/helpers.js';
+import { toSafeAppUser } from '../services/appAuth.service.js';
 import { AppError, ForbiddenError, UnauthorizedError } from '../utils/errors.js';
 import { apiRateLimiter } from '../middleware/rateLimiter.js';
 import { env } from '../config/env.js';
@@ -87,6 +88,7 @@ router.post('/verify', async (req: Request, res: Response, next: NextFunction) =
 
     let userId = bodyUserId;
     let resolvedAppSessionId = appSessionId;
+    let isAppAccountToken = Boolean(client.applicationId);
     let appSess: Awaited<ReturnType<typeof ResilientStore.applicationSessions.findById>> = null;
 
     if (token) {
@@ -95,6 +97,7 @@ router.post('/verify', async (req: Request, res: Response, next: NextFunction) =
         audience: [client.clientId, 'identityhub-api', ...(client.appname ? [client.appname] : [])] as any,
       });
       userId = payload.sub;
+      isAppAccountToken = payload.account_type === 'APP_SERVICE_USER';
       resolvedAppSessionId = resolvedAppSessionId || String(payload.app_sid || '');
     }
 
@@ -103,11 +106,67 @@ router.post('/verify', async (req: Request, res: Response, next: NextFunction) =
       if (appSess && appSess.clientId !== client.clientId) {
         throw new ForbiddenError('Session does not belong to this application client.', 'CLIENT_MISMATCH');
       }
-      userId = userId || appSess?.userId || '';
+      if (appSess?.appUserId) {
+        isAppAccountToken = true;
+        userId = userId || appSess.appUserId;
+      } else {
+        userId = userId || appSess?.userId || '';
+      }
     }
 
-    const user = await ResilientStore.users.findById(userId);
-    if (!user || user.status === 'SUSPENDED') {
+    const appUser = isAppAccountToken ? await ResilientStore.appServiceUsers.findById(userId) : null;
+    const legacyUser = !appUser ? await ResilientStore.users.findById(userId) : null;
+
+    if (!appUser && !legacyUser) {
+      throw new ForbiddenError('Account is suspended or missing.', 'ACCOUNT_SUSPENDED');
+    }
+
+    if (appUser) {
+      const accessCtx = await AuthorizationService.assertAppServiceAccess(appUser, client);
+
+      if (
+        requestedServiceKey &&
+        accessCtx.organization &&
+        !accessCtx.allowedServices.some((s) => s.toLowerCase() === requestedServiceKey)
+      ) {
+        throw new ForbiddenError(
+          `You don't have permission to access service "${requestedServiceKey}". Contact your organization administrator to request access.`,
+          'SERVICE_ACCESS_DENIED'
+        );
+      }
+
+      if (resolvedAppSessionId && (!appSess || appSess.revokedAt !== null || new Date(appSess.expiresAt) <= new Date())) {
+        throw new UnauthorizedError('Application session has expired or been revoked.', 'SESSION_REVOKED');
+      }
+
+      return res.status(200).json({
+        success: true,
+        data: {
+          active: true,
+          authenticated: true,
+          userId: appUser.id,
+          clientId: client.clientId,
+          appname: client.appname ?? null,
+          organizationId: accessCtx.organization?.id ?? null,
+          orgRole: appUser.role,
+          user: toSafeAppUser(appUser),
+          organization: accessCtx.organization
+            ? {
+                id: accessCtx.organization.id,
+                slug: accessCtx.organization.slug,
+                name: accessCtx.organization.name,
+                role: appUser.role,
+                department: appUser.department ?? null,
+              }
+            : null,
+          allowedServices: accessCtx.allowedServices,
+          appSessionId: resolvedAppSessionId || null,
+        },
+      });
+    }
+
+    const user = legacyUser!;
+    if (user.status === 'SUSPENDED') {
       throw new ForbiddenError('Account is suspended or missing.', 'ACCOUNT_SUSPENDED');
     }
 
@@ -181,6 +240,48 @@ router.post('/logout-app', async (req: Request, res: Response, next: NextFunctio
     });
 
     return res.status(200).json({ success: true, data: { revoked, revokedCount: revoked } });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * POST /api/sdk/revoke-all
+ * Revokes the central AppServices SSO session AND every sibling portal session across the application
+ * so all sibling portals (e.g., :5173 and :5174) immediately require full re-authentication.
+ */
+router.post('/revoke-all', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { client } = await authenticateSdkSecret(req);
+    const userId = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
+    if (!userId) {
+      return res.status(400).json({ success: false, error: { message: 'userId is required.' } });
+    }
+
+    if (client.applicationId) {
+      const appUser = await ResilientStore.appServiceUsers.findById(userId);
+      if (!appUser || appUser.applicationId !== client.applicationId) {
+        return res.status(403).json({
+          success: false,
+          error: { message: 'User does not belong to this application.' },
+        });
+      }
+      const [centralRevoked, appSessRevoked] = await Promise.all([
+        ResilientStore.appServiceSessions.revokeAllForUser(appUser.id),
+        ResilientStore.applicationSessions.revokeAllForActor({ appUserId: appUser.id }),
+        ResilientStore.oauthRefreshTokens.revokeForActorAndClient({ appUserId: appUser.id }),
+      ]);
+      return res.status(200).json({
+        success: true,
+        data: { revoked: centralRevoked + appSessRevoked, revokedCount: centralRevoked + appSessRevoked },
+      });
+    }
+
+    const legacyRevoked = await SessionService.revokeAllUserSessions(userId);
+    return res.status(200).json({
+      success: true,
+      data: { revoked: legacyRevoked, revokedCount: legacyRevoked },
+    });
   } catch (err) {
     next(err);
   }

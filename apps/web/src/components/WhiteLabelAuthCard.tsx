@@ -1,7 +1,7 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
-import { useSearchParams } from 'next/navigation';
+import React, { useCallback, useEffect, useState } from 'react';
+import { usePathname, useSearchParams } from 'next/navigation';
 import { Loader2 } from 'lucide-react';
 import { HostedAuthCard, useToast } from '@identityhub/ui';
 import { api, type OrgBranding } from '@/lib/api';
@@ -42,7 +42,8 @@ function isSafeReturnTo(url: string | null): url is string {
 
 export function WhiteLabelAuthCard() {
   const searchParams = useSearchParams();
-  const { refreshUser } = useAuth();
+  const pathname = usePathname();
+  const { user, isLoading: authLoading, refreshUser } = useAuth();
   const { notify } = useToast();
 
   const clientId = searchParams.get('client_id') || '';
@@ -50,12 +51,67 @@ export function WhiteLabelAuthCard() {
   const orgSlug = searchParams.get('org') || '';
   const appId = searchParams.get('app_id') || '';
   const returnTo = searchParams.get('return_to');
+  const switchAccount = searchParams.get('switch_account') === '1';
+  const isAppServiceFlow = Boolean(clientId || appname || appId || pathname === '/sso/login');
 
   const [branding, setBranding] = useState<OrgBranding>(DEFAULT_BRANDING);
   const [loadingBranding, setLoadingBranding] = useState(true);
+  const [checkingExistingSession, setCheckingExistingSession] = useState(false);
 
   const initialError = searchParams.get('error');
   const initialMfaToken = searchParams.get('mfa_token');
+
+  const finishSignIn = useCallback(async () => {
+    if (!isAppServiceFlow) {
+      await refreshUser();
+    }
+    if (isSafeReturnTo(returnTo)) {
+      window.location.href = returnTo;
+      return;
+    }
+    const dashboardUrl = (
+      process.env.NEXT_PUBLIC_DASHBOARD_URL || 'http://localhost:3002/apps'
+    ).replace(/\/$/, '');
+    window.location.href = dashboardUrl.endsWith('/apps') ? dashboardUrl : `${dashboardUrl}/apps`;
+  }, [isAppServiceFlow, refreshUser, returnTo]);
+
+  // Redirect already authenticated IdentityHub Dashboard users back to return_to / Dashboard
+  useEffect(() => {
+    if (isAppServiceFlow || switchAccount || initialMfaToken || initialError) return;
+    if (!authLoading && user) {
+      void finishSignIn();
+    }
+  }, [isAppServiceFlow, switchAccount, initialMfaToken, initialError, authLoading, user, finishSignIn]);
+
+  // Redirect already authenticated AppServices users smoothly when return_to is present
+  useEffect(() => {
+    if (!isAppServiceFlow || switchAccount || initialMfaToken || initialError) return;
+    if (!clientId && !appname && !appId && !orgSlug) return;
+    if (!isSafeReturnTo(returnTo)) return;
+
+    let cancelled = false;
+    setCheckingExistingSession(true);
+    api.appAuth
+      .getMe({
+        clientId: clientId || undefined,
+        appname: appname || undefined,
+        appId: appId || undefined,
+        org: orgSlug || undefined,
+      })
+      .then((res) => {
+        if (!cancelled && res?.user) {
+          window.location.href = returnTo;
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setCheckingExistingSession(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isAppServiceFlow, switchAccount, initialMfaToken, initialError, clientId, appname, appId, orgSlug, returnTo]);
 
   useEffect(() => {
     let cancelled = false;
@@ -85,19 +141,7 @@ export function WhiteLabelAuthCard() {
     };
   }, [clientId, appname, orgSlug, appId]);
 
-  const finishSignIn = async () => {
-    await refreshUser();
-    if (isSafeReturnTo(returnTo)) {
-      window.location.href = returnTo;
-      return;
-    }
-    const dashboardUrl = (
-      process.env.NEXT_PUBLIC_DASHBOARD_URL || 'http://localhost:3002/apps'
-    ).replace(/\/$/, '');
-    window.location.href = dashboardUrl.endsWith('/apps') ? dashboardUrl : `${dashboardUrl}/apps`;
-  };
-
-  const signupHref = (() => {
+  const querySuffix = (() => {
     const q = new URLSearchParams();
     if (clientId) q.set('client_id', clientId);
     if (appname) q.set('appname', appname);
@@ -105,15 +149,26 @@ export function WhiteLabelAuthCard() {
     if (orgSlug) q.set('org', orgSlug);
     if (returnTo) q.set('return_to', returnTo);
     const qs = q.toString();
-    return `/signup${qs ? `?${qs}` : ''}`;
+    return qs ? `?${qs}` : '';
   })();
 
-  if (loadingBranding) {
+  const signupHref = `/signup${querySuffix}`;
+  const forgotPasswordHref = `/forgot-password${querySuffix}`;
+
+  if (
+    loadingBranding ||
+    checkingExistingSession ||
+    (!isAppServiceFlow && !switchAccount && !initialMfaToken && !initialError && (authLoading || Boolean(user)))
+  ) {
     return (
       <div className="min-h-screen application-grid-background flex items-center justify-center p-4">
         <div className="flex flex-col items-center gap-3">
           <Loader2 className="w-6 h-6 text-[#6C47FF] animate-spin" />
-          <p className="text-xs text-[#71717A]">Loading workspace authentication...</p>
+          <p className="text-xs text-[#71717A]">
+            {!isAppServiceFlow && user
+              ? 'Redirecting to your IdentityHub workspace...'
+              : 'Loading workspace authentication...'}
+          </p>
         </div>
       </div>
     );
@@ -138,20 +193,25 @@ export function WhiteLabelAuthCard() {
         allowSignup={branding.allowSignup ?? true}
         allowForgotPassword={branding.allowForgotPassword ?? true}
         signupHref={signupHref}
-        forgotPasswordHref="/forgot-password"
+        forgotPasswordHref={forgotPasswordHref}
         clientId={clientId || undefined}
         appname={appname || undefined}
         initialError={initialError}
         initialMfaToken={initialMfaToken}
         callbacks={{
           onPasswordLogin: async (payload) => {
-            const res = await api.auth.login({
+            const reqPayload = {
               identifier: payload.identifier,
               email: payload.identifier,
               password: payload.password,
               ...(payload.clientId ? { clientId: payload.clientId } : {}),
               ...(payload.appname ? { appname: payload.appname } : {}),
-            });
+              ...(appId ? { appId } : {}),
+              ...(orgSlug ? { org: orgSlug } : {}),
+            };
+            const res = isAppServiceFlow
+              ? await api.appAuth.login(reqPayload)
+              : await api.auth.login(reqPayload);
             return {
               requiresTotp: res.requiresTotp,
               mfaToken: res.mfaToken,
@@ -160,12 +220,27 @@ export function WhiteLabelAuthCard() {
             };
           },
           onSendOtp: async (payload) => {
-            const res = await api.auth.sendOtp(payload.email, payload.clientId);
+            const res = isAppServiceFlow
+              ? await api.appAuth.sendOtp({
+                  email: payload.email,
+                  ...(payload.clientId ? { clientId: payload.clientId } : {}),
+                  ...(appname ? { appname } : {}),
+                  ...(appId ? { appId } : {}),
+                  ...(orgSlug ? { org: orgSlug } : {}),
+                })
+              : await api.auth.sendOtp(payload.email, payload.clientId);
             notify(res.message || 'Verification code sent.', 'success');
             return res;
           },
           onVerifyOtp: async (payload) => {
-            const res = await api.auth.verifyOtp(payload);
+            const res = isAppServiceFlow
+              ? await api.appAuth.verifyOtp({
+                  ...payload,
+                  ...(appname ? { appname } : {}),
+                  ...(appId ? { appId } : {}),
+                  ...(orgSlug ? { org: orgSlug } : {}),
+                })
+              : await api.auth.verifyOtp(payload);
             return {
               requiresTotp: res.requiresTotp,
               mfaToken: res.mfaToken,
@@ -174,18 +249,36 @@ export function WhiteLabelAuthCard() {
             };
           },
           onTotpLogin: async (payload) => {
-            await api.auth.verifyTotpLogin({
-              identifier: payload.identifier,
-              email: payload.identifier,
-              code: payload.code,
-              ...(payload.clientId ? { clientId: payload.clientId } : {}),
-            });
+            if (isAppServiceFlow) {
+              await api.appAuth.verifyTotpLogin({
+                identifier: payload.identifier,
+                email: payload.identifier,
+                code: payload.code,
+                ...(payload.clientId ? { clientId: payload.clientId } : {}),
+                ...(appname ? { appname } : {}),
+                ...(appId ? { appId } : {}),
+                ...(orgSlug ? { org: orgSlug } : {}),
+              });
+            } else {
+              await api.auth.verifyTotpLogin({
+                identifier: payload.identifier,
+                email: payload.identifier,
+                code: payload.code,
+                ...(payload.clientId ? { clientId: payload.clientId } : {}),
+              });
+            }
           },
           onTotpChallenge: async (payload) => {
-            await api.auth.verifyTotpChallenge(payload);
+            if (isAppServiceFlow) {
+              await api.appAuth.verifyTotpChallenge(payload);
+            } else {
+              await api.auth.verifyTotpChallenge(payload);
+            }
           },
           onConfirmMfaSetup: async (payload) => {
-            const res = await api.auth.confirmSignupTotp(payload);
+            const res = isAppServiceFlow
+              ? await api.appAuth.confirmSignupTotp(payload)
+              : await api.auth.confirmSignupTotp(payload);
             return { recoveryCodes: res.recoveryCodes };
           },
           onGoogleLogin: () => {
@@ -195,7 +288,7 @@ export function WhiteLabelAuthCard() {
             if (appname) q.set('appname', appname);
             if (appId) q.set('app_id', appId);
             if (orgSlug) q.set('org', orgSlug);
-            if (typeof window !== 'undefined' && window.location.pathname === '/sso/login') {
+            if (isAppServiceFlow) {
               q.set('login_path', '/sso/login');
             }
             window.location.href = `/api/idp/auth/google${q.toString() ? `?${q.toString()}` : ''}`;

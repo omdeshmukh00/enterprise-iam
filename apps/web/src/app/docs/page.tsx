@@ -9,7 +9,7 @@ export default function DocsOverviewPage() {
       <header className="border-b border-[#E4E4E7] bg-white">
         <div className="max-w-5xl mx-auto px-6 h-14 flex items-center justify-between">
           <Link href="/" className="flex items-center gap-2.5 text-sm font-semibold">
-            <IdentityHubWordmark className="h-6 w-auto" />
+            <IdentityHubWordmark className="h-9 w-auto" />
             <span className="px-2 py-0.5 rounded bg-[#F6F6F6] border border-[#E4E4E7] text-[11px] font-medium text-[#71717A]">
               Docs
             </span>
@@ -40,7 +40,7 @@ export default function DocsOverviewPage() {
           </div>
           <pre className="p-4 rounded-xl bg-[#F6F6F6] border border-[#E4E4E7] font-mono text-xs overflow-x-auto">
 {`IAM_SECRET_KEY=ih_sk_test_<your_service_secret>
-IAM_IDENTITY_URL=http://localhost:5000/oauth/authorize?appname=NEON-MAIN`}
+IAM_IDENTITY_URL=http://localhost:5000/oauth/authorize?appname=TESTING-P1-MAIN`}
           </pre>
           <p className="text-xs text-[#71717A]">
             <code className="font-mono text-[#18181B]">appname</code> is a client alias resolved

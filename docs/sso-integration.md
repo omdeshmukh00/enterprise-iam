@@ -2,16 +2,16 @@
 
 IdentityHub separates central IdP SSO state from individual client application sessions.
 
-## Genuine B2B Multi-Portal SSO Behavior
+## Multi-Portal Bidirectional SSO Behavior
 
-Suppose Employee X belongs to `Neon` with `allowedServices: ['main', 'finance']` (not `hrm`):
+Suppose two portals belong to the same IdentityHub B2B application (`TESTING-P1-MAIN` on `:5173` and `TESTING-P2-C` on `:5174`):
 
-1. Opening `http://localhost:5173` (Neon Employee Portal) redirects to IdentityHub (`/oauth/authorize?appname=NEON-MAIN`), prompting Neon-branded login at `http://localhost:3001/sso/login`.
-2. IdentityHub verifies organization membership and `ServiceAccess`, sets `identityhub_sso_session` (`HttpOnly`, `SameSite=Lax`), and returns an authorization code to `:5173` to establish local session cookie `neon_main_session`.
-3. Opening `http://localhost:5175` (Neon Finance) initiates OAuth PKCE `/oauth/authorize?appname=NEON-FINANCE`. IdentityHub sees the valid central session and grants `finance` silently without credential prompts, creating `neon_finance_session`.
-4. Opening `http://localhost:5174` (Neon HRM) checks `ServiceAccess` server-side and denies access cleanly via `http://localhost:3001/access-denied?app=Neon+HRM` (no raw JSON error shown to browsers).
+1. Opening `http://localhost:5173` (**Testing Portal 1**) performs a silent `prompt=none` OIDC check and opens the portal's Login Modal if no central session exists.
+2. Signing in via IdentityHub validates organization membership and `ServiceAccess`, sets `identityhub_sso_session` (`HttpOnly`, `SameSite=Lax`), and establishes `portal1_session` (`:5173`).
+3. Opening `http://localhost:5174` (**Testing Portal 2**) performs a silent `prompt=none` check, detects `identityhub_sso_session`, checks permissions, and auto-logs in immediately without showing credentials again (establishing `portal2_session`). The exact reverse flow works identically if you sign into Portal 2 first.
+4. Any unauthorized employee receives a friendly UI denial page at `http://localhost:3001/access-denied` or the portal's 403 view.
 
 ## Application Logout vs Global Logout
 
-- **Application logout** (`POST /oauth/app-logout` or `sdk.logout()`): Destroys `neon_finance_session` and revokes the Finance `ApplicationSession` ONLY. Employee Portal (`neon_main_session`) and central `identityhub_sso_session` stay untouched.
+- **Application logout** (`POST /oauth/app-logout` or `sdk.logout()`): Destroys only that portal's local session cookie and `ApplicationSession`. The sibling portal and central `identityhub_sso_session` stay untouched.
 - **Global logout** (`POST /auth/logout-all`): Revokes central `identityhub_sso_session`, every `ApplicationSession`, and active `OAuthRefreshToken` rows across all portals.

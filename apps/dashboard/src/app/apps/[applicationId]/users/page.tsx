@@ -34,9 +34,12 @@ export default function ApplicationUsersPage() {
   const [removeTarget, setRemoveTarget] = useState<OrganizationEmployeeRow | null>(null);
   const [removing, setRemoving] = useState(false);
 
-  // Invite form
+  // Invite / Direct AppServices user creation form
   const [showInvite, setShowInvite] = useState(false);
   const [inviteEmail, setInviteEmail] = useState('');
+  const [inviteFirstName, setInviteFirstName] = useState('');
+  const [inviteLastName, setInviteLastName] = useState('');
+  const [invitePassword, setInvitePassword] = useState('');
   const [inviteRole, setInviteRole] = useState<TenantRole>('MEMBER');
   const [inviteDept, setInviteDept] = useState('');
   const [inviteServices, setInviteServices] = useState<string[]>([]);
@@ -114,24 +117,62 @@ export default function ApplicationUsersPage() {
     try {
       const res = await dashboardApi.applications.inviteUser(applicationId, {
         email: inviteEmail.trim(),
+        ...(inviteFirstName.trim() ? { firstName: inviteFirstName.trim() } : {}),
+        ...(inviteLastName.trim() ? { lastName: inviteLastName.trim() } : {}),
+        ...(invitePassword ? { password: invitePassword } : {}),
         role: inviteRole,
         department: inviteDept.trim() || null,
         allowedServices: inviteServices,
       });
       notify(
-        res.addedDirectly
-          ? `Added ${inviteEmail} to ${application?.name || 'organization'}.`
+        res.status === 'CREATED' || res.status === 'ADDED'
+          ? `Saved AppServices user ${inviteEmail} for ${application?.name || 'application'}.`
           : `Created invitation for ${inviteEmail}.`,
         'success'
       );
       setInviteEmail('');
+      setInviteFirstName('');
+      setInviteLastName('');
+      setInvitePassword('');
       setInviteDept('');
       setShowInvite(false);
       await loadUsers();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Unable to add employee.', 'error');
+      notify(err instanceof Error ? err.message : 'Unable to save user.', 'error');
     } finally {
       setInviting(false);
+    }
+  };
+
+  const handleToggleUserStatus = async (emp: OrganizationEmployeeRow) => {
+    const nextStatus = emp.userStatus === 'SUSPENDED' ? 'ACTIVE' : 'SUSPENDED';
+    setSavingUserId(emp.userId);
+    try {
+      await dashboardApi.applications.updateUserStatus(applicationId, emp.userId, nextStatus);
+      setEmployees((prev) =>
+        prev.map((row) => (row.userId === emp.userId ? { ...row, userStatus: nextStatus } : row))
+      );
+      notify(
+        `${emp.email} is now ${nextStatus === 'ACTIVE' ? 'active' : 'suspended'}.`,
+        'success'
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to update status.', 'error');
+    } finally {
+      setSavingUserId(null);
+    }
+  };
+
+  const handleRevokeUserSessions = async (emp: OrganizationEmployeeRow) => {
+    setSavingUserId(emp.userId);
+    try {
+      const res = await dashboardApi.applications.revokeAppUserSessions(applicationId, emp.userId);
+      notify(`Revoked ${res.revokedCount} session(s) for ${emp.email}.`, 'success');
+      await loadUsers();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to revoke sessions.', 'error');
+    } finally {
+      setSavingUserId(null);
     }
   };
 
@@ -141,10 +182,10 @@ export default function ApplicationUsersPage() {
     try {
       await dashboardApi.applications.removeUser(applicationId, removeTarget.userId);
       setEmployees((prev) => prev.filter((e) => e.userId !== removeTarget.userId));
-      notify(`Removed ${removeTarget.email} and revoked app sessions.`, 'success');
+      notify(`Removed ${removeTarget.email} from AppServices users and revoked sessions.`, 'success');
       setRemoveTarget(null);
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to remove member.', 'error');
+      notify(err instanceof Error ? err.message : 'Failed to remove user.', 'error');
     } finally {
       setRemoving(false);
     }
@@ -157,36 +198,36 @@ export default function ApplicationUsersPage() {
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-xl font-semibold text-[#18181B]">
-            {isB2B ? 'Employees & Service Permissions' : 'Users'}
+            {isB2B ? 'AppServices Users & Service Permissions' : 'AppServices Users'}
           </h1>
           <p className="text-xs text-[#71717A] mt-0.5">
             {isB2B
-              ? 'Manage organization employees, assign departments, and toggle per-service SSO authorization enforced server-side.'
-              : 'Users who have authenticated into this application and their active sessions.'}
+              ? 'Isolated AppServices directory for your application portals. Assign departments and toggle per-service SSO permissions.'
+              : 'Isolated AppServices user directory for this application. Accounts here are separate from IdentityHub Dashboard accounts.'}
           </p>
         </div>
 
-        {isB2B && (
-          <button
-            type="button"
-            onClick={() => setShowInvite((p) => !p)}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#6C47FF] hover:bg-[#5935E8] text-white text-xs font-semibold"
-          >
-            <UserPlus className="w-3.5 h-3.5" />
-            <span>Add employee</span>
-          </button>
-        )}
+        <button
+          type="button"
+          onClick={() => setShowInvite((p) => !p)}
+          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#6C47FF] hover:bg-[#5935E8] text-white text-xs font-semibold"
+        >
+          <UserPlus className="w-3.5 h-3.5" />
+          <span>{isB2B ? 'Add AppServices user' : 'Create AppServices user'}</span>
+        </button>
       </div>
 
-      {/* Add / Invite Employee Panel */}
-      {isB2B && showInvite && (
+      {/* Add / Create AppServices User Panel */}
+      {showInvite && (
         <form
           onSubmit={handleInviteSubmit}
           className="bg-white border border-[#E4E4E7] rounded-[14px] p-5 space-y-4 shadow-2xs"
         >
           <div className="flex items-center gap-2">
             <MailPlus className="w-4 h-4 text-[#6C47FF]" />
-            <h2 className="text-sm font-semibold text-[#18181B]">Add or invite employee</h2>
+            <h2 className="text-sm font-semibold text-[#18181B]">
+              {isB2B ? 'Add AppServices employee or send invitation' : 'Create AppServices user'}
+            </h2>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -202,31 +243,68 @@ export default function ApplicationUsersPage() {
               />
             </div>
             <div className="space-y-1">
-              <label className="text-xs font-medium text-[#18181B]">Role</label>
-              <select
-                value={inviteRole}
-                onChange={(e) => setInviteRole(e.target.value as TenantRole)}
-                className="w-full px-3 py-2 rounded-lg border border-[#E4E4E7] text-xs bg-white"
-              >
-                <option value="OWNER">OWNER</option>
-                <option value="ADMIN">ADMIN</option>
-                <option value="MEMBER">MEMBER</option>
-                <option value="VIEWER">VIEWER</option>
-              </select>
-            </div>
-            <div className="space-y-1">
-              <label className="text-xs font-medium text-[#18181B]">Department</label>
+              <label className="text-xs font-medium text-[#18181B]">First name</label>
               <input
                 type="text"
-                value={inviteDept}
-                onChange={(e) => setInviteDept(e.target.value)}
-                placeholder="Finance / Engineering / HR"
+                value={inviteFirstName}
+                onChange={(e) => setInviteFirstName(e.target.value)}
+                placeholder="Optional"
                 className="w-full px-3 py-2 rounded-lg border border-[#E4E4E7] text-xs"
               />
             </div>
+            <div className="space-y-1">
+              <label className="text-xs font-medium text-[#18181B]">Last name</label>
+              <input
+                type="text"
+                value={inviteLastName}
+                onChange={(e) => setInviteLastName(e.target.value)}
+                placeholder="Optional"
+                className="w-full px-3 py-2 rounded-lg border border-[#E4E4E7] text-xs"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-xs font-medium text-[#18181B]">
+                Password {isB2B ? '(optional for email invite)' : '(required)'}
+              </label>
+              <input
+                type="password"
+                required={!isB2B}
+                value={invitePassword}
+                onChange={(e) => setInvitePassword(e.target.value)}
+                placeholder={isB2B ? 'Leave blank to email invite' : 'Min 8 chars, mixed case, symbol'}
+                className="w-full px-3 py-2 rounded-lg border border-[#E4E4E7] text-xs"
+              />
+            </div>
+            {isB2B && (
+              <>
+                <div className="space-y-1">
+                  <label className="text-xs font-medium text-[#18181B]">Role</label>
+                  <select
+                    value={inviteRole}
+                    onChange={(e) => setInviteRole(e.target.value as TenantRole)}
+                    className="w-full px-3 py-2 rounded-lg border border-[#E4E4E7] text-xs bg-white"
+                  >
+                    <option value="OWNER">OWNER</option>
+                    <option value="ADMIN">ADMIN</option>
+                    <option value="MEMBER">MEMBER</option>
+                    <option value="VIEWER">VIEWER</option>
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <label className="text-xs font-medium text-[#18181B]">Department</label>
+                  <input
+                    type="text"
+                    value={inviteDept}
+                    onChange={(e) => setInviteDept(e.target.value)}
+                    placeholder="Finance / Engineering / HR"
+                    className="w-full px-3 py-2 rounded-lg border border-[#E4E4E7] text-xs"
+                  />
+                </div>
+              </>
+            )}
           </div>
 
-          {services.length > 0 && (
+          {isB2B && services.length > 0 && (
             <div className="space-y-2">
               <label className="text-xs font-medium text-[#18181B]">Allowed services</label>
               <div className="flex flex-wrap gap-2">
@@ -273,7 +351,7 @@ export default function ApplicationUsersPage() {
               className="px-4 py-2 rounded-lg bg-[#6C47FF] hover:bg-[#5935E8] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60"
             >
               {inviting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-              <span>{inviting ? 'Adding...' : 'Save member'}</span>
+              <span>{inviting ? 'Saving...' : 'Save user'}</span>
             </button>
           </div>
         </form>
@@ -354,12 +432,28 @@ export default function ApplicationUsersPage() {
                         </td>
                       );
                     })}
-                    <td className="py-3 px-4 text-right">
+                    <td className="py-3 px-4 text-right space-x-1.5 whitespace-nowrap">
+                      <button
+                        type="button"
+                        disabled={savingUserId === emp.userId}
+                        onClick={() => handleToggleUserStatus(emp)}
+                        className="px-2 py-1 rounded border border-[#E4E4E7] bg-white hover:bg-[#EFEFEF] text-[11px] font-medium"
+                      >
+                        {emp.userStatus === 'ACTIVE' ? 'Suspend' : 'Restore'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingUserId === emp.userId}
+                        onClick={() => handleRevokeUserSessions(emp)}
+                        className="px-2 py-1 rounded border border-[#E4E4E7] bg-white hover:bg-[#EFEFEF] text-[11px] font-medium"
+                      >
+                        Revoke
+                      </button>
                       <button
                         type="button"
                         onClick={() => setRemoveTarget(emp)}
                         aria-label={`Remove ${emp.email}`}
-                        className="p-1.5 rounded-lg text-[#71717A] hover:text-[#DC2626] hover:bg-red-50"
+                        className="p-1.5 rounded-lg text-[#71717A] hover:text-[#DC2626] hover:bg-red-50 align-middle"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
@@ -393,43 +487,114 @@ export default function ApplicationUsersPage() {
           )}
         </>
       ) : (
-        /* Consumer application users derived from active sessions / activity */
-        <div className="bg-white border border-[#E4E4E7] rounded-[14px] p-6 space-y-4">
-          {activeSessions.length === 0 ? (
-            <div className="py-8 text-center space-y-2">
-              <Users className="w-7 h-7 text-[#71717A] mx-auto" />
-              <p className="text-sm font-semibold text-[#18181B]">No signed-in users yet</p>
-              <p className="text-xs text-[#71717A]">
-                When end users authenticate via IdentityHub OAuth, they appear here alongside their
-                active application sessions.
-              </p>
-            </div>
-          ) : (
-            <div className="divide-y divide-[#E4E4E7] text-xs">
-              {activeSessions.map((sess) => (
-                <div key={sess.id} className="py-3 flex items-center justify-between gap-3">
-                  <div>
-                    <p className="font-medium text-[#18181B]">
-                      {sess.deviceName || 'Browser'} ({sess.browser || 'Web'} · {sess.os || 'OS'})
-                    </p>
-                    <p className="text-[#71717A]">
-                      User ID: <span className="font-mono">{sess.userId}</span> · Last active{' '}
-                      {new Date(sess.lastActiveAt).toLocaleString()}
-                    </p>
+        /* Consumer AppServices users directory + active sessions */
+        <div className="space-y-4">
+          <div className="bg-white border border-[#E4E4E7] rounded-[14px] overflow-x-auto shadow-2xs">
+            {employees.length === 0 ? (
+              <div className="py-10 px-6 text-center space-y-2">
+                <Users className="w-7 h-7 text-[#71717A] mx-auto" />
+                <p className="text-sm font-semibold text-[#18181B]">No AppServices users yet</p>
+                <p className="text-xs text-[#71717A]">
+                  Create a user above or sign up via the hosted portal screen. Accounts here live in
+                  the isolated AppServices directory.
+                </p>
+              </div>
+            ) : (
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-[#E4E4E7] bg-[#FAFAFA] text-[11px] font-semibold uppercase tracking-wider text-[#71717A]">
+                    <th className="py-3 px-4">AppServices User</th>
+                    <th className="py-3 px-4">Status</th>
+                    <th className="py-3 px-4">Joined</th>
+                    <th className="py-3 px-4 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#E4E4E7]">
+                  {employees.map((emp) => (
+                    <tr key={emp.id} className="hover:bg-[#FAFAFA]">
+                      <td className="py-3 px-4">
+                        <div className="font-medium text-[#18181B]">
+                          {emp.firstName} {emp.lastName}
+                        </div>
+                        <div className="text-[11px] text-[#71717A]">{emp.email}</div>
+                      </td>
+                      <td className="py-3 px-4">
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${
+                            emp.userStatus === 'ACTIVE'
+                              ? 'bg-emerald-50 text-[#16A34A] border-emerald-200'
+                              : 'bg-red-50 text-[#DC2626] border-red-200'
+                          }`}
+                        >
+                          {emp.userStatus}
+                        </span>
+                      </td>
+                      <td className="py-3 px-4 text-[#71717A]">
+                        {new Date(emp.joinedAt).toLocaleDateString()}
+                      </td>
+                      <td className="py-3 px-4 text-right space-x-1.5 whitespace-nowrap">
+                        <button
+                          type="button"
+                          disabled={savingUserId === emp.userId}
+                          onClick={() => handleToggleUserStatus(emp)}
+                          className="px-2 py-1 rounded border border-[#E4E4E7] bg-white hover:bg-[#EFEFEF] text-[11px] font-medium"
+                        >
+                          {emp.userStatus === 'ACTIVE' ? 'Suspend' : 'Restore'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={savingUserId === emp.userId}
+                          onClick={() => handleRevokeUserSessions(emp)}
+                          className="px-2 py-1 rounded border border-[#E4E4E7] bg-white hover:bg-[#EFEFEF] text-[11px] font-medium"
+                        >
+                          Revoke sessions
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setRemoveTarget(emp)}
+                          aria-label={`Remove ${emp.email}`}
+                          className="p-1.5 rounded-lg text-[#71717A] hover:text-[#DC2626] hover:bg-red-50 align-middle"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+
+          {activeSessions.length > 0 && (
+            <div className="bg-white border border-[#E4E4E7] rounded-[14px] p-5 space-y-3">
+              <h2 className="text-xs font-semibold text-[#18181B]">Active application sessions</h2>
+              <div className="divide-y divide-[#E4E4E7] text-xs">
+                {activeSessions.map((sess) => (
+                  <div key={sess.id} className="py-3 flex items-center justify-between gap-3">
+                    <div>
+                      <p className="font-medium text-[#18181B]">
+                        {sess.deviceName || 'Browser'} ({sess.browser || 'Web'} · {sess.os || 'OS'})
+                      </p>
+                      <p className="text-[#71717A]">
+                        Actor ID:{' '}
+                        <span className="font-mono">{sess.appUserId || sess.userId}</span> · Last
+                        active {new Date(sess.lastActiveAt).toLocaleString()}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await dashboardApi.applications.revokeAppSession(applicationId, sess.id);
+                        setActiveSessions((prev) => prev.filter((s) => s.id !== sess.id));
+                        notify('Application session revoked.', 'success');
+                      }}
+                      className="px-2.5 py-1 rounded-lg border border-red-200 text-[#DC2626] hover:bg-red-50 text-xs font-medium"
+                    >
+                      Revoke
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await dashboardApi.applications.revokeAppSession(applicationId, sess.id);
-                      setActiveSessions((prev) => prev.filter((s) => s.id !== sess.id));
-                      notify('Application session revoked.', 'success');
-                    }}
-                    className="px-2.5 py-1 rounded-lg border border-red-200 text-[#DC2626] hover:bg-red-50 text-xs font-medium"
-                  >
-                    Revoke
-                  </button>
-                </div>
-              ))}
+                ))}
+              </div>
             </div>
           )}
         </div>

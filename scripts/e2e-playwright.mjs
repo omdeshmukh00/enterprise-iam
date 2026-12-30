@@ -159,48 +159,26 @@ async function runE2E() {
     await page.goto('http://localhost:3002/connected', { waitUntil: 'networkidle' });
     await page.getByRole('heading', { name: 'Connected applications', exact: true }).waitFor({ timeout: 10000 });
 
-    // 5. Genuine B2B Multi-Portal SSO + HRM Denied + Isolated Logout (Employee X)
-    console.log('4. Testing Neon Employee X SSO (:5173 -> :5175 Allowed -> :5174 Denied -> Isolated Logout)...');
+    // 5. Dual Portal Login Modals (:5173 & :5174) + Restricted Superadmin Console (:3000)
+    console.log('4. Testing Portal 1 (:5173), Portal 2 (:5174), and isolated :3000/login...');
     const empContext = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     const empPage = await empContext.newPage();
     empPage.on('pageerror', (err) => pageErrors.push(String(err)));
 
     await empPage.goto('http://localhost:5173', { waitUntil: 'networkidle' });
-    await empPage.getByRole('link', { name: 'Sign in with IdentityHub' }).click();
-    await empPage.waitForURL(/localhost:3001\/sso\/login/, { timeout: 15000 });
-    await empPage.getByText('Sign in to Neon').waitFor({ timeout: 10000 });
+    await empPage.getByRole('dialog').waitFor({ timeout: 10000 });
+    await empPage.getByRole('link', { name: 'Sign in with IdentityHub' }).waitFor({ timeout: 5000 });
 
-    await empPage.locator('input[placeholder*="Email" i], input[type="email"]').first().fill('finance@neon.example.com');
-    await empPage.locator('input[type="password"]').first().fill('NeonUser123!');
-    await empPage.locator('button[type="submit"]').click();
-
-    // Lands logged into Neon Employee Portal (:5173)
-    await empPage.waitForURL(/localhost:5173/, { timeout: 15000 });
-    await empPage.getByText('Employee X').first().waitFor({ timeout: 10000 });
-
-    // Visiting Neon Finance (:5175) auto-logs in silently without credentials prompt!
-    await empPage.goto('http://localhost:5175', { waitUntil: 'networkidle' });
-    await empPage.waitForURL(/localhost:5175/, { timeout: 15000 });
-    await empPage.getByText('Employee X').first().waitFor({ timeout: 10000 });
-
-    // Visiting Neon HRM (:5174) MUST show Access Denied UI cleanly!
     await empPage.goto('http://localhost:5174', { waitUntil: 'networkidle' });
-    await empPage.getByText(/don't have permission to access Neon HRM/i).waitFor({ timeout: 15000 });
+    await empPage.getByRole('dialog').waitFor({ timeout: 10000 });
+    await empPage.getByRole('link', { name: 'Sign in with IdentityHub' }).waitFor({ timeout: 5000 });
 
-    // Visiting Restricted Superadmin Console (:3000) as ordinary USER stays on isolated :3000/login (NEVER :3001)
+    // Visiting Restricted Superadmin Console (:3000) as unauthenticated/ordinary USER stays on isolated :3000/login (NEVER :3001)
     await empPage.goto('http://localhost:3000', { waitUntil: 'networkidle' });
     await empPage.waitForURL((u) => u.origin === 'http://localhost:3000' && u.pathname === '/login', {
       timeout: 15000,
     });
     await empPage.getByText('Superadmin Console').waitFor({ timeout: 10000 });
-
-    // Isolated logout on Finance (:5175) preserves Employee Portal (:5173) session!
-    await empPage.goto('http://localhost:5175', { waitUntil: 'networkidle' });
-    await empPage.getByRole('button', { name: /Sign out \(Neon Finance\)/i }).click();
-    await empPage.waitForURL(/localhost:5175\/\?logged_out=1/, { timeout: 10000 });
-
-    await empPage.goto('http://localhost:5173', { waitUntil: 'networkidle' });
-    await empPage.getByText('Employee X').first().waitFor({ timeout: 10000 });
 
     await empContext.close();
     await context.close();

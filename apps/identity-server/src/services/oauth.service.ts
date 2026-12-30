@@ -8,7 +8,7 @@ import { AuthorizationService } from './authorization.service.js';
 import { SessionService } from './session.service.js';
 import { AuditService } from './audit.service.js';
 import { BadRequestError, UnauthorizedError, ForbiddenError } from '../utils/errors.js';
-import { OAuthClient } from '@prisma/client';
+import { AppServiceUser, OAuthClient, User } from '@prisma/client';
 
 export interface AuthorizeRequestParams {
   clientId: string;
@@ -79,7 +79,8 @@ export class OAuthService {
 
   public static async createAuthorizationCode(options: {
     clientId: string;
-    userId: string;
+    userId?: string | null;
+    appUserId?: string | null;
     redirectUri: string;
     codeChallenge: string;
     codeChallengeMethod: string;
@@ -93,7 +94,8 @@ export class OAuthService {
     await ResilientStore.oauthCodes.create({
       codeHash,
       clientId: options.clientId,
-      userId: options.userId,
+      userId: options.appUserId ? null : options.userId ?? null,
+      appUserId: options.appUserId ?? null,
       redirectUri: options.redirectUri,
       codeChallenge: options.codeChallenge,
       codeChallengeMethod: options.codeChallengeMethod || 'S256',
@@ -106,7 +108,8 @@ export class OAuthService {
   }
 
   private static async buildTokenResponse(options: {
-    user: any;
+    user?: User | null;
+    appUser?: AppServiceUser | null;
     client: OAuthClient;
     scopes: string[];
     nonce?: string | null;
@@ -115,25 +118,49 @@ export class OAuthService {
     centralSessionId?: string | null;
     issueRefreshToken?: boolean;
   }) {
-    const { user, client, scopes, nonce, ipAddress, userAgent, centralSessionId } = options;
+    const { user, appUser, client, scopes, nonce, ipAddress, userAgent, centralSessionId } = options;
+    const isAppUser = Boolean(appUser);
+    const actor = appUser ?? user;
+    if (!actor) {
+      throw new UnauthorizedError('Actor account is missing.', 'INVALID_GRANT');
+    }
 
-    // Enforce service-level RBAC + tenant access server-side on EVERY token / refresh issuance
-    const { organization, membership, allowedServices } =
-      await AuthorizationService.assertServiceAccess(user, client, { ipAddress, userAgent });
-
-    const orgClaims: Record<string, unknown> =
-      organization && membership
-        ? {
-            org_id: organization.id,
-            org_slug: organization.slug,
-            org_role: membership.role,
-            department: membership.department ?? null,
-            allowed_services: allowedServices,
-          }
-        : {};
+    let orgClaims: Record<string, unknown> = {};
+    if (appUser) {
+      const { organization, allowedServices } = await AuthorizationService.assertAppServiceAccess(
+        appUser,
+        client,
+        { ipAddress, userAgent }
+      );
+      if (organization) {
+        orgClaims = {
+          org_id: organization.id,
+          org_slug: organization.slug,
+          org_role: appUser.role,
+          department: appUser.department ?? null,
+          allowed_services: allowedServices,
+        };
+      }
+    } else if (user) {
+      const { organization, membership, allowedServices } = await AuthorizationService.assertServiceAccess(
+        user,
+        client,
+        { ipAddress, userAgent }
+      );
+      if (organization && membership) {
+        orgClaims = {
+          org_id: organization.id,
+          org_slug: organization.slug,
+          org_role: membership.role,
+          department: membership.department ?? null,
+          allowed_services: allowedServices,
+        };
+      }
+    }
 
     const appSession = await SessionService.createApplicationSession({
-      userId: user.id,
+      userId: isAppUser ? null : actor.id,
+      appUserId: isAppUser ? actor.id : null,
       clientId: client.clientId,
       applicationId: client.applicationId,
       centralSessionId: centralSessionId ?? null,
@@ -144,17 +171,19 @@ export class OAuthService {
     const scopeString = scopes.join(' ');
     const issuer = process.env.OIDC_ISSUER || env.APP_BASE_URL || 'http://localhost:5000';
     const accessExpiresIn = 900;
-    const subjectId = String(user.id);
-    const userEmail = String(user.email);
-    const userNameClaim = user.username ? String(user.username) : null;
-    const userEmailVerified = Boolean(user.emailVerified);
-    const userFirstName = String(user.firstName || '');
-    const userLastName = String(user.lastName || '');
-    const userRoleClaim = String(user.role);
+    const subjectId = String(actor.id);
+    const userEmail = String(actor.email);
+    const userNameClaim = actor.username ? String(actor.username) : null;
+    const userEmailVerified = Boolean(actor.emailVerified);
+    const userFirstName = String(actor.firstName || '');
+    const userLastName = String(actor.lastName || '');
+    const userRoleClaim = String(actor.role);
+    const accountType = isAppUser ? 'APP_SERVICE_USER' : 'USER';
 
     const accessToken = signJwt(
       {
         sub: subjectId,
+        account_type: accountType,
         client_id: client.clientId,
         appname: client.appname ?? null,
         application_id: client.applicationId ?? null,
@@ -176,12 +205,14 @@ export class OAuthService {
     const idToken = signJwt(
       {
         sub: subjectId,
+        account_type: accountType,
         email: userEmail,
         username: userNameClaim,
         email_verified: userEmailVerified,
         name: `${userFirstName} ${userLastName}`.trim(),
         given_name: userFirstName,
         family_name: userLastName,
+        picture: actor.avatarUrl ? String(actor.avatarUrl) : null,
         role: userRoleClaim,
         app_sid: appSession.id,
         appname: client.appname ?? null,
@@ -202,21 +233,22 @@ export class OAuthService {
       await ResilientStore.oauthRefreshTokens.create({
         tokenHash: hashToken(refreshToken),
         clientId: client.clientId,
-        userId: user.id,
+        userId: isAppUser ? null : actor.id,
+        appUserId: isAppUser ? actor.id : null,
         scopes,
         expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
       });
     }
 
     await AuditService.logEvent({
-      actorUserId: user.id,
+      ...(isAppUser ? { actorAppUserId: actor.id } : { actorUserId: actor.id }),
       action: 'OAUTH_TOKEN_ISSUED',
       resourceType: 'OAUTH_CLIENT',
       resourceId: client.clientId,
       status: 'SUCCESS',
       ipAddress,
       userAgent,
-      metadata: { clientId: client.clientId, scopes, appSessionId: appSession.id },
+      metadata: { clientId: client.clientId, scopes, appSessionId: appSession.id, accountType },
     });
 
     return {
@@ -276,7 +308,7 @@ export class OAuthService {
     }
 
     const codeHash = hashToken(code.trim());
-    const authCode = await ResilientStore.oauthCodes.findByCodeHashWithUser(codeHash);
+    const authCode = await ResilientStore.oauthCodes.findByCodeHashWithActor(codeHash);
 
     if (!authCode) {
       throw new BadRequestError('Invalid authorization code.', 'invalid_grant');
@@ -284,7 +316,7 @@ export class OAuthService {
 
     if (authCode.usedAt !== null) {
       await AuditService.logEvent({
-        actorUserId: authCode.userId,
+        ...(authCode.appUserId ? { actorAppUserId: authCode.appUserId } : { actorUserId: authCode.userId }),
         action: 'OAUTH_CODE_REPLAY_DETECTED',
         resourceType: 'OAUTH_CODE',
         resourceId: authCode.id,
@@ -320,13 +352,17 @@ export class OAuthService {
 
     await ResilientStore.oauthCodes.markUsed(authCode.id);
 
-    const user = authCode.user;
-    if (user.status === 'SUSPENDED') {
+    const actor = authCode.appUser ?? authCode.user;
+    if (!actor) {
+      throw new BadRequestError('Invalid authorization code subject.', 'invalid_grant');
+    }
+    if (actor.status === 'SUSPENDED') {
       throw new ForbiddenError('User account has been suspended.', 'user_suspended');
     }
 
     return this.buildTokenResponse({
-      user,
+      user: authCode.user,
+      appUser: authCode.appUser,
       client,
       scopes: authCode.scopes,
       nonce: authCode.nonce,
@@ -357,14 +393,21 @@ export class OAuthService {
     }
 
     const tokenHash = hashToken(params.refreshToken.trim());
-    const stored = await ResilientStore.oauthRefreshTokens.findByTokenHashWithUser(tokenHash);
+    const stored = await ResilientStore.oauthRefreshTokens.findByTokenHashWithActor(tokenHash);
     if (!stored || stored.clientId !== client.clientId) {
       throw new BadRequestError('Invalid refresh token.', 'invalid_grant');
     }
 
+    const actor = stored.appUser ?? stored.user;
+    if (!actor) {
+      throw new BadRequestError('Invalid refresh token subject.', 'invalid_grant');
+    }
+
     if (stored.revokedAt !== null) {
-      // Refresh token reuse/replay -> revoke all active refresh tokens for this user + client
-      await ResilientStore.oauthRefreshTokens.revokeForUserAndClient(stored.userId, client.clientId);
+      await ResilientStore.oauthRefreshTokens.revokeForActorAndClient(
+        stored.appUserId ? { appUserId: stored.appUserId } : { userId: stored.userId ?? undefined },
+        client.clientId
+      );
       throw new BadRequestError('Refresh token has been revoked or rotated.', 'invalid_grant');
     }
 
@@ -379,13 +422,15 @@ export class OAuthService {
     await ResilientStore.oauthRefreshTokens.create({
       tokenHash: nextHash,
       clientId: client.clientId,
-      userId: stored.userId,
+      userId: stored.appUserId ? null : stored.userId,
+      appUserId: stored.appUserId ?? null,
       scopes: stored.scopes,
       expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
     });
 
     const tokens = await this.buildTokenResponse({
       user: stored.user,
+      appUser: stored.appUser,
       client,
       scopes: stored.scopes,
       ipAddress,

@@ -10,6 +10,10 @@ import { api } from '@/lib/api';
 function ResetPasswordContent() {
   const searchParams = useSearchParams();
   const token = searchParams.get('token') || '';
+  const appId = searchParams.get('app_id') || '';
+  const clientId = searchParams.get('client_id') || '';
+  const appname = searchParams.get('appname') || '';
+  const isAppScoped = Boolean(appId || clientId || appname);
 
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -30,7 +34,8 @@ function ResetPasswordContent() {
     setIsLoading(true);
     setError(null);
     try {
-      await api.auth.resetPassword({ token, password, confirmPassword });
+      const resetFn = isAppScoped ? api.appAuth.resetPassword : api.auth.resetPassword;
+      await resetFn({ token, password, confirmPassword });
       setDone(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to reset password.');
@@ -58,7 +63,7 @@ function ResetPasswordContent() {
                 <span>Password updated successfully.</span>
               </div>
               <Link
-                href="/login"
+                href={isAppScoped && appId ? `/sso/login?app_id=${encodeURIComponent(appId)}` : '/login'}
                 className="w-full inline-flex justify-center py-2.5 px-4 rounded-lg bg-[#6C47FF] hover:bg-[#5935E8] text-white text-xs font-semibold"
               >
                 Continue to Sign in

@@ -59,7 +59,12 @@ export function decryptSecret(payload: string): string {
 
 export interface SignedActionPayload {
   userId: string;
-  purpose: 'totp-signup-setup' | 'totp-login-mfa' | 'superadmin-totp-mfa';
+  purpose:
+    | 'totp-signup-setup'
+    | 'totp-login-mfa'
+    | 'superadmin-totp-mfa'
+    | 'app-totp-signup-setup'
+    | 'app-totp-login-mfa';
   exp: number;
   nonce: string;
 }

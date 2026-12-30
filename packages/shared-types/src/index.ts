@@ -169,6 +169,7 @@ export interface OidcClaims {
   name?: string;
   given_name?: string;
   family_name?: string;
+  picture?: string | null;
   role?: SystemRole | string;
   app_sid?: string;
   client_id?: string;
@@ -288,6 +289,7 @@ export interface OrganizationEmployeeRow {
   userId: string;
   email: string;
   username?: string | null;
+  avatarUrl?: string | null;
   firstName: string;
   lastName: string;
   userStatus: UserStatus;
@@ -313,7 +315,8 @@ export interface OrganizationInvitationItem {
 export interface ApplicationSessionItem {
   id: string;
   type: 'CENTRAL_SSO' | 'APPLICATION';
-  userId: string;
+  userId: string | null;
+  appUserId?: string | null;
   clientId?: string | null;
   applicationId?: string | null;
   applicationName?: string | null;
@@ -379,4 +382,27 @@ export interface UserAppsOverview {
   personalApps: UserAppServiceClient[];
   applications?: ApplicationSummary[];
   oidcDiscoveryUrl: string;
+}
+
+export interface AppServiceUserItem {
+  id: string;
+  applicationId: string;
+  applicationName?: string | null;
+  applicationSlug?: string | null;
+  organizationId: string | null;
+  organizationName?: string | null;
+  email: string;
+  username?: string | null;
+  avatarUrl?: string | null;
+  firstName: string;
+  lastName: string;
+  role: TenantRole;
+  department: string | null;
+  allowedServices: string[];
+  status: UserStatus;
+  emailVerified: boolean;
+  totpEnabled: boolean;
+  lastLoginAt: string | null;
+  createdAt: string;
+  updatedAt: string;
 }

@@ -377,26 +377,139 @@ async function applySyncItemToPostgres(item: PersistentSyncItem): Promise<void> 
       return;
     }
 
+    case 'app_service_users': {
+      if (item.operation === 'delete') {
+        await prisma.appServiceUser.deleteMany({ where: { id: item.recordKey } });
+        return;
+      }
+      const latestRaw = await resolveLatestMongoEntity(
+        'app_service_users',
+        item.recordKey,
+        raw,
+        item.version ?? 1
+      );
+      if (!latestRaw) return;
+      const existing = await prisma.appServiceUser.findUnique({ where: { id: item.recordKey } });
+      const effectiveVersion =
+        typeof latestRaw.version === 'number' ? latestRaw.version : (item.version ?? 1);
+      if (existing) {
+        if (
+          (existing.version ?? 1) > effectiveVersion &&
+          existing.updatedAt > (latestRaw.updatedAt ?? new Date(0))
+        ) {
+          return;
+        }
+        await prisma.appServiceUser.update({ where: { id: item.recordKey }, data: latestRaw });
+      } else {
+        await prisma.appServiceUser.upsert({
+          where: {
+            applicationId_email: {
+              applicationId: latestRaw.applicationId,
+              email: latestRaw.email,
+            },
+          },
+          create: latestRaw as any,
+          update: latestRaw as any,
+        });
+      }
+      return;
+    }
+
+    case 'app_service_sessions': {
+      if (!raw) return;
+      if (item.recordKey.startsWith('tokenHash:')) {
+        const th = item.recordKey.slice('tokenHash:'.length);
+        await prisma.appServiceSession.updateMany({
+          where: { tokenHash: th, revokedAt: null },
+          data: { revokedAt: raw.revokedAt || new Date() },
+        });
+        return;
+      }
+      if (item.recordKey.startsWith('appUser:')) {
+        const auid = item.recordKey.slice('appUser:'.length);
+        await prisma.appServiceSession.updateMany({
+          where: { appUserId: auid, revokedAt: null },
+          data: { revokedAt: raw.revokedAt || new Date() },
+        });
+        return;
+      }
+      const existing = await prisma.appServiceSession.findUnique({ where: { id: item.recordKey } });
+      if (existing) {
+        const patch = { ...raw };
+        if (existing.revokedAt && !patch.revokedAt) {
+          patch.revokedAt = existing.revokedAt;
+        }
+        await prisma.appServiceSession.update({ where: { id: item.recordKey }, data: patch });
+      } else {
+        const full = raw.tokenHash
+          ? raw
+          : await resolveFullDocForCreate('app_service_sessions', item.recordKey, raw);
+        if (!full || !full.tokenHash) return;
+        await prisma.appServiceSession.create({ data: full as any });
+      }
+      return;
+    }
+
+    case 'app_service_password_reset_tokens': {
+      if (!raw) return;
+      const existing = await prisma.appServicePasswordResetToken.findUnique({
+        where: { id: item.recordKey },
+      });
+      if (existing) {
+        await prisma.appServicePasswordResetToken.update({
+          where: { id: item.recordKey },
+          data: { usedAt: existing.usedAt || raw.usedAt || null },
+        });
+      } else {
+        const full = raw.tokenHash
+          ? raw
+          : await resolveFullDocForCreate('app_service_password_reset_tokens', item.recordKey, raw);
+        if (!full || !full.tokenHash) return;
+        await prisma.appServicePasswordResetToken.create({ data: full as any });
+      }
+      return;
+    }
+
     case 'oauth_consents': {
       if (item.operation === 'delete') {
-        const [userId, clientId] = item.recordKey.split(':');
-        if (userId && clientId) {
+        const parts = item.recordKey.split(':');
+        if (parts.length === 3 && parts[0] === 'app') {
+          const [, appUserId, clientId] = parts;
           await prisma.$transaction([
             prisma.oAuthRefreshToken.updateMany({
-              where: { userId, clientId, revokedAt: null },
+              where: { appUserId, clientId, revokedAt: null },
               data: { revokedAt: new Date() },
             }),
-            prisma.oAuthConsent.deleteMany({ where: { userId, clientId } }),
+            prisma.oAuthConsent.deleteMany({ where: { appUserId, clientId } }),
           ]);
+        } else {
+          const [userId, clientId] = parts;
+          if (userId && clientId) {
+            await prisma.$transaction([
+              prisma.oAuthRefreshToken.updateMany({
+                where: { userId, clientId, revokedAt: null },
+                data: { revokedAt: new Date() },
+              }),
+              prisma.oAuthConsent.deleteMany({ where: { userId, clientId } }),
+            ]);
+          }
         }
         return;
       }
       if (!raw) return;
-      await prisma.oAuthConsent.upsert({
-        where: { userId_clientId: { userId: raw.userId, clientId: raw.clientId } },
-        create: raw as any,
-        update: raw as any,
-      });
+      if (raw.appUserId) {
+        await prisma.oAuthConsent.upsert({
+          where: { appUserId_clientId: { appUserId: raw.appUserId, clientId: raw.clientId } },
+          create: raw as any,
+          update: raw as any,
+        });
+      } else if (raw.userId) {
+        await prisma.oAuthConsent.upsert({
+          where: { userId_clientId: { userId: raw.userId, clientId: raw.clientId } },
+          create: raw as any,
+          update: raw as any,
+        });
+      }
       return;
     }
 
@@ -586,6 +699,21 @@ async function applySyncItemToPostgres(item: PersistentSyncItem): Promise<void> 
 
     case 'service_accesses': {
       if (!raw) return;
+      if (raw.appUserId) {
+        const existing = await prisma.serviceAccess.findUnique({
+          where: { serviceId_appUserId: { serviceId: raw.serviceId, appUserId: raw.appUserId } },
+        });
+        if (existing && existing.version > (item.version ?? 1)) {
+          return;
+        }
+        await prisma.serviceAccess.upsert({
+          where: { serviceId_appUserId: { serviceId: raw.serviceId, appUserId: raw.appUserId } },
+          create: raw as any,
+          update: raw as any,
+        });
+        return;
+      }
+      if (!raw.userId) return;
       const existing = await prisma.serviceAccess.findUnique({
         where: { serviceId_userId: { serviceId: raw.serviceId, userId: raw.userId } },
       });
@@ -661,11 +789,13 @@ const REPLAY_PRIORITY: Record<string, number> = {
   memberships: 7,
   oauth_clients: 8,
   services: 9,
+  app_service_users: 9,
   service_accesses: 10,
   application_credentials: 11,
   mfa_enrollments: 12,
   organization_invitations: 13,
   sessions: 14,
+  app_service_sessions: 14,
   superadmin_sessions: 14,
   application_sessions: 15,
   oauth_consents: 16,
@@ -674,6 +804,7 @@ const REPLAY_PRIORITY: Record<string, number> = {
   login_otps: 19,
   password_reset_tokens: 20,
   superadmin_password_reset_tokens: 20,
+  app_service_password_reset_tokens: 20,
   email_verification_tokens: 21,
 };
 
@@ -785,6 +916,7 @@ export async function replayPersistentQueue(
           const isRootEntity =
             item.collection === 'users' ||
             item.collection === 'superadmin_users' ||
+            item.collection === 'app_service_users' ||
             item.collection === 'organizations';
           const col = isRootEntity ? await getMongoCollection(item.collection) : null;
           const stillInMongo = col ? await col.findOne({ id: mongoEq(item.recordKey) }, { projection: { id: 1 } }) : null;

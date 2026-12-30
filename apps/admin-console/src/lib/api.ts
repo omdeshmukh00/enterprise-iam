@@ -1,4 +1,5 @@
 import type {
+  AppServiceUserItem,
   ApplicationType,
   DatabaseHealthSnapshot,
   SuperAdminProfile,
@@ -8,6 +9,7 @@ import type {
 } from '@identityhub/shared-types';
 
 export type {
+  AppServiceUserItem,
   ApplicationType,
   DatabaseHealthSnapshot,
   SuperAdminProfile,
@@ -15,6 +17,8 @@ export type {
   SystemRole,
   UserStatus,
 };
+
+export type AdminAppServiceUser = AppServiceUserItem;
 
 export interface AdminUser {
   id: string;
@@ -110,19 +114,26 @@ let csrfPromise: Promise<string | null> | null = null;
 async function getCsrfToken(forceRefresh = false): Promise<string | null> {
   if (cachedCsrfToken && !forceRefresh) return cachedCsrfToken;
   if (!forceRefresh && csrfPromise) return csrfPromise;
-  csrfPromise = fetch('/api/idp/api/public/csrf-token', {
+  if (forceRefresh) cachedCsrfToken = null;
+  csrfPromise = fetch(`/api/idp/api/public/csrf-token${forceRefresh ? '?refresh=1' : ''}`, {
     method: 'GET',
     credentials: 'include',
     cache: 'no-store',
   })
     .then(async (res) => {
-      if (!res.ok) return null;
+      if (!res.ok) {
+        cachedCsrfToken = null;
+        return null;
+      }
       const body = await res.json().catch(() => null);
       const token = (body?.data?.csrfToken as string) || null;
       cachedCsrfToken = token;
       return token;
     })
-    .catch(() => null)
+    .catch(() => {
+      cachedCsrfToken = null;
+      return null;
+    })
     .finally(() => {
       csrfPromise = null;
     });
@@ -330,7 +341,32 @@ export const adminApi = {
       method: 'POST',
     }),
   getStats: () =>
-    request<{ totalUsers: number; activeUsers: number; suspendedUsers: number }>('/admin/stats'),
+    request<{
+      totalUsers: number;
+      activeUsers: number;
+      suspendedUsers: number;
+      totalAppServiceUsers?: number;
+      totalOrganizations?: number;
+      totalApplications?: number;
+    }>('/admin/stats'),
+  listAppUsers: (search = '') =>
+    request<{ appUsers: AdminAppServiceUser[] }>(
+      `/admin/app-users${search ? `?search=${encodeURIComponent(search)}` : ''}`
+    ),
+  updateAppUserStatus: (id: string, status: UserStatus) =>
+    request<{ appUser: AdminAppServiceUser }>(`/admin/app-users/${encodeURIComponent(id)}/status`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
+    }),
+  revokeAppUserSessions: (id: string) =>
+    request<{ revokedCount: number }>(
+      `/admin/app-users/${encodeURIComponent(id)}/revoke-sessions`,
+      { method: 'POST' }
+    ),
+  deleteAppUser: (id: string) =>
+    request<{ deleted: boolean }>(`/admin/app-users/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
   listUsers: (search = '') =>
     request<{ users: AdminUser[]; total: number }>(
       `/admin/users?limit=50${search ? `&search=${encodeURIComponent(search)}` : ''}`

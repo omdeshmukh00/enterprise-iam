@@ -561,13 +561,6 @@ async function seedDatabase() {
   }
 
   // 6. Seed OAuth Clients + Services + Per-Client Credentials
-  const neonDemoEnvPath = path.resolve(process.cwd(), 'apps/neon-demo/.env');
-  const existingEnvText = fs.existsSync(neonDemoEnvPath) ? fs.readFileSync(neonDemoEnvPath, 'utf8') : '';
-  const readEnvKey = (key: string): string | undefined => {
-    const m = existingEnvText.match(new RegExp(`^${key}=(.+)$`, 'm'));
-    return m?.[1]?.trim();
-  };
-
   const rawSecrets: Record<string, string> = {};
   const secretDefs = [
     { clientId: 'neon-main', envKey: 'IAM_SECRET_KEY_MAIN' },
@@ -580,7 +573,7 @@ async function seedDatabase() {
     const existingCredCount = await prisma.applicationCredential.count({
       where: { clientId: def.clientId, isActive: true, revokedAt: null },
     });
-    const envVal = process.env[def.envKey] || readEnvKey(def.envKey);
+    const envVal = process.env[def.envKey];
     if (envVal && envVal.startsWith('ih_sk_')) {
       rawSecrets[def.clientId] = envVal;
     } else if (existingCredCount === 0) {
@@ -771,23 +764,8 @@ async function seedDatabase() {
     syncedCredentials.push(cred);
   }
 
-  // Write gitignored apps/neon-demo/.env if new secrets were generated and not yet written
-  if (Object.keys(rawSecrets).length > 0 && fs.existsSync(path.dirname(neonDemoEnvPath))) {
-    const mergedEnvLines = [
-      `IDENTITY_SERVER_URL=http://localhost:5000`,
-      `WEB_URL=http://localhost:3001`,
-      `DASHBOARD_URL=http://localhost:3002`,
-      `IAM_SECRET_KEY_MAIN=${rawSecrets['neon-main'] || readEnvKey('IAM_SECRET_KEY_MAIN') || ''}`,
-      `IAM_IDENTITY_URL_MAIN=http://localhost:5000/oauth/authorize?appname=NEON-MAIN`,
-      `IAM_SECRET_KEY_HRM=${rawSecrets['neon-hrm'] || readEnvKey('IAM_SECRET_KEY_HRM') || ''}`,
-      `IAM_IDENTITY_URL_HRM=http://localhost:5000/oauth/authorize?appname=NEON-HRM`,
-      `IAM_SECRET_KEY_FINANCE=${rawSecrets['neon-finance'] || readEnvKey('IAM_SECRET_KEY_FINANCE') || ''}`,
-      `IAM_IDENTITY_URL_FINANCE=http://localhost:5000/oauth/authorize?appname=NEON-FINANCE`,
-      `IAM_SECRET_KEY_CONSUMER=${rawSecrets['consumer-notes'] || readEnvKey('IAM_SECRET_KEY_CONSUMER') || ''}`,
-      `IAM_IDENTITY_URL_CONSUMER=http://localhost:5000/oauth/authorize?appname=NOTES-APP`,
-    ];
-    fs.writeFileSync(neonDemoEnvPath, `${mergedEnvLines.join('\n')}\n`, 'utf8');
-    console.log('✔ Updated gitignored apps/neon-demo/.env with active seed service credentials.');
+  if (Object.keys(rawSecrets).length > 0) {
+    console.log('✔ Seeded active OAuth client credentials in PostgreSQL & MongoDB.');
   }
 
   // 7. Seed Neon Services & Explicit ServiceAccess Matrix

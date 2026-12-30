@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { ResilientStore } from '../db/resilientStore.js';
 import { UserService } from '../services/user.service.js';
+import { toSafeAppUser } from '../services/appAuth.service.js';
 import { AuditService } from '../services/audit.service.js';
 import { NotFoundError } from '../utils/errors.js';
 import { getClientIp, getUserAgent, parseUserAgentMetadata } from '../utils/helpers.js';
@@ -133,8 +134,9 @@ export class AdminController {
 
   public static async getStats(_req: Request, res: Response, next: NextFunction) {
     try {
-      const [userStats, orgs, apps, clients, activeSessions] = await Promise.all([
+      const [userStats, appUsers, orgs, apps, clients, activeSessions] = await Promise.all([
         UserService.getAdminStats(),
+        ResilientStore.appServiceUsers.listAll({ limit: 500 }),
         ResilientStore.organizations.listAll(),
         ResilientStore.applications.listAll(),
         ResilientStore.oauthClients.listAll(),
@@ -145,12 +147,146 @@ export class AdminController {
         success: true,
         data: {
           ...userStats,
+          totalAppServiceUsers: appUsers.length,
           totalOrganizations: orgs.length,
           totalApplications: apps.length,
           totalClients: clients.length,
           activeSessionsCount: activeSessions.length,
         },
       });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  public static async listAppUsers(req: Request, res: Response, next: NextFunction) {
+    try {
+      const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+      const applicationId = typeof req.query.applicationId === 'string' ? req.query.applicationId : undefined;
+      const [appUsers, apps, orgs] = await Promise.all([
+        ResilientStore.appServiceUsers.listAll({ search, applicationId, limit: 200 }),
+        ResilientStore.applications.listAll(),
+        ResilientStore.organizations.listAll(),
+      ]);
+
+      const appMap = new Map(apps.map((a) => [a.id, a]));
+      const orgMap = new Map(orgs.map((o) => [o.id, o]));
+
+      res.status(200).json({
+        success: true,
+        data: {
+          appUsers: appUsers.map((u) => {
+            const app = appMap.get(u.applicationId);
+            const org = u.organizationId ? orgMap.get(u.organizationId) : undefined;
+            return {
+              ...toSafeAppUser(u),
+              applicationName: app?.name ?? null,
+              applicationSlug: app?.slug ?? null,
+              organizationName: org?.name ?? null,
+            };
+          }),
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  public static async updateAppUserStatus(req: Request, res: Response, next: NextFunction) {
+    try {
+      const existing = await ResilientStore.appServiceUsers.findById(req.params.id);
+      if (!existing) {
+        throw new NotFoundError('AppServices user not found.', 'APP_USER_NOT_FOUND');
+      }
+      const nextStatus: UserStatus = req.body.status === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE';
+      const updated = await ResilientStore.appServiceUsers.update(existing.id, { status: nextStatus });
+
+      if (nextStatus === 'SUSPENDED') {
+        await Promise.all([
+          ResilientStore.appServiceSessions.revokeAllForUser(existing.id),
+          ResilientStore.applicationSessions.revokeAllForActor({ appUserId: existing.id }),
+          ResilientStore.oauthRefreshTokens.revokeForActorAndClient({ appUserId: existing.id }),
+        ]);
+      }
+
+      await AuditService.logEvent({
+        actorSuperAdminId: req.superAdmin!.id,
+        action: nextStatus === 'SUSPENDED' ? 'ADMIN_APP_USER_SUSPENDED' : 'ADMIN_APP_USER_RESTORED',
+        resourceType: 'APP_SERVICE_USER',
+        resourceId: existing.id,
+        status: 'SUCCESS',
+        ipAddress: getClientIp(req),
+        userAgent: getUserAgent(req),
+        metadata: { email: existing.email, applicationId: existing.applicationId },
+      });
+
+      res.status(200).json({
+        success: true,
+        data: { appUser: toSafeAppUser(updated) },
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  public static async revokeAppUserSessions(req: Request, res: Response, next: NextFunction) {
+    try {
+      const existing = await ResilientStore.appServiceUsers.findById(req.params.id);
+      if (!existing) {
+        throw new NotFoundError('AppServices user not found.', 'APP_USER_NOT_FOUND');
+      }
+
+      const [centralCount, appSessCount] = await Promise.all([
+        ResilientStore.appServiceSessions.revokeAllForUser(existing.id),
+        ResilientStore.applicationSessions.revokeAllForActor({ appUserId: existing.id }),
+        ResilientStore.oauthRefreshTokens.revokeForActorAndClient({ appUserId: existing.id }),
+      ]);
+
+      await AuditService.logEvent({
+        actorSuperAdminId: req.superAdmin!.id,
+        action: 'ADMIN_APP_USER_SESSIONS_REVOKED',
+        resourceType: 'APP_SERVICE_USER',
+        resourceId: existing.id,
+        status: 'SUCCESS',
+        ipAddress: getClientIp(req),
+        userAgent: getUserAgent(req),
+      });
+
+      res.status(200).json({
+        success: true,
+        data: { revokedCount: centralCount + appSessCount },
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  public static async deleteAppUser(req: Request, res: Response, next: NextFunction) {
+    try {
+      const existing = await ResilientStore.appServiceUsers.findById(req.params.id);
+      if (!existing) {
+        throw new NotFoundError('AppServices user not found.', 'APP_USER_NOT_FOUND');
+      }
+
+      await Promise.all([
+        ResilientStore.appServiceSessions.revokeAllForUser(existing.id),
+        ResilientStore.applicationSessions.revokeAllForActor({ appUserId: existing.id }),
+        ResilientStore.oauthRefreshTokens.revokeForActorAndClient({ appUserId: existing.id }),
+      ]);
+      await ResilientStore.appServiceUsers.delete(existing.id);
+
+      await AuditService.logEvent({
+        actorSuperAdminId: req.superAdmin!.id,
+        action: 'ADMIN_APP_USER_DELETED',
+        resourceType: 'APP_SERVICE_USER',
+        resourceId: existing.id,
+        status: 'SUCCESS',
+        ipAddress: getClientIp(req),
+        userAgent: getUserAgent(req),
+        metadata: { email: existing.email, applicationId: existing.applicationId },
+      });
+
+      res.status(200).json({ success: true, data: { deleted: true } });
     } catch (err) {
       next(err);
     }

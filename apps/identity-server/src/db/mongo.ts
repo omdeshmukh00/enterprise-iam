@@ -66,6 +66,24 @@ export function markMongoHealth(healthy: boolean, latencyMs: number | null = nul
   };
 }
 
+async function ensurePartialUniqueIndex(
+  col: Collection<Document>,
+  keys: Record<string, 1 | -1>,
+  partialFilterExpression: Record<string, unknown>,
+  legacyName: string
+): Promise<void> {
+  try {
+    const existing = await col.indexes();
+    const legacy = existing.find((i) => i.name === legacyName);
+    if (legacy && !legacy.partialFilterExpression) {
+      await col.dropIndex(legacyName);
+    }
+  } catch {
+    // Index may not exist yet
+  }
+  await col.createIndex(keys, { unique: true, partialFilterExpression });
+}
+
 async function ensureMongoIndexes(db: Db): Promise<void> {
   if (indexesInitialized) return;
   indexesInitialized = true;
@@ -77,6 +95,23 @@ async function ensureMongoIndexes(db: Db): Promise<void> {
       db.collection('sessions').createIndex({ id: 1 }, { unique: true }),
       db.collection('sessions').createIndex({ tokenHash: 1 }, { unique: true }),
       db.collection('sessions').createIndex({ userId: 1 }),
+      db.collection('app_service_users').createIndex({ id: 1 }, { unique: true }),
+      db.collection('app_service_users').createIndex({ applicationId: 1, email: 1 }, { unique: true }),
+      db.collection('app_service_users').createIndex(
+        { applicationId: 1, username: 1 },
+        { unique: true, partialFilterExpression: { username: { $type: 'string' } } }
+      ),
+      db.collection('app_service_users').createIndex(
+        { applicationId: 1, googleId: 1 },
+        { unique: true, partialFilterExpression: { googleId: { $type: 'string' } } }
+      ),
+      db.collection('app_service_users').createIndex({ applicationId: 1 }),
+      db.collection('app_service_sessions').createIndex({ id: 1 }, { unique: true }),
+      db.collection('app_service_sessions').createIndex({ tokenHash: 1 }, { unique: true }),
+      db.collection('app_service_sessions').createIndex({ appUserId: 1 }),
+      db.collection('app_service_sessions').createIndex({ applicationId: 1 }),
+      db.collection('app_service_password_reset_tokens').createIndex({ id: 1 }, { unique: true }),
+      db.collection('app_service_password_reset_tokens').createIndex({ tokenHash: 1 }, { unique: true }),
       db.collection('superadmin_users').createIndex({ id: 1 }, { unique: true }),
       db.collection('superadmin_users').createIndex({ email: 1 }, { unique: true }),
       db.collection('superadmin_sessions').createIndex({ id: 1 }, { unique: true }),
@@ -92,12 +127,23 @@ async function ensureMongoIndexes(db: Db): Promise<void> {
       db.collection('oauth_clients').createIndex({ clientId: 1 }, { unique: true }),
       db.collection('oauth_clients').createIndex({ organizationId: 1 }),
       db.collection('oauth_consents').createIndex({ id: 1 }, { unique: true }),
-      db.collection('oauth_consents').createIndex({ userId: 1, clientId: 1 }, { unique: true }),
+      ensurePartialUniqueIndex(
+        db.collection('oauth_consents'),
+        { userId: 1, clientId: 1 },
+        { userId: { $type: 'string' } },
+        'userId_1_clientId_1'
+      ),
+      db.collection('oauth_consents').createIndex(
+        { appUserId: 1, clientId: 1 },
+        { unique: true, partialFilterExpression: { appUserId: { $type: 'string' } } }
+      ),
       db.collection('oauth_authorization_codes').createIndex({ codeHash: 1 }, { unique: true }),
       db.collection('oauth_refresh_tokens').createIndex({ tokenHash: 1 }, { unique: true }),
       db.collection('oauth_refresh_tokens').createIndex({ userId: 1, clientId: 1 }),
+      db.collection('oauth_refresh_tokens').createIndex({ appUserId: 1, clientId: 1 }),
       db.collection('audit_logs').createIndex({ id: 1 }, { unique: true }),
       db.collection('audit_logs').createIndex({ actorUserId: 1, resourceId: 1, timestamp: -1 }),
+      db.collection('audit_logs').createIndex({ actorAppUserId: 1, resourceId: 1, timestamp: -1 }),
       db.collection('applications').createIndex({ id: 1 }, { unique: true }),
       db.collection('applications').createIndex({ slug: 1 }, { unique: true }),
       db.collection('application_environments').createIndex({ id: 1 }, { unique: true }),
@@ -107,11 +153,21 @@ async function ensureMongoIndexes(db: Db): Promise<void> {
       db.collection('application_waitlist_entries').createIndex({ applicationId: 1, email: 1 }, { unique: true }),
       db.collection('services').createIndex({ id: 1 }, { unique: true }),
       db.collection('services').createIndex({ appname: 1 }, { unique: true }),
-      db.collection('service_accesses').createIndex({ serviceId: 1, userId: 1 }, { unique: true }),
+      ensurePartialUniqueIndex(
+        db.collection('service_accesses'),
+        { serviceId: 1, userId: 1 },
+        { userId: { $type: 'string' } },
+        'serviceId_1_userId_1'
+      ),
+      db.collection('service_accesses').createIndex(
+        { serviceId: 1, appUserId: 1 },
+        { unique: true, partialFilterExpression: { appUserId: { $type: 'string' } } }
+      ),
       db.collection('application_credentials').createIndex({ id: 1 }, { unique: true }),
       db.collection('application_credentials').createIndex({ secretHash: 1 }, { unique: true }),
       db.collection('application_sessions').createIndex({ id: 1 }, { unique: true }),
       db.collection('application_sessions').createIndex({ userId: 1, clientId: 1 }),
+      db.collection('application_sessions').createIndex({ appUserId: 1, clientId: 1 }),
       db.collection('mfa_enrollments').createIndex({ userId: 1 }, { unique: true }),
       db.collection('organization_invitations').createIndex({ id: 1 }, { unique: true }),
       db.collection('organization_invitations').createIndex({ tokenHash: 1 }, { unique: true }),

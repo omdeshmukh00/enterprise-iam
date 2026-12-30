@@ -8,7 +8,7 @@ Configure with just two server environment variables:
 
 ```env
 IAM_SECRET_KEY=ih_sk_test_<your_service_secret>
-IAM_IDENTITY_URL=http://localhost:5000/oauth/authorize?appname=NEON-MAIN
+IAM_IDENTITY_URL=http://localhost:5000/oauth/authorize?appname=TESTING-P1-MAIN
 ```
 
 ```ts

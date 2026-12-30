@@ -51,13 +51,20 @@ export class ConsentService {
     clientId: string,
     requestedScopes: string[]
   ): Promise<boolean> {
-    const consent = await ResilientStore.oauthConsents.findByUserAndClient(userId, clientId);
+    return this.hasActorConsent({ userId }, clientId, requestedScopes);
+  }
+
+  public static async hasActorConsent(
+    actor: { userId?: string; appUserId?: string },
+    clientId: string,
+    requestedScopes: string[]
+  ): Promise<boolean> {
+    const consent = await ResilientStore.oauthConsents.findByActorAndClient(actor, clientId);
 
     if (!consent || consent.revokedAt !== null) {
       return false;
     }
 
-    // Must cover all requested scopes
     return requestedScopes.every((scope) => consent.scopes.includes(scope));
   }
 
@@ -71,10 +78,20 @@ export class ConsentService {
     ipAddress?: string,
     userAgent?: string
   ): Promise<OAuthConsent> {
-    const consent = await ResilientStore.oauthConsents.upsert(userId, clientId, scopes);
+    return this.grantActorConsent({ userId }, clientId, scopes, ipAddress, userAgent);
+  }
+
+  public static async grantActorConsent(
+    actor: { userId?: string; appUserId?: string },
+    clientId: string,
+    scopes: string[],
+    ipAddress?: string,
+    userAgent?: string
+  ): Promise<OAuthConsent> {
+    const consent = await ResilientStore.oauthConsents.upsertForActor(actor, clientId, scopes);
 
     await AuditService.logEvent({
-      actorUserId: userId,
+      ...(actor.appUserId ? { actorAppUserId: actor.appUserId } : { actorUserId: actor.userId }),
       action: 'CONSENT_GRANTED',
       resourceType: 'OAUTH_CLIENT',
       resourceId: clientId,
@@ -97,11 +114,20 @@ export class ConsentService {
     ipAddress?: string,
     userAgent?: string
   ): Promise<boolean> {
+    return this.revokeActorConsent({ userId }, clientId, ipAddress, userAgent);
+  }
+
+  public static async revokeActorConsent(
+    actor: { userId?: string; appUserId?: string },
+    clientId: string,
+    ipAddress?: string,
+    userAgent?: string
+  ): Promise<boolean> {
     try {
-      await ResilientStore.oauthConsents.deleteAndRevokeTokens(userId, clientId);
+      await ResilientStore.oauthConsents.deleteAndRevokeTokensForActor(actor, clientId);
 
       await AuditService.logEvent({
-        actorUserId: userId,
+        ...(actor.appUserId ? { actorAppUserId: actor.appUserId } : { actorUserId: actor.userId }),
         action: 'CONSENT_REVOKED',
         resourceType: 'OAUTH_CLIENT',
         resourceId: clientId,

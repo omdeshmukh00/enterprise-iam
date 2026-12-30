@@ -1,4 +1,5 @@
 import {
+  AppServiceUser,
   Application,
   ApplicationAuthenticationConfig,
   ApplicationSsoConnection,
@@ -63,20 +64,27 @@ export function matchesAllowlistIdentifier(email: string, identifiers: string[])
 export class AccessPolicyService {
   public static async resolveAppContext(
     clientOrAppname?: string,
-    applicationIdParam?: string
+    applicationIdParam?: string,
+    orgSlugParam?: string
   ): Promise<ResolvedAppAccessContext> {
     const identifier = clientOrAppname?.trim() || '';
     const client = identifier
       ? await ResilientStore.oauthClients.findByClientIdOrAppname(identifier)
       : null;
 
-    const resolvedAppId = applicationIdParam?.trim() || client?.applicationId || null;
+    const orgBySlug =
+      !client?.organizationId && orgSlugParam?.trim()
+        ? await ResilientStore.organizations.findBySlug(orgSlugParam.trim().toLowerCase())
+        : null;
+
+    const resolvedAppId =
+      applicationIdParam?.trim() || client?.applicationId || orgBySlug?.applicationId || null;
 
     const [application, organization, authConfig, googleConnection] = await Promise.all([
       resolvedAppId ? ResilientStore.applications.findById(resolvedAppId) : Promise.resolve(null),
       client?.organizationId
         ? ResilientStore.organizations.findById(client.organizationId)
-        : Promise.resolve(null),
+        : Promise.resolve(orgBySlug),
       resolvedAppId
         ? ResilientStore.authConfigs.findByApplicationId(resolvedAppId)
         : Promise.resolve(null),
@@ -152,9 +160,10 @@ export class AccessPolicyService {
     context: ResolvedAppAccessContext;
     email: string;
     existingUser?: User | null;
+    existingAppUser?: AppServiceUser | null;
     hasValidInviteToken?: boolean;
   }): Promise<void> {
-    const { context, email, existingUser, hasValidInviteToken } = params;
+    const { context, email, existingUser, existingAppUser, hasValidInviteToken } = params;
     const { application, authConfig, client } = context;
 
     if (!application || !authConfig) return;
@@ -163,6 +172,10 @@ export class AccessPolicyService {
     const allowlistEnabled = Boolean(authConfig.allowlistEnabled);
 
     if (mode === 'OPEN' && !allowlistEnabled) {
+      return;
+    }
+
+    if (existingAppUser && existingAppUser.applicationId === application.id) {
       return;
     }
 

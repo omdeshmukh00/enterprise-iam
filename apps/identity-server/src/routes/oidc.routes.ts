@@ -37,6 +37,7 @@ router.get(['/.well-known/openid-configuration', '/oidc/.well-known/openid-confi
       'name',
       'given_name',
       'family_name',
+      'picture',
       'role',
       'app_sid',
       'appname',
@@ -70,29 +71,48 @@ router.get('/oidc/userinfo', async (req: Request, res: Response) => {
       audience: 'identityhub-api',
     });
 
-    const user = await ResilientStore.users.findById(payload.sub);
+    const isAppAccount = payload.account_type === 'APP_SERVICE_USER';
+    const appUser = isAppAccount
+      ? await ResilientStore.appServiceUsers.findById(payload.sub)
+      : null;
+    const user = !isAppAccount ? await ResilientStore.users.findById(payload.sub) : null;
+    const resolvedAppUser =
+      appUser ?? (!user ? await ResilientStore.appServiceUsers.findById(payload.sub) : null);
 
-    if (!user || user.status === 'SUSPENDED') {
+    const actor = resolvedAppUser ?? user;
+    if (!actor || actor.status === 'SUSPENDED') {
       return res.status(401).json({ error: 'invalid_token', error_description: 'User not found or suspended' });
     }
 
-    // Re-enforce live service access on UserInfo requests BEFORE session revocation check
-    // so mid-session permission revocation returns 403 access_denied rather than 401 session_revoked.
     let orgClaims: Record<string, unknown> = {};
     if (payload.client_id) {
       const client = await ResilientStore.oauthClients.findByClientId(String(payload.client_id));
       if (client) {
         try {
-          const { organization, membership, allowedServices } =
-            await AuthorizationService.assertServiceAccess(user, client);
-          if (organization && membership) {
-            orgClaims = {
-              org_id: organization.id,
-              org_slug: organization.slug,
-              org_role: membership.role,
-              department: membership.department ?? null,
-              allowed_services: allowedServices,
-            };
+          if (resolvedAppUser) {
+            const { organization, allowedServices } =
+              await AuthorizationService.assertAppServiceAccess(resolvedAppUser, client);
+            if (organization) {
+              orgClaims = {
+                org_id: organization.id,
+                org_slug: organization.slug,
+                org_role: resolvedAppUser.role,
+                department: resolvedAppUser.department ?? null,
+                allowed_services: allowedServices,
+              };
+            }
+          } else if (user) {
+            const { organization, membership, allowedServices } =
+              await AuthorizationService.assertServiceAccess(user, client);
+            if (organization && membership) {
+              orgClaims = {
+                org_id: organization.id,
+                org_slug: organization.slug,
+                org_role: membership.role,
+                department: membership.department ?? null,
+                allowed_services: allowedServices,
+              };
+            }
           }
         } catch (err: any) {
           return res.status(403).json({
@@ -101,7 +121,7 @@ router.get('/oidc/userinfo', async (req: Request, res: Response) => {
           });
         }
       }
-    } else if (payload.org_id) {
+    } else if (payload.org_id && user) {
       const [org, membership] = await Promise.all([
         ResilientStore.organizations.findById(String(payload.org_id)),
         ResilientStore.memberships.findByUserAndOrg(user.id, String(payload.org_id)),
@@ -120,9 +140,20 @@ router.get('/oidc/userinfo', async (req: Request, res: Response) => {
           allowed_services: allowedServices,
         };
       }
+    } else if (resolvedAppUser && resolvedAppUser.organizationId) {
+      const org = await ResilientStore.organizations.findById(resolvedAppUser.organizationId);
+      if (org) {
+        const allowedServices = await AuthorizationService.resolveAppUserServiceKeys(resolvedAppUser, org.id);
+        orgClaims = {
+          org_id: org.id,
+          org_slug: org.slug,
+          org_role: resolvedAppUser.role,
+          department: resolvedAppUser.department ?? null,
+          allowed_services: allowedServices,
+        };
+      }
     }
 
-    // Check if per-application session has been revoked via app logout
     if (payload.app_sid) {
       const appSess = await ResilientStore.applicationSessions.findById(String(payload.app_sid));
       if (appSess && appSess.revokedAt !== null) {
@@ -131,14 +162,15 @@ router.get('/oidc/userinfo', async (req: Request, res: Response) => {
     }
 
     return res.json({
-      sub: user.id,
-      email: user.email,
-      username: user.username ?? null,
-      email_verified: user.emailVerified,
-      name: `${user.firstName} ${user.lastName}`.trim(),
-      given_name: user.firstName,
-      family_name: user.lastName,
-      role: user.role,
+      sub: actor.id,
+      email: actor.email,
+      username: actor.username ?? null,
+      email_verified: actor.emailVerified,
+      name: `${actor.firstName} ${actor.lastName}`.trim(),
+      given_name: actor.firstName,
+      family_name: actor.lastName,
+      picture: actor.avatarUrl ?? null,
+      role: actor.role,
       ...orgClaims,
     });
   } catch (err) {

@@ -11,13 +11,44 @@ const DASHBOARD_URL = (process.env.NEXT_PUBLIC_DASHBOARD_URL || 'http://localhos
   ''
 );
 
+function isSafeHttpUrl(url: string | null): url is string {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 function AccessDeniedContent() {
   const searchParams = useSearchParams();
   const appName = searchParams.get('app') || 'this application';
   const orgName = searchParams.get('org');
+  const scope = searchParams.get('scope') || '';
+  const clientId = searchParams.get('client_id') || '';
+  const appname = searchParams.get('appname') || '';
+  const orgSlug = searchParams.get('org_slug') || '';
+  const appUrl = searchParams.get('app_url');
+  const returnTo = searchParams.get('return_to');
+  const isAppScoped = scope === 'app' || Boolean(clientId || appname);
+
   const message =
     searchParams.get('message') ||
     `You don't have permission to access ${appName}. Contact your organization administrator to request access.`;
+
+  const switchAccountHref = (() => {
+    if (!isAppScoped) return '/login';
+    const q = new URLSearchParams();
+    if (clientId) q.set('client_id', clientId);
+    if (appname) q.set('appname', appname);
+    if (orgSlug) q.set('org', orgSlug);
+    q.set('switch_account', '1');
+    if (isSafeHttpUrl(returnTo)) q.set('return_to', returnTo);
+    return `/sso/login?${q.toString()}`;
+  })();
+
+  const returnHref = isAppScoped ? (isSafeHttpUrl(appUrl) ? appUrl : null) : DASHBOARD_URL;
 
   return (
     <div className="min-h-screen application-grid-background flex items-center justify-center p-4">
@@ -38,15 +69,26 @@ function AccessDeniedContent() {
           </div>
 
           <div className="pt-2 flex flex-col sm:flex-row gap-2.5 justify-center">
-            <a
-              href={DASHBOARD_URL}
-              className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-lg bg-[#6C47FF] hover:bg-[#5935E8] text-white text-xs font-semibold transition-colors"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" />
-              <span>Return to Dashboard</span>
-            </a>
+            {returnHref ? (
+              <a
+                href={returnHref}
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-lg bg-[#6C47FF] hover:bg-[#5935E8] text-white text-xs font-semibold transition-colors"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>{isAppScoped ? `Return to ${appName}` : 'Return to Dashboard'}</span>
+              </a>
+            ) : (
+              <button
+                type="button"
+                onClick={() => window.history.back()}
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-lg bg-[#6C47FF] hover:bg-[#5935E8] text-white text-xs font-semibold transition-colors"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Go back</span>
+              </button>
+            )}
             <Link
-              href="/login"
+              href={switchAccountHref}
               className="inline-flex items-center justify-center px-4 py-2.5 rounded-lg border border-[#E4E4E7] bg-white hover:bg-[#EFEFEF] text-xs font-medium text-[#18181B]"
             >
               Sign in with another account

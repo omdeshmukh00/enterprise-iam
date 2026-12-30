@@ -35,6 +35,11 @@ router.get(
   AdminController.getUserDetails
 );
 router.get(
+  '/app-users',
+  authorizeSuperAdmin(['VIEWER', 'MANAGER', 'SUPERADMIN'], ['admin:users:read']),
+  AdminController.listAppUsers
+);
+router.get(
   '/audit-logs',
   authorizeSuperAdmin(['VIEWER', 'MANAGER', 'SUPERADMIN'], ['admin:audit:read']),
   AdminController.getAuditLogs
@@ -77,6 +82,22 @@ router.post(
   '/users/:id/revoke-sessions',
   authorizeSuperAdmin(['MANAGER', 'SUPERADMIN'], ['admin:users:manage']),
   AdminController.revokeUserSessions
+);
+router.patch(
+  '/app-users/:id/status',
+  authorizeSuperAdmin(['MANAGER', 'SUPERADMIN'], ['admin:users:manage']),
+  validate(adminUpdateStatusSchema),
+  AdminController.updateAppUserStatus
+);
+router.post(
+  '/app-users/:id/revoke-sessions',
+  authorizeSuperAdmin(['MANAGER', 'SUPERADMIN'], ['admin:users:manage']),
+  AdminController.revokeAppUserSessions
+);
+router.delete(
+  '/app-users/:id',
+  authorizeSuperAdmin(['MANAGER', 'SUPERADMIN'], ['admin:users:manage']),
+  AdminController.deleteAppUser
 );
 router.patch(
   '/organizations/:id/status',

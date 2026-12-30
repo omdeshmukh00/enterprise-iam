@@ -42,6 +42,7 @@ model User {
   email                      String     @unique
   username                   String?    @unique
   googleId                   String?    @unique
+  avatarUrl                  String?
   passwordHash               String
   firstName                  String
   lastName                   String
@@ -166,6 +167,7 @@ model AuditLog {
   timestamp         DateTime @default(now())
   actorUserId       String?
   actorSuperAdminId String?
+  actorAppUserId    String?
   action            String
   resourceType      String
   resourceId        String?
@@ -176,9 +178,11 @@ model AuditLog {
 
   actor           User?           @relation(fields: [actorUserId], references: [id], onDelete: SetNull)
   actorSuperAdmin SuperAdminUser? @relation("SuperAdminAuditLogs", fields: [actorSuperAdminId], references: [id], onDelete: SetNull)
+  actorAppUser    AppServiceUser? @relation("AppServiceUserAuditLogs", fields: [actorAppUserId], references: [id], onDelete: SetNull)
 
   @@index([actorUserId])
   @@index([actorSuperAdminId])
+  @@index([actorAppUserId])
   @@index([action])
   @@index([timestamp])
   @@map("audit_logs")
@@ -250,6 +254,91 @@ model SuperAdminPasswordResetToken {
   @@map("superadmin_password_reset_tokens")
 }
 
+model AppServiceUser {
+  id                         String     @id @default(uuid())
+  applicationId              String
+  organizationId             String?
+  email                      String
+  username                   String?
+  googleId                   String?
+  avatarUrl                  String?
+  passwordHash               String
+  firstName                  String
+  lastName                   String
+  role                       TenantRole @default(MEMBER)
+  department                 String?
+  allowedServices            String[]   @default([])
+  status                     UserStatus @default(ACTIVE)
+  emailVerified              Boolean    @default(false)
+  emailVerifiedAt            DateTime?
+  totpEnabled                Boolean    @default(false)
+  totpSecretEncrypted        String?
+  totpPendingSecretEncrypted String?
+  totpVerifiedAt             DateTime?
+  totpLastUsedStep           Int?
+  recoveryCodeHashes         String[]   @default([])
+  lastLoginAt                DateTime?
+  version                    Int        @default(1)
+  createdAt                  DateTime   @default(now())
+  updatedAt                  DateTime   @updatedAt
+
+  application        Application                    @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  sessions           AppServiceSession[]
+  passwordResetTokens AppServicePasswordResetToken[]
+  serviceAccesses    ServiceAccess[]
+  applicationSessions ApplicationSession[]
+  oauthAuthCodes     OAuthAuthorizationCode[]
+  oauthConsents      OAuthConsent[]
+  oauthRefreshTokens OAuthRefreshToken[]
+  auditLogs          AuditLog[]                     @relation("AppServiceUserAuditLogs")
+
+  @@unique([applicationId, email])
+  @@unique([applicationId, username])
+  @@unique([applicationId, googleId])
+  @@index([applicationId])
+  @@index([organizationId])
+  @@index([email])
+  @@index([status])
+  @@map("app_service_users")
+}
+
+model AppServiceSession {
+  id            String    @id @default(uuid())
+  appUserId     String
+  applicationId String
+  tokenHash     String    @unique
+  expiresAt     DateTime
+  lastActiveAt  DateTime  @default(now())
+  createdAt     DateTime  @default(now())
+  revokedAt     DateTime?
+  ipAddress     String?
+  userAgent     String?
+
+  appUser     AppServiceUser @relation(fields: [appUserId], references: [id], onDelete: Cascade)
+  application Application    @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+
+  @@index([appUserId])
+  @@index([applicationId])
+  @@index([tokenHash])
+  @@index([expiresAt])
+  @@map("app_service_sessions")
+}
+
+model AppServicePasswordResetToken {
+  id        String    @id @default(uuid())
+  appUserId String
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  appUser AppServiceUser @relation(fields: [appUserId], references: [id], onDelete: Cascade)
+
+  @@index([appUserId])
+  @@index([tokenHash])
+  @@map("app_service_password_reset_tokens")
+}
+
 model Application {
   id              String   @id @default(uuid())
   ownerUserId     String
@@ -272,6 +361,8 @@ model Application {
   services        Service[]
   oauthClients    OAuthClient[]
   appSessions     ApplicationSession[]
+  appUsers        AppServiceUser[]
+  appUserSessions AppServiceSession[]
 
   @@index([ownerUserId])
   @@map("applications")
@@ -490,7 +581,8 @@ model Service {
 model ServiceAccess {
   id              String    @id @default(uuid())
   serviceId       String
-  userId          String
+  userId          String?
+  appUserId       String?
   membershipId    String?
   granted         Boolean   @default(true)
   grantedByUserId String?
@@ -499,12 +591,15 @@ model ServiceAccess {
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
 
-  service    Service     @relation(fields: [serviceId], references: [id], onDelete: Cascade)
-  user       User        @relation(fields: [userId], references: [id], onDelete: Cascade)
-  membership Membership? @relation(fields: [membershipId], references: [id], onDelete: SetNull)
+  service    Service         @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+  user       User?           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  appUser    AppServiceUser? @relation(fields: [appUserId], references: [id], onDelete: Cascade)
+  membership Membership?     @relation(fields: [membershipId], references: [id], onDelete: SetNull)
 
   @@unique([serviceId, userId])
+  @@unique([serviceId, appUserId])
   @@index([userId])
+  @@index([appUserId])
   @@map("service_accesses")
 }
 
@@ -570,7 +665,8 @@ model ApplicationCredential {
 
 model ApplicationSession {
   id               String    @id @default(uuid())
-  userId           String
+  userId           String?
+  appUserId        String?
   clientId         String
   applicationId    String?
   centralSessionId String?
@@ -584,11 +680,13 @@ model ApplicationSession {
   revokedAt        DateTime?
   createdAt        DateTime  @default(now())
 
-  user        User         @relation(fields: [userId], references: [id], onDelete: Cascade)
-  client      OAuthClient  @relation(fields: [clientId], references: [clientId], onDelete: Cascade)
-  application Application? @relation(fields: [applicationId], references: [id], onDelete: SetNull)
+  user        User?           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  appUser     AppServiceUser? @relation(fields: [appUserId], references: [id], onDelete: Cascade)
+  client      OAuthClient     @relation(fields: [clientId], references: [clientId], onDelete: Cascade)
+  application Application?    @relation(fields: [applicationId], references: [id], onDelete: SetNull)
 
   @@index([userId])
+  @@index([appUserId])
   @@index([clientId])
   @@index([centralSessionId])
   @@map("application_sessions")
@@ -598,7 +696,8 @@ model OAuthAuthorizationCode {
   id                  String    @id @default(uuid())
   codeHash            String    @unique
   clientId            String
-  userId              String
+  userId              String?
+  appUserId           String?
   redirectUri         String
   codeChallenge       String
   codeChallengeMethod String    @default("S256")
@@ -608,17 +707,20 @@ model OAuthAuthorizationCode {
   usedAt              DateTime?
   createdAt           DateTime  @default(now())
 
-  client OAuthClient @relation(fields: [clientId], references: [clientId], onDelete: Cascade)
-  user   User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  client  OAuthClient     @relation(fields: [clientId], references: [clientId], onDelete: Cascade)
+  user    User?           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  appUser AppServiceUser? @relation(fields: [appUserId], references: [id], onDelete: Cascade)
 
   @@index([clientId])
   @@index([userId])
+  @@index([appUserId])
   @@map("oauth_authorization_codes")
 }
 
 model OAuthConsent {
   id        String    @id @default(uuid())
-  userId    String
+  userId    String?
+  appUserId String?
   clientId  String
   scopes    String[]
   version   Int       @default(1)
@@ -626,11 +728,14 @@ model OAuthConsent {
   updatedAt DateTime  @updatedAt
   revokedAt DateTime?
 
-  user   User        @relation(fields: [userId], references: [id], onDelete: Cascade)
-  client OAuthClient @relation(fields: [clientId], references: [clientId], onDelete: Cascade)
+  user    User?           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  appUser AppServiceUser? @relation(fields: [appUserId], references: [id], onDelete: Cascade)
+  client  OAuthClient     @relation(fields: [clientId], references: [clientId], onDelete: Cascade)
 
   @@unique([userId, clientId])
+  @@unique([appUserId, clientId])
   @@index([userId])
+  @@index([appUserId])
   @@index([clientId])
   @@map("oauth_consents")
 }
@@ -639,18 +744,21 @@ model OAuthRefreshToken {
   id                  String    @id @default(uuid())
   tokenHash           String    @unique
   clientId            String
-  userId              String
+  userId              String?
+  appUserId           String?
   scopes              String[]
   expiresAt           DateTime
   revokedAt           DateTime?
   replacedByTokenHash String?
   createdAt           DateTime  @default(now())
 
-  client OAuthClient @relation(fields: [clientId], references: [clientId], onDelete: Cascade)
-  user   User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  client  OAuthClient     @relation(fields: [clientId], references: [clientId], onDelete: Cascade)
+  user    User?           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  appUser AppServiceUser? @relation(fields: [appUserId], references: [id], onDelete: Cascade)
 
   @@index([clientId])
   @@index([userId])
+  @@index([appUserId])
   @@map("oauth_refresh_tokens")
 }
 
